@@ -79,8 +79,12 @@ Protocol: `CLAUDE.md` §6 (this ledger), §7 (all plans / RESULTS go in `docs/`,
 own numbers), §8 (every change must reach the server; say if it is banked).
 
 **Suite floor (CURRENT, measured 2026-11-28 on branch `d1-q1-tier-starves-restore` at `3625474`): `4441 passed,
-92 skipped, 23 warnings in 370.11s (0:06:10)`** (FOREGROUND, run by the controller on the merged result -- not a
-subagent-reported line). Reconciled as the previous floor below `4403` + **38**, every one of them in the only two
+92 skipped, 23 warnings in 370.11s (0:06:10)`** (FOREGROUND, run by the controller on the UNMERGED branch at
+`3625474` -- the branch was never merged, so no merged-result line exists for this floor; not a subagent-reported
+line). The header's `370.11s` is the controller's own re-run of that commit; the `369.59s` in the row evidence below
+is the implementer's run of the SAME `4441 passed, 92 skipped` result at the same commit -- two runs, one result,
+and the wall-time difference is run-to-run noise, not a different suite.
+Reconciled as the previous floor below `4403` + **38**, every one of them in the only two
 test files this branch added tests to: `tests/test_prefix_restore_decline.py` (new, 0 -> 10 collected) and
 `tests/test_admission_tier_eviction.py` (76 -> 104 collected, +28); 28 + 10 = 38 = 4441 - 4403 (`git diff --stat
 7d9df07..3625474 -- tests/` also shows one-line edits to `test_prefix_hit_bitwise_gate.py` and
@@ -399,7 +403,15 @@ speculative path is the one every dense load takes. Nothing here is banked.
 - [!] **Task 4 — RAN 2026-11-27 AND IS NOW BLOCKED ON A NEW BUG, not pending.** The full mirrored ABBA block
       executed at `MAX_SEQ_LEN=16384` / `PREFIX_COMPRESS=None` on MiniMax (4 boots, `pin, nopin, nopin, pin`,
       3 two-turn sessions each) and **every one of the 12 prefix-HIT restores FAILED** — see
-      `[bug] PREFIX-HIT-RESTORE-OOM` below. **The 5 % trigger is UNMEASURABLE until that bug is fixed** and no
+      `[bug] PREFIX-HIT-RESTORE-OOM` below. **STILL BLOCKED after that bug's first fix was measured on device
+      2026-11-28: the fix was REFUTED** — the 13.9 k HIT still CUDA-OOMs (`tokens: 0`, `finish: "error"`,
+      `model.layers.54`), because the guard's tier eviction is handed straight back by `_refund_expert_tier`
+      inside the same request. So this row is NOT unblocked. That arm's HIT `ttft_s` of **7.081 s** is again
+      unusable as a served cost — the request failed in decode right after it, exactly the reading this row
+      warns against (and see that bug's corrected item: the figure is a genuine engine first-token time, which
+      makes it MORE tempting to misread, not less); what it DID bank for this row is cold turn 1
+      **82.062 s** versus shipped main's 82.068 s, so the restore guard costs the cold turn nothing and the
+      positional baseline is unchanged. **The 5 % trigger is UNMEASURABLE until that bug is fixed** and no
       verdict was manufactured from the failures: the HIT `ttft_s` of 6.90-9.13 s is TIME-TO-FAILURE, not
       time-to-first-token, so reading it as "pinning costs nothing" would be exactly backwards — nothing was
       restored in either arm. Unblocks the moment a 13.9 k HIT serves; the rig is BUILT and reusable
@@ -528,7 +540,12 @@ unavailable: 28 GiB of 31 GB total already leaves ~1 GB for the desktop.
 
 ## [bug] PREFIX-HIT-RESTORE-OOM — a ~100 % prefix-HIT request CUDA-OOMs mid-restore at a 13.9 k chain. **Found on device 2026-11-27, 12 of 12 across two code arms and four boots — deterministic.** This kills the engine's largest TTFT lever at the context length Rudra actually runs
 
-**Found by:** D1 Task 4's ABBA block (that task is now `[!]` blocked on this). **Root-caused 2026-11-27; fix built 2026-11-28 (unit-tested, not yet measured on device - see the last open item).**
+**Found by:** D1 Task 4's ABBA block (that task is now `[!]` blocked on this). **Root-caused 2026-11-27; a fix
+was built 2026-11-28 on branch `d1-q1-tier-starves-restore` (unit-tested, suite- and gate-clean) and then
+MEASURED ON DEVICE 2026-11-28 AND REFUTED — the HIT still CUDA-OOMs. This row STAYS OPEN.** The arm's one-line
+verdict, which the second open item below carries in full: the guard evicts correctly, and then
+`_refund_expert_tier` hands the very same bytes back **inside the same request**, before the 25-token tail
+prefill it freed them for, because both write `self._rebase_cut`.
 
 **The failure, verbatim:** `RuntimeError: CUDA OOM on model.layers.37. Not retried: the layer had already
 written this sequence's cache, so a second run would corrupt it; the KV cache is not truncated to make room
@@ -571,8 +588,21 @@ serve — the lead is confirmed.** The control also makes it 13 of 13.
 **Two things the original lead got WRONG, corrected here:**
 1. **The restore itself never fails.** `[D1-Q1] restore AFTER` prints driver-free UNCHANGED at
    `2,284,978,176 B` — the 3.54 GB of KV lands inside PyTorch's already-reserved pool, so `to_device`
-   completes. The OOM is the **25-token tail-prefill forward** (match 13,915 of 13,940) dying at
-   `model.layers.37` with no workspace left. Fix the restore's admission, not the copy.
+   completes. The OOM is a later forward (match 13,915 of 13,940) dying at `model.layers.37` with no
+   workspace left. Fix the restore's admission, not the copy.
+   **CORRECTED 2026-11-28 by the on-device arm — it is DECODE, not the "25-token tail-prefill forward"
+   this clause used to name.** The traceback's frame above the KV `_grow` is `decode_graphs.py:555 run ->
+   :432 replay -> :163 core -> update -> _ensure_capacity`, and `DecodeGraphs.begin_forward`
+   (`decode_graphs.py:481-496`) returns True only for `tuple(batch[0].shape) == (1, 1)` and explicitly
+   `not _moe_prefill_pass` — so a `_dg.run` frame IS a single-token decode pass. The 2026-11-27 `on` arm's
+   preserved traceback has the identical frame chain, so THAT arm's OOM was in decode too. **Load-bearing for
+   the next fix:** the tail prefill SUCCEEDS and emits a first token (hence `ttft_s ~7.08 s` is a real engine
+   first-token time, not a time-to-failure clock), and what fails is decode's 56 MiB KV capacity grow. A fix
+   that frees bytes only for the restore + tail prefill dies one forward later; the yield must survive into
+   decode. Also: **`tokens: 0` on an error row is the row's DEFAULT** (`engine.py:846`; `raise error` at
+   `:962` skips the real `row["tokens"] = produced` at `:975`), NOT a measurement of zero tokens produced.
+   What is measured is that the client got no content: `first_content_s` None, `wire.chunks_sent` 1 (the
+   242-byte preamble), `tokens_held_at_max_silence` 1.
 2. **The boundary re-base DOES run on this request.** A ~100 % HIT is not a 0-prefill request: the 25-token
    tail gives it a prefill pass, and `tier re-base: ... budget 7004 -> 4428 MiB` fires **33 ms before** the
    restore. It does not help, because the tail prefill then **refills the tier right back up to that new
@@ -630,7 +660,9 @@ restore it byte-identical afterwards).
 
 **Open questions, in priority order:**
 - [x] **ANSWERED 2026-11-27 — yes.** Forcing the expert tier smaller makes a 13.9 k HIT serve (table above).
-- [x] **THE FIX: BUILT 2026-11-27/28, branch `d1-q1-tier-starves-restore`; ON-DEVICE ARM STILL OWED (see the last item).**
+- [bug] **THE FIX: BUILT 2026-11-27/28, branch `d1-q1-tier-starves-restore`; MEASURED ON DEVICE 2026-11-28 AND
+      REFUTED — it does not make the HIT serve. Kept `[bug]`, not `[x]`: the code is in the tree and the next
+      attempt is a scoping change on top of it, not a rebuild.** What it does, and then what the card said:
       `VaayuBaseModel._admit_prefix_restore(kv, prompt_len)` (`vaayu_base.py:6196`) admits the restore against
       **driver-free** VRAM, NOT `admission_headroom` (whose reserve clamp is the defect that let the OOM through):
       it charges `predict_peak_vram(replace(shape, N=1), prompt_len)` plus the tier margin (derived, not literal, §5).
@@ -661,15 +693,66 @@ restore it byte-identical afterwards).
       369.59s (0:06:09)`; **the suite floor is now 4441 passed, 92 skipped** (the plan's minimum was 4403 / 92; Tasks 1 and 2 added
       more tests than it predicted). Dense gate (`tests/test_dense_gate.py`, proves the dense path has no tier to charge):
       Llama-3.2-1B `6 passed in 5.87s`, Llama-3.3-70B-exl3 `6 passed in 90.09s (0:01:30)`.
+      **WHY IT DOES NOT WORK (measured on device 2026-11-28, one arm, HEAD `84116f6`):** the guard's own
+      arithmetic is right and runs — on the HIT it read driver-free 2571 MiB against a 4497 + 205 MiB target,
+      evicted, re-read **6419 MiB**, and capped the tier **7016 -> 2692 MiB** (entry 3376 MiB), all derived.
+      Then `_refund_expert_tier` fired from the in-forward hook (`vaayu_base.py:6624`,
+      `if self._moe_prefill_pass and _already_reset`) and printed `tier refund: budget 2692 -> 7016 MiB
+      (+4324 MiB ...)` — **`+4324` is exactly the guard's own cut** — *before* the 25-token tail prefill read an
+      expert, so the tail refilled the tier toward 7016 MiB; the tail prefill then COMPLETED (first token at
+      7.081 s) and **decode's** 56 MiB KV capacity grow OOMed at `model.layers.54` with 79 MiB free.
+      **Both writers share `self._rebase_cut`,** and the guard's docstring premise ("the next
+      boundary re-base or the refund hook hands it back") is wrong for a ~100 % HIT: the first prefill pass of
+      the request IS the tail prefill the guard just made room for. The refund hook's own docstring records the
+      inverse LIMITATION ("a 100 % prefix hit runs its single position as a DECODE pass — never reaches THIS
+      hook"); a 13,915-of-13,940 match leaves 25 positions, so it is a prefill pass and the hook DOES run.
+      The same double-firing happens on turn 1 (7016 -> 2514 -> 7016), which is why cold TTFT is unregressed.
+      **The next attempt is a scoping change, not a re-measurement:** either the admission cut stops sharing
+      `_rebase_cut` with the refund, or the in-forward refund must not fire on the pass the admission just made
+      room for — and the yield must survive PAST the tail prefill into decode, which is where the allocation
+      actually fails. Do NOT reach for tier-off (376.27 s cold, 4.6x).
 - [x] **The backstop: BUILT as part of the fix above** (a declined restore re-prefills from a fresh cache and the
       request is counted a miss). CAVEAT: not total - under `PREFIX_COMPRESS=9` the decompression OOM inside
       `lookup` can still escape, because it happens before the guard (`PREFIX-HIT-DECOMPRESS-BEFORE-GUARD`). The HTTP-200-with-zero-tokens shape for OTHER mid-stream errors is its own row,
       `MIDSTREAM-ERROR-SERVES-HTTP-200`.
-- [ ] **ON-DEVICE ARM (the stop rule for closing this row).** Rerun the cell above (13,925-token turn 1, 13,940-token
-      turn 2, `PREFIX_COMPRESS=None`, `MAX_SEQ_LEN=16384`) on the branch: the HIT must either serve with ids
-      identical to a cold re-prefill, or decline and serve in full (`prefix_hit=false`, `declines=1`) - never
-      the CUDA OOM. Until it runs, the fix is unit-tested and gate-clean but NOT measured on the card, and the
-      D1 Task 4 ABBA block stays `[!]`.
+      **SECOND CAVEAT, from the 2026-11-28 arm: the backstop ships UNEXERCISED ON DEVICE.** The arm's guard
+      ADMITTED both restores, so no decline fired (`server.log` has zero `prefix restore declined` lines) and
+      the re-park / fresh-cache / `record_declined_restore` path has unit tests only. It is also not a backstop
+      against THIS failure: the request that died had been ADMITTED, not declined.
+- [x] **ON-DEVICE ARM: RAN 2026-11-28 AND THE STOP RULE WAS NOT MET — the row stays open.** The cell exactly as
+      specified (MiniMax-M2.7 EXL3, `flash_attention_2`, `max_seq_len 16384`, `prefix_compress null`,
+      `prefix_sessions 3`, cgroup `memory.max` 30064771072 B = 28 GiB, one pair: turn 1 13,925 tokens cold /
+      turn 2 13,940 with 13,915 matched), one arm, FOREGROUND, no patch applied, no profilers, branch
+      `d1-q1-tier-starves-restore` at `84116f6`. Run dir `logs/run-2026-11-27T23-00-35Z`.
+      **The HIT still CUDA-OOMs** — `finish: "error"`, `CUDA OOM on model.layers.54` (main OOMed at 38), raised
+      from a 56 MiB KV capacity `_grow` with 79 MiB driver-free, and `tokens: 0` (which on an error row is the
+      DEFAULT, not a count — see the correction under "Two things the original lead got WRONG" above).
+      **THE OOM IS IN DECODE, NOT THE TAIL PREFILL** (same correction): the tail prefill completed and the
+      first token came out at 7.081 s. It is **NOT** the new decline fallback and not
+      a content MISS: `server.log` has no `prefix restore declined` line at all, both guard lines say `admitted`,
+      and the row kept `prefix_hit: true` / `prefix_match_tokens: 13915`. Verdict against the five bars:
+      **bar 1 FAIL** (`finish error`, nothing served); **bar 2 PASS on the number but it does NOT mean the HIT
+      was served** — HIT `ttft_s` **7.081 s** against the <=9.0 s bar, a real engine first-token time, yet the
+      client received no content (`first_content_s` None, `chunks_sent` 1 = the 242-byte preamble,
+      `decode_tok_s` null) and the request died in decode at 8.53 s; the broken `on` arm scored 7.068 s on this
+      same clock, so the figure does not separate a served HIT from a failed one; **bar 3 PASS** — cold turn 1
+      **82.062 s** against the <=90.3 s bar, versus main's 82.068 s, so the guard costs the cold turn NOTHING;
+      **bar 4 FAIL** — decode STARTED on a tier the refund had just restored to 7016 MiB and died there, so it
+      never completed a step: no tok/s exists (`decode_tok_s` null, token summary `vram=0hit/0miss/0evict
+      hit_rate=n/a`). The tier was non-empty; that was the problem, not the bar; **bar 5 PASS** — `config_local.py`
+      md5 `caae6ccf7fd13745458e96b3e3909b79`, byte-identical, `MAX_SEQ_LEN = 32768` / `PREFIX_COMPRESS = 9`
+      restored, tree clean apart from the pre-existing `M notes.md`.
+      The mechanism is the previous item's `_rebase_cut` double-write. Evidence doc
+      `docs/superpowers/specs/2026-11-28-prefix-hit-restore-admission-RESULTS.md`, raw arm under
+      `docs/superpowers/specs/2026-11-28-prefix-hit-restore-admission-arm/` and
+      `.superpowers/sdd/2026-11-27-prefix-hit-restore-admission/d1t4-none-1.*`.
+- [ ] **ON-DEVICE ARM, ATTEMPT 2 (the stop rule for closing this row) — blocked on a fix that survives the
+      refund.** Same cell, same rig (`run_q1.sh none 1` in
+      `.superpowers/sdd/2026-11-27-prefix-hit-restore-admission/`, which is one command and needs no rebuild;
+      the `none` arm applies no patch, because `probe_instr_only.patch`'s context is the `kv.to_device(...)` line
+      the fix rewrote). The HIT must either serve with ids identical to a cold re-prefill, or decline and serve
+      in full (`prefix_hit=false`, `declines=1`) - never the CUDA OOM. Until that passes, the D1 Task 4 ABBA
+      block stays `[!]`.
 - [ ] Where is the ceiling? 7.4 k served (row 31), 13.9 k fails 13/13 — bisect. Lower priority now that the
       mechanism is known: the ceiling is wherever `resident_bytes` crosses driver-free, so it is derivable
       rather than needing a search.
