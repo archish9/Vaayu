@@ -78,12 +78,16 @@ Status keys: `[ ]` pending · `[~]` in progress · `[x]` done and verified · `[
 Protocol: `CLAUDE.md` §6 (this ledger), §7 (all plans / RESULTS go in `docs/`, gitignored — so every row carries its
 own numbers), §8 (every change must reach the server; say if it is banked).
 
-**Suite floor (CURRENT, measured 2026-11-28 on branch `d1-q1-tier-starves-restore` at `3625474`): `4441 passed,
-92 skipped, 23 warnings in 370.11s (0:06:10)`** (FOREGROUND, run by the controller on the UNMERGED branch at
-`3625474` -- the branch was never merged, so no merged-result line exists for this floor; not a subagent-reported
-line). The header's `370.11s` is the controller's own re-run of that commit; the `369.59s` in the row evidence below
-is the implementer's run of the SAME `4441 passed, 92 skipped` result at the same commit -- two runs, one result,
-and the wall-time difference is run-to-run noise, not a different suite.
+**Suite floor (CURRENT, measured 2026-11-28 on branch `d1-q1-tier-starves-restore` at `1b5e4dc`): `4444 passed,
+92 skipped, 23 warnings in 368.36s (0:06:08)`** (FOREGROUND, run by the controller on the UNMERGED branch at
+`1b5e4dc` -- the branch was never merged, so no merged-result line exists for this floor; not a subagent-reported
+line). Reconciled as the previous floor below `4441` + **3**, the three being the new
+`test_restore_cut_is_temporary_so_it_leaves_the_layer_range_alone` over the three MoE geometries
+(`MOE_GEOMETRIES`), in `tests/test_admission_tier_eviction.py` (the final-review fix for the guard's permanent
+layer-range narrowing). The implementer's own run of the same result was 368.42s: two runs, one result.
+Previous floor, for the record (measured 2026-11-28 on the same branch at `3625474`): `4441 passed, 92 skipped,
+23 warnings in 370.11s (0:06:10)` (FOREGROUND, controller, UNMERGED branch, not a subagent-reported line; the
+`369.59s` in the row evidence below is the implementer's run of the same result -- run-to-run noise).
 Reconciled as the previous floor below `4403` + **38**, every one of them in the only two
 test files this branch added tests to: `tests/test_prefix_restore_decline.py` (new, 0 -> 10 collected) and
 `tests/test_admission_tier_eviction.py` (76 -> 104 collected, +28); 28 + 10 = 38 = 4441 - 4403 (`git diff --stat
