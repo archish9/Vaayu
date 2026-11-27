@@ -667,3 +667,29 @@ def test_restore_declines_when_a_reading_raises(geo, gpu, cuda_reads, monkeypatc
     monkeypatch.setattr(torch.cuda, "mem_get_info", boom)
     assert m._admit_prefix_restore(_Kv(), N_TOKENS) is False
     assert m._rebase_cut == 0 and tier.set_budget_calls == []
+
+
+@pytest.mark.parametrize("name", list(MOE_GEOMETRIES))
+def test_restore_cut_is_temporary_so_it_leaves_the_layer_range_alone(
+        name, gpu, cuda_reads, capsys):
+    """The restore guard's cut is refunded by `_refund_expert_tier` with a bare
+    set_budget, which never re-derives the layer range -- so a range narrowed here
+    would stay narrowed for the process, with the budget back. The guard must cap
+    the budget and leave `_vram_cacheable_layers` alone."""
+    model_moe, geo = _moe_model(name, None)
+    short = 256 * MB
+    ws = geo["working_set_bytes"]
+    assert ws > short, "the cut must take the budget under one token's working set"
+    shape = shape_for(ALL[0])
+    target = _restore_need(ALL[0]) + RESTORE_MARGIN
+    gpu["free"] = target - short
+    tier = FakeTier(ws, gpu)
+    m = _fake_restore_model(tier, shape, RESTORE_MARGIN)
+    m._moe_geometry, m._moe_blocks = model_moe._moe_geometry, model_moe._moe_blocks
+    sentinel = object()
+    m._vram_cacheable_layers = sentinel
+    assert m._admit_prefix_restore(_Kv(), N_TOKENS) is True
+    assert tier.set_budget_calls == [ws - short]
+    assert m._rebase_cut == short
+    assert m._vram_cacheable_layers is sentinel
+    assert "partial caching" not in capsys.readouterr().out

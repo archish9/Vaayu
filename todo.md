@@ -89,8 +89,11 @@ test files this branch added tests to: `tests/test_prefix_restore_decline.py` (n
 `tests/test_admission_tier_eviction.py` (76 -> 104 collected, +28); 28 + 10 = 38 = 4441 - 4403 (`git diff --stat
 7d9df07..3625474 -- tests/` also shows one-line edits to `test_prefix_hit_bitwise_gate.py` and
 `test_speculative_prefix_reuse.py`, which add no tests). Gates on this branch: dense 1B 6/6 (5.87 s), dense 70B 6/6
-(90.09 s); fused-EXL3 not re-run (the guard admits with zero CUDA reads when there is no tier or an elastic one, and
-no engine path it touches changed for fused-EXL3 beyond that).
+(90.09 s); fused-EXL3 not re-run. CORRECTED 2026-11-28 (final review): the old justification said the guard does not
+reach fused-EXL3; it DOES (fused-EXL3 is a non-elastic tier load, so the guard's CUDA reads and eviction run
+there). The gate is safe to skip only because `tests/test_fused_exl3_gate.py` runs with
+`enable_prefix_cache=False`, so no HIT ever reaches the guard. **COVERAGE HOLE: the fused-EXL3 prefix-HIT path
+has NEVER run on device, and no existing gate can cover it, because that gate disables the pool.**
 Previous floor, for the record (measured 2026-11-27 on `main` at the `d1-task5-floor-warning` merge): `4403 passed,
 92 skipped, 0 failed` (**4495 collected**, 373.19 s, FOREGROUND, run by the controller on the MERGED result --
 not a subagent-reported line). Reconciled as the 4486 floor below + **9**, every one of them in the single new
@@ -416,9 +419,10 @@ speculative path is the one every dense load takes. Nothing here is banked.
       arm evicted 4502 MiB to admit a 9 MiB entry, `need` being priced at the full 13,925-token prompt). This
       row's cold baseline must be re-measured on whatever tree finally serves the HIT, not inherited.
       **The 5 % trigger is UNMEASURABLE until that bug is fixed** and no
-      verdict was manufactured from the failures: the HIT `ttft_s` of 6.90-9.13 s is TIME-TO-FAILURE, not
-      time-to-first-token, so reading it as "pinning costs nothing" would be exactly backwards — nothing was
-      restored in either arm. Unblocks the moment a 13.9 k HIT serves; the rig is BUILT and reusable
+      verdict was manufactured from the failures: the HIT `ttft_s` of 6.90-9.13 s is a real engine
+      first-token time (the tail prefill succeeded and emitted a token; the request then died in DECODE, see
+      the 2026-11-28 correction below), but it is the first token of a request that FAILED, so reading it as
+      "pinning costs nothing" would be exactly backwards — no HIT was served in either arm. Unblocks the moment a 13.9 k HIT serves; the rig is BUILT and reusable
       (`docs/superpowers/specs/2026-11-25-D1-artifacts/` has the driver, the prompt snapshot and the one-line
       pin patch), so the re-run is one command, not a rebuild. What the block cost: nothing yet — the arms
       also proved the rig's premise (match 13,915 of 13,940) and re-confirmed this box's ~3 % positional
@@ -560,7 +564,7 @@ raised at `vaayu_base.py:6850` in `forward`, through the decode-graph runner.
 `PREFIX_SESSIONS=3`, under `systemd-run --user --scope -p MemoryMax=28G`. Turn 1 = 13,925 tokens (cold),
 turn 2 = same `session_id`, 13,940 tokens, **13,915 matched**.
 
-| arm | pos | HIT failures | HIT `ttft_s` (time-to-FAILURE) | cold turn-1 `ttft_s` | prefix budget |
+| arm | pos | HIT failures | HIT `ttft_s` (first token; request then died in decode) | cold turn-1 `ttft_s` | prefix budget |
 |---|---|---|---|---|---|
 | pin | 1 | 3/3 | 6.92 / 6.93 / 9.13 | 82.12 / 83.16 / 82.57 | 11.33 GB |
 | nopin | 2 | 3/3 | 6.98 / 6.93 / 7.03 | 83.26 / 84.77 / 84.66 | 12.36 GB |
@@ -613,8 +617,9 @@ serve — the lead is confirmed.** The control also makes it 13 of 13.
    budget** (usage `4,641,635,460 B` by the time the restore runs) — the re-base cuts the budget BEFORE the
    bytes the restore is about to need are knowable, and nothing re-checks after.
 
-**`ttft_s ~7.1 s` is time-to-failure on the control AND the true HIT cost on the probe** (7.07 vs 7.12) —
-the OOM lands at the very end of the tail prefill, so the two coincide. The 12x win is real: 82.07 s cold ->
+**`ttft_s ~7.1 s` is the engine's first-token time on the control (whose request then died) AND the true HIT
+cost on the probe** (7.07 vs 7.12) — the tail prefill succeeds in both and the control's OOM lands later, in
+DECODE (corrected 2026-11-28, see above), so the two first-token times coincide. The 12x win is real: 82.07 s cold ->
 7.12 s served.
 
 **WHY admission let it through — measured on a third instrumented boot, and this names the defect.** The
@@ -671,8 +676,11 @@ restore it byte-identical afterwards).
       **driver-free** VRAM, NOT `admission_headroom` (whose reserve clamp is the defect that let the OOM through):
       it charges `predict_peak_vram(replace(shape, N=1), prompt_len)` plus the tier margin (derived, not literal, §5).
       On a shortfall it calls `tier.evict_until_free(need + margin)`, **re-reads** driver-free (an eviction returns
-      only 13-78 % of what it frees: 20 MiB allocator-segment physics), and on success caps the tier through
-      `cap_tier_after_admission_eviction` and adds the cut to `self._rebase_cut`, so D2's boundary re-base refunds
+      only 13-78 % of what it frees: 20 MiB allocator-segment physics), and on success caps the tier INLINE
+      (`min(before, usage)` then `set_budget`; since the 2026-11-28 final-review fix it does NOT call
+      `cap_tier_after_admission_eviction`, whose `set_tier_layer_range` made a temporary cut narrow
+      `_vram_cacheable_layers` permanently: 39/62 layers stuck after the first HIT, ~4 GB of budget unreachable)
+      and adds the cut to `self._rebase_cut`, so D2's boundary re-base refunds
       it. Every reading is wrapped; any failure declines. No tier / no CUDA / an elastic tier / no `_vram_shape`
       admits with zero CUDA reads (so dense, which has no tier, is untouched). `_adopt_prefix_hit` calls the guard
       first; on a decline (or `prompt_len <= 1`) it re-parks the popped entry through `restore_on_abort` and returns
@@ -774,6 +782,15 @@ restore it byte-identical afterwards).
       `rev-parse HEAD`, branch, `status --porcelain` and `diff --stat -- vaayu/ tests/` into the arm JSON as
       `res["git"]`, and `run_q1.sh` echoes the sha before the boot. The right long-term home is `env.json`,
       written by the server; that is engine code and was NOT changed here.
+- [bug] **COST THE BRANCH PAYS TODAY (final review I2, 2026-11-28) — every HIT evicts near-all of the tier for
+      bytes that are refunded unused.** `need` is priced at the FULL prompt (`predict_peak_vram(..., prompt_len)`)
+      regardless of how little matched, and driver-free at a restore measured 199 MiB (turn 1) / 2571 MiB (the
+      HIT), against a 4497 + 205 MiB target, so essentially every HIT evicts most of the tier, and
+      `_refund_expert_tier` hands the budget back before the freed bytes are used: experts are re-read from NVMe
+      for nothing. It cost about zero on the one cold 13.9 k turn measured, and it is **UNMEASURED on a warm or
+      short HIT** — the arm's warm request had `prefix_hit: false`, so NO arm exercises the guard on a request
+      `main` actually serves. No knob, no way off. Fix = price `need` against the UNMATCHED tail (already an
+      ATTEMPT 2 deliverable, bar 3); not built.
 - [ ] **THE MISSING OFFLINE TEST — an ATTEMPT 2 deliverable, and the reason an inert change went 4441-green.**
       One invariant test that drives `_admit_prefix_restore` to a cut, then evaluates `_refund_expert_tier`'s own
       predicate (the in-forward hook's `self._moe_prefill_pass and _already_reset`), and asserts the budget is

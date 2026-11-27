@@ -6221,8 +6221,9 @@ class VaayuBaseModel(GenerationMixin):
         # resolves to DECLINE, not admit: declining costs a full re-prefill (slow,
         # safe), admitting on a reading we do not have is the OOM this guard exists
         # to stop. Everything that can raise sits BEFORE the `_rebase_cut` update,
-        # and the cap is the last raising step, so a raise never leaves a cut
-        # unrecorded or a record without its cut.
+        # and `set_budget` is the last raising call, so a raise in the guard's own
+        # code leaves no cut applied and none recorded. (A raise INSIDE `set_budget`
+        # is the tier's own to keep atomic; this guard does not claim it.)
         try:
             need = int(predict_peak_vram(dataclasses.replace(shape, N=1), int(prompt_len)))
             margin = int(getattr(self, "_expert_tier_margin_bytes", 0))
@@ -6242,7 +6243,20 @@ class VaayuBaseModel(GenerationMixin):
                       f"{free_before / _mib:.0f} -> {free_after / _mib:.0f} MiB after "
                       f"eviction (entry {entry})")
                 return False
-            before, after = cap_tier_after_admission_eviction(self, tier)
+            # Cap inline, NOT through cap_tier_after_admission_eviction. `min(before,
+            # usage)` is kept: with the tier not full, only the usage left after the
+            # eviction satisfies the budget inequality, and a bare set_budget(usage)
+            # could RAISE the budget and make the cut negative. The helper's layer-range
+            # re-derivation (set_tier_layer_range) is dropped on purpose: this cut is
+            # TEMPORARY, and the refund / re-base paths widen the budget with a bare
+            # set_budget and never widen the range, so narrowing it here would be
+            # permanent (measured: 39/62 layers for the rest of the process, ~4 GB of
+            # budget unreachable). What it trades: between the cut and the refund the
+            # tier holds a small budget over a full range and self-evicts, as `main`
+            # already does at a small budget; the arm measured that window at ~0 ms.
+            before = int(tier.budget_bytes)
+            after = min(before, int(tier.current_usage))
+            tier.set_budget(after)
         except Exception as _e:            # noqa: BLE001
             print(f"[Vaayu-VRAM] prefix restore declined: admission failed with "
                   f"{type(_e).__name__}: {_e}")
