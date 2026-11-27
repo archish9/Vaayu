@@ -519,7 +519,7 @@ unavailable: 28 GiB of 31 GB total already leaves ~1 GB for the desktop.
 
 ## [bug] PREFIX-HIT-RESTORE-OOM — a ~100 % prefix-HIT request CUDA-OOMs mid-restore at a 13.9 k chain. **Found on device 2026-11-27, 12 of 12 across two code arms and four boots — deterministic.** This kills the engine's largest TTFT lever at the context length Rudra actually runs
 
-**Found by:** D1 Task 4's ABBA block (that task is now `[!]` blocked on this). **Root-caused 2026-11-27; no fix built yet.**
+**Found by:** D1 Task 4's ABBA block (that task is now `[!]` blocked on this). **Root-caused 2026-11-27; fix built 2026-11-28 (unit-tested, not yet measured on device - see the last open item).**
 
 **The failure, verbatim:** `RuntimeError: CUDA OOM on model.layers.37. Not retried: the layer had already
 written this sequence's cache, so a second run would corrupt it; the KV cache is not truncated to make room
@@ -621,19 +621,60 @@ restore it byte-identical afterwards).
 
 **Open questions, in priority order:**
 - [x] **ANSWERED 2026-11-27 — yes.** Forcing the expert tier smaller makes a 13.9 k HIT serve (table above).
-- [ ] **THE FIX, and it is now a design decision, not an investigation.** Admit the restore against its OWN
-      byte count: `kv.resident_bytes()` is already on the cache object and the single live call site is
-      `_adopt_prefix_hit` (`vaayu_base.py:7335`; `batch.py`'s N>1 site at `:7914` is not reachable per
-      CLAUDE.md §8). Shape: before `to_device`, evict the tier until `driver-free >= resident_bytes +
-      margin`, refund through `_rebase_cut` after the request — and re-check AFTER the tail prefill refills
-      the tier, which is the step the boundary re-base is missing. Needs a knob decision (§8) and a
-      derived-not-literal margin (§5).
-- [ ] **The backstop, independent of the above.** Should a restore that cannot be admitted fall back to a
-      full re-prefill instead of erroring? A 82 s answer beats a 7 s failure, and on a 16 GB box a long
-      enough chain will not fit however the tier yields. Also fixes the HTTP-200-with-zero-tokens shape.
+- [x] **THE FIX: BUILT 2026-11-27/28, branch `d1-q1-tier-starves-restore`; ON-DEVICE ARM STILL OWED (see the last item).**
+      `VaayuBaseModel._admit_prefix_restore(kv, prompt_len)` (`vaayu_base.py:6196`) admits the restore against
+      **driver-free** VRAM, NOT `admission_headroom` (whose reserve clamp is the defect that let the OOM through):
+      it charges `predict_peak_vram(replace(shape, N=1), prompt_len)` plus the tier margin (derived, not literal, §5).
+      On a shortfall it calls `tier.evict_until_free(need + margin)`, **re-reads** driver-free (an eviction returns
+      only 13-78 % of what it frees: 20 MiB allocator-segment physics), and on success caps the tier through
+      `cap_tier_after_admission_eviction` and adds the cut to `self._rebase_cut`, so D2's boundary re-base refunds
+      it. Every reading is wrapped; any failure declines. No tier / no CUDA / an elastic tier / no `_vram_shape`
+      admits with zero CUDA reads (so dense, which has no tier, is untouched). `_adopt_prefix_hit` calls the guard
+      first; on a decline (or `prompt_len <= 1`) it re-parks the popped entry through `restore_on_abort` and returns
+      0, and both call sites (`generate`, `speculative_generate`) take their existing `kv =
+      self._create_kv_cache()` MISS branch, i.e. a FRESH cache (a layer forward is not idempotent, I4).
+      `PrefixCacheStore.record_declined_restore(matched)` un-counts the hit and counts a miss plus a `declines`
+      counter, so `requests.jsonl`'s `prefix_hit` / `prefix_match_tokens` stay truthful for a request that
+      prefilled in full. **This also closes the backstop item below** (a restore that cannot be admitted now
+      re-prefills in full instead of erroring).
+      **WHAT IT DOES NOT COVER:** with `PREFIX_COMPRESS = 9` (the default in `config_local.py`),
+      `PrefixCacheStore.lookup(device=cuda)` rebuilds the entry's full bf16 KV in VRAM BEFORE the guard runs
+      (`prefix_cache.py:146-163` -> `kv_compress.py:224-242`). The guard prevents the larger tail-prefill peak
+      but not the decompression's own allocation: "before `to_device`" is not "before the restore allocates".
+      Filed as `[bug] PREFIX-HIT-DECOMPRESS-BEFORE-GUARD` below. The on-device arm runs `PREFIX_COMPRESS=None`
+      (the cell above), so it does not exercise that path.
+      **§8 answer (verbatim): no knob needed; reachable on the default path (`BatchScheduler._run` ->
+      `_run_serial` -> `generate`/`speculative_generate` -> `_adopt_prefix_hit`); nothing to plumb.**
+      `vaayu/server/config.py` is NOT touched.
+      **Evidence (2026-11-28, offline, no MiniMax run):** full suite `4441 passed, 92 skipped, 23 warnings in
+      369.59s (0:06:09)`; **the suite floor is now 4441 passed, 92 skipped** (the plan's minimum was 4403 / 92; Tasks 1 and 2 added
+      more tests than it predicted). Dense gate (`tests/test_dense_gate.py`, proves the dense path has no tier to charge):
+      Llama-3.2-1B `6 passed in 5.87s`, Llama-3.3-70B-exl3 `6 passed in 90.09s (0:01:30)`.
+- [x] **The backstop: BUILT as part of the fix above** (a declined restore re-prefills from a fresh cache and the
+      request is counted a miss). The HTTP-200-with-zero-tokens shape for OTHER mid-stream errors is its own row,
+      `MIDSTREAM-ERROR-SERVES-HTTP-200`.
+- [ ] **ON-DEVICE ARM (the stop rule for closing this row).** Rerun the cell above (13,925-token turn 1, 13,940-token
+      turn 2, `PREFIX_COMPRESS=None`, `MAX_SEQ_LEN=16384`) on the branch: the HIT must either serve with ids
+      identical to a cold re-prefill, or decline and serve in full (`prefix_hit=false`, `declines=1`) - never
+      the CUDA OOM. Until it runs, the fix is unit-tested and gate-clean but NOT measured on the card, and the
+      D1 Task 4 ABBA block stays `[!]`.
 - [ ] Where is the ceiling? 7.4 k served (row 31), 13.9 k fails 13/13 — bisect. Lower priority now that the
       mechanism is known: the ceiling is wherever `resident_bytes` crosses driver-free, so it is derivable
       rather than needing a search.
+
+## [bug] PREFIX-HIT-DECOMPRESS-BEFORE-GUARD — with `PREFIX_COMPRESS=9` (the default in `config_local.py`) a prefix-HIT's KV is decompressed into VRAM BEFORE the restore guard runs, so the guard cannot prevent that allocation. **Found 2026-11-28 while writing up PREFIX-HIT-RESTORE-OOM's fix; filed, not fixed**
+
+`PrefixCacheStore.lookup(device=cuda)` rebuilds the entry's full bf16 KV on the GPU (`prefix_cache.py:146-163`
+-> `kv_compress.py:224-242`) and only then does `_adopt_prefix_hit` call `_admit_prefix_restore`
+(`vaayu_base.py:6196`). The guard stops the larger tail-prefill peak, but the decompression's own allocation
+(the whole resident KV, ~GB at a 13.9 k chain) is outside its reach: on a card with no room for it the request
+can still CUDA-OOM inside `lookup`, the exact shape the guard was built to remove. The on-device arm of
+PREFIX-HIT-RESTORE-OOM runs `PREFIX_COMPRESS=None`, so nothing has measured this path.
+
+**Fix shape:** make the guard run before the decompression - either `lookup` takes an admit callback / the
+entry's decompressed byte count is available up front and checked first, or decompress to host and let the
+restore move it. **Re-open condition / priority:** do it before `PREFIX_COMPRESS=9` is relied on at contexts
+whose KV approaches driver-free VRAM; measure with `PREFIX_COMPRESS=9` on the same 13.9 k cell.
 
 ## [bug] MIDSTREAM-ERROR-SERVES-HTTP-200 — any error raised after the SSE headers are sent yields **HTTP 200 with `tokens: 0`**, so a client checking status codes reads success and gets nothing. **Found 2026-11-27 as the shape of PREFIX-HIT-RESTORE-OOM; filed separately because it is general, not prefix-specific**
 
