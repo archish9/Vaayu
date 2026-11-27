@@ -387,8 +387,18 @@ speculative path is the one every dense load takes. Nothing here is banked.
       length where the compacted park charges USED length. Still live as a rival explanation: the pre-fix code
       did compact, so a transient double-allocation (`contiguous()` copy + `pin_memory()` copy) caught by the
       1 Hz sampler fits the same numbers. Do not close the open item on this.
-- [ ] **Task 4 is probably measurable TODAY at `MAX_SEQ_LEN=16384`, so "blocked on D2" must not quietly
-      become permanent** (added 2026-11-25). **UPDATE 2026-11-27: Task 3 is now done at 32 k (10/10, above) and D2 is closed, so Task 4 is the next item on this row.** 16 k is the window Rudra actually runs, the one the ~13,926-
+- [!] **Task 4 — RAN 2026-11-27 AND IS NOW BLOCKED ON A NEW BUG, not pending.** The full mirrored ABBA block
+      executed at `MAX_SEQ_LEN=16384` / `PREFIX_COMPRESS=None` on MiniMax (4 boots, `pin, nopin, nopin, pin`,
+      3 two-turn sessions each) and **every one of the 12 prefix-HIT restores FAILED** — see
+      `[bug] PREFIX-HIT-RESTORE-OOM` below. **The 5 % trigger is UNMEASURABLE until that bug is fixed** and no
+      verdict was manufactured from the failures: the HIT `ttft_s` of 6.90-9.13 s is TIME-TO-FAILURE, not
+      time-to-first-token, so reading it as "pinning costs nothing" would be exactly backwards — nothing was
+      restored in either arm. Unblocks the moment a 13.9 k HIT serves; the rig is BUILT and reusable
+      (`docs/superpowers/specs/2026-11-25-D1-artifacts/` has the driver, the prompt snapshot and the one-line
+      pin patch), so the re-run is one command, not a rebuild. What the block cost: nothing yet — the arms
+      also proved the rig's premise (match 13,915 of 13,940) and re-confirmed this box's ~3 % positional
+      drift (cold TTFT climbed 82.1 -> 86.9 s monotonically across the four positions), which is why the
+      mirrored block is mandatory for a 5 % effect. Original text: 16 k is the window Rudra actually runs, the one the ~13,926-
       token chain and the ~3.3 GiB-per-entry figures above are quoted for, and the handoff's own advice is
       "stay at the 16 k window — we have not reproduced any of this at that size". Every failure that
       blocks Task 4 was measured at 32,768 with 21.5k-token requests. Prefix-HIT restore pricing is the
@@ -506,6 +516,64 @@ speculative path is the one every dense load takes. Nothing here is banked.
 the pool toward the measured over-capacity cliff where reuse collapses to ZERO rather than degrading —
 at 7.4 k a turn-2 match fell 7422/7517 -> 44/7517, TTFT 25.0 -> 51.3 s (row 31). Raising `MemoryMax` is
 unavailable: 28 GiB of 31 GB total already leaves ~1 GB for the desktop.
+
+## [bug] PREFIX-HIT-RESTORE-OOM — a ~100 % prefix-HIT request CUDA-OOMs mid-restore at a 13.9 k chain. **Found on device 2026-11-27, 12 of 12 across two code arms and four boots — deterministic.** This kills the engine's largest TTFT lever at the context length Rudra actually runs
+
+**Found by:** D1 Task 4's ABBA block (that task is now `[!]` blocked on this). **No fix attempted yet.**
+
+**The failure, verbatim:** `RuntimeError: CUDA OOM on model.layers.37. Not retried: the layer had already
+written this sequence's cache, so a second run would corrupt it; the KV cache is not truncated to make room
+either. Reduce prefill_chunk_size, the batch width N, the context length, or the expert VRAM budget.` —
+raised at `vaayu_base.py:6850` in `forward`, through the decode-graph runner.
+
+**Cell:** MiniMax-M2.7 EXL3, `flash_attention_2`, `MAX_SEQ_LEN=16384`, `PREFIX_COMPRESS=None`,
+`PREFIX_SESSIONS=3`, under `systemd-run --user --scope -p MemoryMax=28G`. Turn 1 = 13,925 tokens (cold),
+turn 2 = same `session_id`, 13,940 tokens, **13,915 matched**.
+
+| arm | pos | HIT failures | HIT `ttft_s` (time-to-FAILURE) | cold turn-1 `ttft_s` | prefix budget |
+|---|---|---|---|---|---|
+| pin | 1 | 3/3 | 6.92 / 6.93 / 9.13 | 82.12 / 83.16 / 82.57 | 11.33 GB |
+| nopin | 2 | 3/3 | 6.98 / 6.93 / 7.03 | 83.26 / 84.77 / 84.66 | 12.36 GB |
+| nopin | 3 | 3/3 | 7.06 / 7.03 / 7.09 | 85.70 / 86.93 / 86.39 | 12.33 GB |
+| pin | 4 | 3/3 | 6.93 / 6.90 / 8.66 | 84.77 / 85.86 / 85.32 | 12.07 GB |
+
+Every failed row: `tokens: 0`, `finish: "error"`, and **HTTP 200** — the SSE stream opens and then dies, so a
+client checking status codes alone reads success and the driver's own `first_content_s` is `None` because no
+content chunk ever arrives. Same family as the `sse-toolcall-wire-silence` lesson: status is not evidence of
+a served answer. **Rudra-facing consequence: a 12x TTFT win (82 s cold -> 7 s on a hit) is not merely absent
+at this chain length, it is a hard failure of the request.**
+
+**NOT pinning-related** (that was the hypothesis the ABBA order was able to kill for free): the `nopin` arm,
+which is shipped `main`, fails identically. The `pin` arm was today's park plus a pinned destination buffer
+(one line in `_compact_to_cpu`'s `out is None` allocation), NOT a revert to `e49081b` — both arms allocate
+zero device bytes in the park, so the comparison isolates host pinning and nothing else.
+
+**LEAD, with a mechanism and a test — not yet a diagnosis.** The expert VRAM tier is **7.35 GB** in all four
+boots, and the restore moves ~**3.53 GB** of KV (13,915 x 253,952 B) onto the device. D2's
+`rebased_tier_budget` (`vaayu/vram_plan.py`) re-applies the load-time inequality against MEASURED free VRAM
+only at the **prefill -> decode boundary** — and a ~100 % prefix-HIT request has no prefill pass, so the tier
+is never re-based for it and the restore collides with a tier sized for a different request. **This is
+D2's own open item firing on hardware** (its closed row: "a literal 100 % prefix-hit request (no prefill
+pass) has a unit test but no on-device arm"). To confirm or kill it, run one arm with the expert tier forced
+smaller; nobody has done that yet.
+
+**Probably NOT a fresh regression — it is size-dependent.** Row 31 recorded a WORKING turn-2 match at 7.4 k
+(7422/7517, TTFT 25.0 -> 51.3 s), so HIT restore serves at half this chain. What is new is that nobody had
+driven a 13.9 k HIT on device.
+
+**Reproduce in one command** (rig preserved, `docs/` is gitignored so copy it before a fresh clone):
+`docs/superpowers/specs/2026-11-25-D1-artifacts/` holds `d1_task4.py` (two-turn driver), `prompts.json`
+(13,923-token turn 1 + the appended turn 2), `pin_arm.patch` and `run_all.sh`. Set `PREFIX_COMPRESS=None` and
+`MAX_SEQ_LEN=16384` in `config_local.py` (md5 `caae6ccf7fd13745458e96b3e3909b79` is the pristine value —
+restore it byte-identical afterwards).
+
+**Open questions, in priority order:**
+- [ ] Does forcing the expert tier smaller make a 13.9 k HIT serve? That tests the lead directly.
+- [ ] Where is the ceiling? 7.4 k served (row 31), 13.9 k fails 12/12 — bisect.
+- [ ] Should a HIT restore re-base the tier the way the prefill boundary does, or be admitted against the
+      restore's own byte count? The second is the honest shape if the restore is simply not in any budget.
+- [ ] Should a failed restore fall back to a full re-prefill instead of erroring? A 82 s answer beats a 7 s
+      failure, and the pool already crops-and-restores elsewhere.
 
 ## [~] RUDRA-CTX-COMPACTION — a 78-min Rudra stress run on MiniMax-M2.7 spends **19 % of its wall clock on context compaction forced by `MAX_SEQ_LEN=16384`**. The ceiling can DOUBLE: flash's `S_max` is 32768 (measured on device 2026-11-24) at sdpa-16384's budget profile
 
