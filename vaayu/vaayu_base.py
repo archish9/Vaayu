@@ -7405,10 +7405,14 @@ class VaayuBaseModel(GenerationMixin):
         the restore fits in VRAM before touching the cache. A decline hands the
         popped entry back to the pool (restore_on_abort) and returns 0 -- before
         to_device, crop or enqueue_truncate can run, so neither the cache nor
-        the on-disk record is changed. Every adopted length is >= 1, so 0 is
-        unambiguous; the caller re-prefills from a fresh cache.
+        the on-disk record is changed. A 1-token prompt is declined too: the
+        clamp below would leave 0 positions, which callers read as a decline.
+        So every adopted length is >= 1 and 0 is unambiguous; the caller
+        re-prefills from a fresh cache. A decline also takes the lookup's
+        hit back out of the store's counters (record_declined_restore), so
+        requests.jsonl's prefix_hit stays true to what ran.
         """
-        if not self._admit_prefix_restore(kv, prompt_len):
+        if prompt_len <= 1 or not self._admit_prefix_restore(kv, prompt_len):
             from .prefix_cache import restore_on_abort
             sid = (session_id if session_id is not None
                    else _auto_session_id(token_ids))
@@ -7417,9 +7421,10 @@ class VaayuBaseModel(GenerationMixin):
                 print(f"[Vaayu-Prefix] WARNING: declined restore on session "
                       f"{sid!r}: the entry could not be put back; "
                       f"the pool loses it.")
+            self._prefix_cache.record_declined_restore(match_len)
             print(f"[Vaayu-Prefix] RESTORE DECLINED session={session_id} "
-                  f"match_len={match_len}/{prompt_len} — not enough VRAM to "
-                  f"restore the cached prefix; full prefill")
+                  f"match_len={match_len}/{prompt_len} — the cached prefix "
+                  f"cannot be restored; full prefill")
             return 0
         kv.to_device(self.running_device)
         if match_len >= prompt_len:

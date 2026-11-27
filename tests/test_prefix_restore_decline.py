@@ -6,6 +6,7 @@ a minimal fake `self`; CPU only, no model load.
 from types import SimpleNamespace
 
 import vaayu.prefix_cache as prefix_cache
+from vaayu.prefix_cache import PrefixCacheStore
 from vaayu.vaayu_base import VaayuBaseModel
 
 
@@ -29,11 +30,18 @@ class _Writer:
 
 
 def _model(admit, store=None):
+    asked = []
+
+    def guard(kv, prompt_len):
+        asked.append(prompt_len)
+        return admit
+
     return SimpleNamespace(
         running_device="cpu",
         _kv_writer=_Writer(),
-        _prefix_cache=store if store is not None else object(),
-        _admit_prefix_restore=lambda kv, prompt_len: admit,
+        _prefix_cache=store if store is not None else PrefixCacheStore(10 ** 6),
+        _admit_prefix_restore=guard,
+        asked=asked,
     )
 
 
@@ -55,9 +63,10 @@ def _spy_restore(monkeypatch, returns=True):
 
 def test_a_declined_restore_returns_zero_and_never_moves_the_cache(monkeypatch):
     _spy_restore(monkeypatch)
-    kv = _Kv()
-    assert _adopt(_model(False), kv) == 0
+    kv, m = _Kv(), _model(False)
+    assert _adopt(m, kv, match_len=10, prompt_len=12) == 0
     assert kv.calls == []
+    assert m.asked == [12], "the guard prices the PROMPT, not the matched prefix"
 
 
 def test_a_declined_restore_does_not_truncate_the_on_disk_record(monkeypatch):
@@ -69,7 +78,7 @@ def test_a_declined_restore_does_not_truncate_the_on_disk_record(monkeypatch):
 
 def test_a_declined_restore_puts_the_popped_entry_back(monkeypatch):
     seen = _spy_restore(monkeypatch)
-    store, kv = object(), _Kv()
+    store, kv = PrefixCacheStore(10 ** 6), _Kv()
     m = _model(False, store)
     _adopt(m, kv, match_len=10)
     assert len(seen) == 1
@@ -85,7 +94,7 @@ def test_a_declined_restore_survives_a_cache_that_cannot_be_re_parked(
     assert _adopt(_model(False), kv) == 0
     assert len(seen) == 1 and kv.calls == []
     out = capsys.readouterr().out
-    assert "[Vaayu-Prefix]" in out and "declin" in out.lower()
+    assert "WARNING: declined restore" in out and "could not be put back" in out
 
 
 def test_an_admitted_restore_is_unchanged(monkeypatch):
@@ -93,6 +102,7 @@ def test_an_admitted_restore_is_unchanged(monkeypatch):
     kv, m = _Kv(), _model(True)
     assert _adopt(m, kv, match_len=12, prompt_len=12) == 11   # clamped
     assert kv.calls == [("to_device", "cpu"), ("crop", 11)]
+    assert m.asked == [12], "the guard prices the PROMPT, not the matched prefix"
     assert m._kv_writer.truncates == [("s", 11)]
     assert seen == []
 
@@ -218,3 +228,24 @@ def test_speculative_generate_does_not_re_park_a_declined_entry_on_abort(
         VaayuBaseModel.speculative_generate(model, _PROMPT, max_new_tokens=2,
                                             session_id="s1")
     assert len(calls) == 1, "only _adopt_prefix_hit may re-park the entry"
+
+
+def test_a_one_token_prompt_is_declined_not_cropped_to_nothing(monkeypatch):
+    seen = _spy_restore(monkeypatch)
+    kv, m = _Kv(), _model(True)
+    assert _adopt(m, kv, match_len=1, prompt_len=1) == 0
+    assert kv.calls == [] and m._kv_writer.truncates == []
+    assert len(seen) == 1
+
+
+def test_a_declined_restore_is_counted_as_a_miss_in_the_store(monkeypatch):
+    """The engine derives requests.jsonl's prefix_hit / prefix_match_tokens from
+    the deltas of hits / matched_tokens across the request."""
+    _spy_restore(monkeypatch)
+    store = PrefixCacheStore(10 ** 6)
+    store.hits, store.matched_tokens = 1, 10      # what lookup() just counted
+    hits_before, matched_before = 0, 0
+    _adopt(_model(False, store), _Kv(), match_len=10)
+    assert (store.hits > hits_before) is False
+    assert store.matched_tokens - matched_before == 0
+    assert (store.misses, store.declines) == (1, 1)
