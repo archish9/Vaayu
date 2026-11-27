@@ -78,8 +78,17 @@ Status keys: `[ ]` pending · `[~]` in progress · `[!]` blocked · `[bug]` open
 Protocol: `CLAUDE.md` §6 (this ledger), §7 (all plans / RESULTS go in `docs/`, gitignored — so every row carries its
 own numbers), §8 (every change must reach the server; say if it is banked).
 
-**Suite floor (CURRENT, measured 2026-11-27 on `main` at the `d1-task5-floor-warning` merge): `4403 passed,
-92 skipped, 0 failed`** (**4495 collected**, 373.19 s, FOREGROUND, run by the controller on the MERGED result --
+**Suite floor (CURRENT, measured 2026-11-28 on branch `d1-q1-tier-starves-restore` at `3625474`): `4441 passed,
+92 skipped, 23 warnings in 370.11s (0:06:10)`** (FOREGROUND, run by the controller on the merged result -- not a
+subagent-reported line). Reconciled as the previous floor below `4403` + **38**, every one of them in the only two
+test files this branch added tests to: `tests/test_prefix_restore_decline.py` (new, 0 -> 10 collected) and
+`tests/test_admission_tier_eviction.py` (76 -> 104 collected, +28); 28 + 10 = 38 = 4441 - 4403 (`git diff --stat
+7d9df07..3625474 -- tests/` also shows one-line edits to `test_prefix_hit_bitwise_gate.py` and
+`test_speculative_prefix_reuse.py`, which add no tests). Gates on this branch: dense 1B 6/6 (5.87 s), dense 70B 6/6
+(90.09 s); fused-EXL3 not re-run (the guard admits with zero CUDA reads when there is no tier or an elastic one, and
+no engine path it touches changed for fused-EXL3 beyond that).
+Previous floor, for the record (measured 2026-11-27 on `main` at the `d1-task5-floor-warning` merge): `4403 passed,
+92 skipped, 0 failed` (**4495 collected**, 373.19 s, FOREGROUND, run by the controller on the MERGED result --
 not a subagent-reported line). Reconciled as the 4486 floor below + **9**, every one of them in the single new
 file `tests/test_prefix_floor_warning.py` (`pytest --collect-only -q` on that file = 9). Gates at that commit:
 dense 1B 6/6 (5.87 s), dense 70B 6/6 (90.66 s), fused-EXL3 3/3 (24.67 s) -- the prefix pool is shared infra,
@@ -637,7 +646,9 @@ restore it byte-identical afterwards).
       counter, so `requests.jsonl`'s `prefix_hit` / `prefix_match_tokens` stay truthful for a request that
       prefilled in full. **This also closes the backstop item below** (a restore that cannot be admitted now
       re-prefills in full instead of erroring).
-      **WHAT IT DOES NOT COVER:** with `PREFIX_COMPRESS = 9` (the default in `config_local.py`),
+      **WHAT IT DOES NOT COVER:** with `PREFIX_COMPRESS = 9` (set in this box's gitignored
+      `vaayu/server/config_local.py:98`; the SHIPPED default is `PREFIX_COMPRESS = None`,
+      `vaayu/server/config.py:240`, so this bites this box's configuration, not a fresh clone's),
       `PrefixCacheStore.lookup(device=cuda)` rebuilds the entry's full bf16 KV in VRAM BEFORE the guard runs
       (`prefix_cache.py:146-163` -> `kv_compress.py:224-242`). The guard prevents the larger tail-prefill peak
       but not the decompression's own allocation: "before `to_device`" is not "before the restore allocates".
@@ -651,7 +662,8 @@ restore it byte-identical afterwards).
       more tests than it predicted). Dense gate (`tests/test_dense_gate.py`, proves the dense path has no tier to charge):
       Llama-3.2-1B `6 passed in 5.87s`, Llama-3.3-70B-exl3 `6 passed in 90.09s (0:01:30)`.
 - [x] **The backstop: BUILT as part of the fix above** (a declined restore re-prefills from a fresh cache and the
-      request is counted a miss). The HTTP-200-with-zero-tokens shape for OTHER mid-stream errors is its own row,
+      request is counted a miss). CAVEAT: not total - under `PREFIX_COMPRESS=9` the decompression OOM inside
+      `lookup` can still escape, because it happens before the guard (`PREFIX-HIT-DECOMPRESS-BEFORE-GUARD`). The HTTP-200-with-zero-tokens shape for OTHER mid-stream errors is its own row,
       `MIDSTREAM-ERROR-SERVES-HTTP-200`.
 - [ ] **ON-DEVICE ARM (the stop rule for closing this row).** Rerun the cell above (13,925-token turn 1, 13,940-token
       turn 2, `PREFIX_COMPRESS=None`, `MAX_SEQ_LEN=16384`) on the branch: the HIT must either serve with ids
@@ -662,12 +674,12 @@ restore it byte-identical afterwards).
       mechanism is known: the ceiling is wherever `resident_bytes` crosses driver-free, so it is derivable
       rather than needing a search.
 
-## [bug] PREFIX-HIT-DECOMPRESS-BEFORE-GUARD — with `PREFIX_COMPRESS=9` (the default in `config_local.py`) a prefix-HIT's KV is decompressed into VRAM BEFORE the restore guard runs, so the guard cannot prevent that allocation. **Found 2026-11-28 while writing up PREFIX-HIT-RESTORE-OOM's fix; filed, not fixed**
+## [bug] PREFIX-HIT-DECOMPRESS-BEFORE-GUARD — with `PREFIX_COMPRESS=9` (this box's `config_local.py:98`; the shipped default is `None`, `config.py:240`) a prefix-HIT's KV is decompressed into VRAM BEFORE the restore guard runs, so the guard cannot prevent that allocation. **Found 2026-11-28 while writing up PREFIX-HIT-RESTORE-OOM's fix; filed, not fixed**
 
 `PrefixCacheStore.lookup(device=cuda)` rebuilds the entry's full bf16 KV on the GPU (`prefix_cache.py:146-163`
 -> `kv_compress.py:224-242`) and only then does `_adopt_prefix_hit` call `_admit_prefix_restore`
 (`vaayu_base.py:6196`). The guard stops the larger tail-prefill peak, but the decompression's own allocation
-(the whole resident KV, ~GB at a 13.9 k chain) is outside its reach: on a card with no room for it the request
+(the whole resident KV) is outside its reach: on a card with no room for it the request
 can still CUDA-OOM inside `lookup`, the exact shape the guard was built to remove. The on-device arm of
 PREFIX-HIT-RESTORE-OOM runs `PREFIX_COMPRESS=None`, so nothing has measured this path.
 
