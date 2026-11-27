@@ -6216,30 +6216,42 @@ class VaayuBaseModel(GenerationMixin):
             return True
         import dataclasses
         from .vram_plan import predict_peak_vram
-        need = int(predict_peak_vram(dataclasses.replace(shape, N=1), int(prompt_len)))
-        margin = int(getattr(self, "_expert_tier_margin_bytes", 0))
-        target = need + margin
-        free_before = int(torch.cuda.mem_get_info()[0])
-        if target <= free_before:
-            return True
-        old_budget = int(tier.budget_bytes)
-        tier.evict_until_free(target)
-        free_after = int(torch.cuda.mem_get_info()[0])
         _mib = 1024.0 ** 2
-        if free_after < target:
-            print(f"[Vaayu-VRAM] prefix restore declined: need {need / _mib:.0f} MiB "
-                  f"+ margin {margin / _mib:.0f} MiB, driver-free {free_before / _mib:.0f}"
-                  f" -> {free_after / _mib:.0f} MiB after eviction "
-                  f"(entry {int(kv.resident_bytes()) / _mib:.0f} MiB)")
+        # D3: a diagnostic must never be the crash. A failed reading or eviction
+        # resolves to DECLINE, not admit: declining costs a full re-prefill (slow,
+        # safe), admitting on a reading we do not have is the OOM this guard exists
+        # to stop. Everything that can raise sits BEFORE the `_rebase_cut` update,
+        # and the cap is the last raising step, so a raise never leaves a cut
+        # unrecorded or a record without its cut.
+        try:
+            need = int(predict_peak_vram(dataclasses.replace(shape, N=1), int(prompt_len)))
+            margin = int(getattr(self, "_expert_tier_margin_bytes", 0))
+            target = need + margin
+            free_before = int(torch.cuda.mem_get_info()[0])
+            if target <= free_before:
+                return True
+            tier.evict_until_free(target)
+            free_after = int(torch.cuda.mem_get_info()[0])
+            try:
+                entry = f"{int(kv.resident_bytes()) / _mib:.0f} MiB"
+            except Exception:              # noqa: BLE001
+                entry = "unknown"
+            if free_after < target:
+                print(f"[Vaayu-VRAM] prefix restore declined: need {need / _mib:.0f} MiB "
+                      f"+ margin {margin / _mib:.0f} MiB, driver-free "
+                      f"{free_before / _mib:.0f} -> {free_after / _mib:.0f} MiB after "
+                      f"eviction (entry {entry})")
+                return False
+            before, after = cap_tier_after_admission_eviction(self, tier)
+        except Exception as _e:            # noqa: BLE001
+            print(f"[Vaayu-VRAM] prefix restore declined: admission failed with "
+                  f"{type(_e).__name__}: {_e}")
             return False
-        new_budget = int(tier.current_usage)
-        tier.set_budget(new_budget)
-        self._rebase_cut = getattr(self, "_rebase_cut", 0) + (old_budget - new_budget)
+        self._rebase_cut = getattr(self, "_rebase_cut", 0) + (before - after)
         print(f"[Vaayu-VRAM] prefix restore admitted: need {need / _mib:.0f} MiB "
               f"+ margin {margin / _mib:.0f} MiB, driver-free {free_before / _mib:.0f}"
-              f" -> {free_after / _mib:.0f} MiB, tier budget {old_budget / _mib:.0f}"
-              f" -> {new_budget / _mib:.0f} MiB "
-              f"(entry {int(kv.resident_bytes()) / _mib:.0f} MiB)")
+              f" -> {free_after / _mib:.0f} MiB, tier budget {before / _mib:.0f}"
+              f" -> {after / _mib:.0f} MiB (entry {entry})")
         return True
 
     def _release_failed_forward(self, held, batch, exc=None) -> None:

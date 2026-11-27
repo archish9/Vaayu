@@ -641,3 +641,29 @@ def test_restore_charges_the_forward_not_just_the_kv(geo, gpu, cuda_reads):
     m._admit_prefix_restore(kv, N_TOKENS)
     assert tier.calls and tier.calls[0] == _restore_need(geo)
     assert tier.calls[0] > kv.resident_bytes()
+
+
+@pytest.mark.parametrize("geo", ALL)
+def test_restore_adds_its_cut_to_an_outstanding_rebase_cut(geo, gpu, cuda_reads):
+    target = _restore_need(geo) + RESTORE_MARGIN
+    short = 256 * MB
+    gpu["free"] = target - short
+    tier = FakeTier(2 * GB, gpu)
+    m = _fake_restore_model(tier, shape_for(geo), RESTORE_MARGIN)
+    m._rebase_cut = 500 * MB
+    assert m._admit_prefix_restore(_Kv(), N_TOKENS) is True
+    assert m._rebase_cut == 500 * MB + short
+
+
+@pytest.mark.parametrize("geo", ALL)
+def test_restore_declines_when_a_reading_raises(geo, gpu, cuda_reads, monkeypatch):
+    gpu["free"] = 0
+    tier = FakeTier(2 * GB, gpu)
+    m = _fake_restore_model(tier, shape_for(geo), RESTORE_MARGIN)
+
+    def boom(*a, **k):
+        raise RuntimeError("driver gone")
+
+    monkeypatch.setattr(torch.cuda, "mem_get_info", boom)
+    assert m._admit_prefix_restore(_Kv(), N_TOKENS) is False
+    assert m._rebase_cut == 0 and tier.set_budget_calls == []
