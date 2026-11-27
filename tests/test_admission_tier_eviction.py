@@ -66,8 +66,10 @@ class FakeTier:
         self.budget_bytes = int(usage if budget is None else budget)
         self.gpu, self.lands, self.fraction = gpu, lands, fraction
         self.calls: list = []
+        self.set_budget_calls: list = []
 
     def set_budget(self, budget_bytes):
+        self.set_budget_calls.append(int(budget_bytes))
         assert int(budget_bytes) >= self.current_usage, "the fake does not model eviction here"
         self.budget_bytes = int(budget_bytes)
         return 0
@@ -502,3 +504,140 @@ def test_the_wrapper_replans_a_refusal_once_with_one_eviction_per_plan(name, gpu
     msg = str(ei.value)
     assert "re-planned once" in msg and "reclaimed 0.00 GiB" in msg
     assert "re-planning once" in capsys.readouterr().out
+
+
+# --- _admit_prefix_restore: a prefix-HIT restore charged against driver-free VRAM ---
+
+class _Kv:
+    def __init__(self, nbytes=1 * GB):
+        self._n = int(nbytes)
+
+    def resident_bytes(self):
+        return self._n
+
+
+def _fake_restore_model(tier, shape, margin=0):
+    m = VaayuBaseModel.__new__(VaayuBaseModel)
+    m._expert_vram_cache = tier
+    m._vram_shape = shape
+    m._expert_tier_margin_bytes = margin
+    m._elastic_tier = None
+    m._rebase_cut = 0
+    return m
+
+
+@pytest.fixture
+def cuda_reads(gpu, monkeypatch):
+    """CUDA present; counts mem_get_info reads."""
+    reads = {"n": 0}
+
+    def _mgi(*a, **k):
+        reads["n"] += 1
+        return (gpu["free"], 16 * GB)
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", _mgi)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    return reads
+
+
+RESTORE_MARGIN = 128 * MB
+
+
+def _restore_need(name):
+    import dataclasses
+    return predict_peak_vram(dataclasses.replace(shape_for(name), N=1), N_TOKENS)
+
+
+@pytest.mark.parametrize("geo", ALL)
+def test_restore_admits_without_touching_the_tier_when_free_covers_it(geo, gpu, cuda_reads):
+    gpu["free"] = _restore_need(geo) + RESTORE_MARGIN + 1
+    tier = FakeTier(2 * GB, gpu)
+    m = _fake_restore_model(tier, shape_for(geo), RESTORE_MARGIN)
+    assert m._admit_prefix_restore(_Kv(), N_TOKENS) is True
+    assert tier.calls == [] and tier.set_budget_calls == []
+
+
+@pytest.mark.parametrize("geo", ALL)
+def test_restore_evicts_exactly_the_shortfall_then_admits(geo, gpu, cuda_reads, capsys):
+    target = _restore_need(geo) + RESTORE_MARGIN
+    short = 256 * MB
+    gpu["free"] = target - short
+    tier = FakeTier(2 * GB, gpu)
+    m = _fake_restore_model(tier, shape_for(geo), RESTORE_MARGIN)
+    assert m._admit_prefix_restore(_Kv(), N_TOKENS) is True
+    assert tier.calls == [target]
+    assert tier.set_budget_calls == [2 * GB - short]
+    assert m._rebase_cut == short
+    assert "[Vaayu-VRAM]" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("geo", ALL)
+def test_restore_declines_when_the_eviction_frees_less_than_asked(geo, gpu, cuda_reads):
+    gpu["free"] = _restore_need(geo) + RESTORE_MARGIN - 512 * MB
+    tier = FakeTier(2 * GB, gpu, fraction=0.3)
+    m = _fake_restore_model(tier, shape_for(geo), RESTORE_MARGIN)
+    assert m._admit_prefix_restore(_Kv(), N_TOKENS) is False
+
+
+@pytest.mark.parametrize("geo", ALL)
+def test_restore_declines_without_capping_an_empty_tier(geo, gpu, cuda_reads):
+    gpu["free"] = _restore_need(geo) + RESTORE_MARGIN - 512 * MB
+    tier = FakeTier(0, gpu, budget=3 * GB)
+    m = _fake_restore_model(tier, shape_for(geo), RESTORE_MARGIN)
+    assert m._admit_prefix_restore(_Kv(), N_TOKENS) is False
+    assert tier.set_budget_calls == [] and m._rebase_cut == 0
+
+
+@pytest.mark.parametrize("geo", ALL)
+def test_restore_does_not_cap_the_budget_on_a_decline(geo, gpu, cuda_reads):
+    gpu["free"] = _restore_need(geo) + RESTORE_MARGIN - 512 * MB
+    tier = FakeTier(2 * GB, gpu, fraction=0.3, budget=3 * GB)
+    m = _fake_restore_model(tier, shape_for(geo), RESTORE_MARGIN)
+    assert m._admit_prefix_restore(_Kv(), N_TOKENS) is False
+    assert tier.budget_bytes == 3 * GB and tier.set_budget_calls == []
+    assert m._rebase_cut == 0
+
+
+def test_restore_is_a_noop_without_a_tier(gpu, cuda_reads, capsys):
+    m = _fake_restore_model(None, shape_for(ALL[0]))
+    assert m._admit_prefix_restore(_Kv(), N_TOKENS) is True
+    assert cuda_reads["n"] == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_restore_is_a_noop_without_cuda(gpu, cuda_reads, monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    tier = FakeTier(2 * GB, gpu)
+    m = _fake_restore_model(tier, shape_for(ALL[0]))
+    assert m._admit_prefix_restore(_Kv(), N_TOKENS) is True
+    assert cuda_reads["n"] == 0
+    assert tier.calls == [] and tier.set_budget_calls == []
+
+
+def test_restore_is_a_noop_on_an_elastic_tier_load(gpu, cuda_reads):
+    tier = FakeTier(2 * GB, gpu)
+    m = _fake_restore_model(tier, shape_for(ALL[0]))
+    m._elastic_tier = object()
+    assert m._admit_prefix_restore(_Kv(), N_TOKENS) is True
+    assert cuda_reads["n"] == 0
+    assert tier.calls == [] and tier.set_budget_calls == []
+
+
+def test_restore_admits_when_the_shape_is_missing(gpu, cuda_reads):
+    tier = FakeTier(2 * GB, gpu)
+    m = _fake_restore_model(tier, None)
+    assert m._admit_prefix_restore(_Kv(), N_TOKENS) is True
+    assert cuda_reads["n"] == 0
+    assert tier.calls == [] and tier.set_budget_calls == []
+
+
+@pytest.mark.parametrize("geo", ALL)
+def test_restore_charges_the_forward_not_just_the_kv(geo, gpu, cuda_reads):
+    kv = _Kv(64 * MB)
+    gpu["free"] = 0
+    tier = FakeTier(2 * GB, gpu)
+    m = _fake_restore_model(tier, shape_for(geo), 0)
+    m._admit_prefix_restore(kv, N_TOKENS)
+    assert tier.calls and tier.calls[0] == _restore_need(geo)
+    assert tier.calls[0] > kv.resident_bytes()

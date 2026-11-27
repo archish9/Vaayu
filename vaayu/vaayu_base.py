@@ -6193,6 +6193,55 @@ class VaayuBaseModel(GenerationMixin):
                   "nothing to evict, the tier stays at 0 for this request")
         return _new
 
+    def _admit_prefix_restore(self, kv, prompt_len: int) -> bool:
+        """Charge a prefix-HIT restore (and its tail prefill) against driver-free
+        VRAM, yielding expert-tier bytes for exactly what it needs. True = the
+        restore may proceed, False = decline (fall back to a full prefill).
+
+        The figure is `predict_peak_vram` at N=1 for the full prompt length, not
+        the KV entry's own bytes: the restore is followed by a forward whose
+        working set the plan prices. A no-op (True) with no tier, no CUDA, an
+        elastic tier (it owns the budget per request) or no plan shape -- a
+        diagnostic never becomes the crash.
+
+        The budget is capped to the tier's post-eviction usage ONLY after the
+        eviction covered the need; a decline leaves the budget alone, because the
+        full re-prefill that follows needs its retention budget. The cut is added
+        to `_rebase_cut` (relative, like `_rebase_expert_tier`) so the next
+        boundary re-base or the refund hook hands it back."""
+        tier = getattr(self, "_expert_vram_cache", None)
+        shape = getattr(self, "_vram_shape", None)
+        if (tier is None or shape is None or not torch.cuda.is_available()
+                or getattr(self, "_elastic_tier", None) is not None):
+            return True
+        import dataclasses
+        from .vram_plan import predict_peak_vram
+        need = int(predict_peak_vram(dataclasses.replace(shape, N=1), int(prompt_len)))
+        margin = int(getattr(self, "_expert_tier_margin_bytes", 0))
+        target = need + margin
+        free_before = int(torch.cuda.mem_get_info()[0])
+        if target <= free_before:
+            return True
+        old_budget = int(tier.budget_bytes)
+        tier.evict_until_free(target)
+        free_after = int(torch.cuda.mem_get_info()[0])
+        _mib = 1024.0 ** 2
+        if free_after < target:
+            print(f"[Vaayu-VRAM] prefix restore declined: need {need / _mib:.0f} MiB "
+                  f"+ margin {margin / _mib:.0f} MiB, driver-free {free_before / _mib:.0f}"
+                  f" -> {free_after / _mib:.0f} MiB after eviction "
+                  f"(entry {int(kv.resident_bytes()) / _mib:.0f} MiB)")
+            return False
+        new_budget = int(tier.current_usage)
+        tier.set_budget(new_budget)
+        self._rebase_cut = getattr(self, "_rebase_cut", 0) + (old_budget - new_budget)
+        print(f"[Vaayu-VRAM] prefix restore admitted: need {need / _mib:.0f} MiB "
+              f"+ margin {margin / _mib:.0f} MiB, driver-free {free_before / _mib:.0f}"
+              f" -> {free_after / _mib:.0f} MiB, tier budget {old_budget / _mib:.0f}"
+              f" -> {new_budget / _mib:.0f} MiB "
+              f"(entry {int(kv.resident_bytes()) / _mib:.0f} MiB)")
+        return True
+
     def _release_failed_forward(self, held, batch, exc=None) -> None:
         """D2 (c): hand back what a forward that is dying still holds on the
         device -- the streamed layer's weights (its `free_from_gpu` sits after the
