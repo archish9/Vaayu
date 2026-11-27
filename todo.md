@@ -519,7 +519,7 @@ unavailable: 28 GiB of 31 GB total already leaves ~1 GB for the desktop.
 
 ## [bug] PREFIX-HIT-RESTORE-OOM — a ~100 % prefix-HIT request CUDA-OOMs mid-restore at a 13.9 k chain. **Found on device 2026-11-27, 12 of 12 across two code arms and four boots — deterministic.** This kills the engine's largest TTFT lever at the context length Rudra actually runs
 
-**Found by:** D1 Task 4's ABBA block (that task is now `[!]` blocked on this). **No fix attempted yet.**
+**Found by:** D1 Task 4's ABBA block (that task is now `[!]` blocked on this). **Root-caused 2026-11-27; no fix built yet.**
 
 **The failure, verbatim:** `RuntimeError: CUDA OOM on model.layers.37. Not retried: the layer had already
 written this sequence's cache, so a second run would corrupt it; the KV cache is not truncated to make room
@@ -548,14 +548,37 @@ which is shipped `main`, fails identically. The `pin` arm was today's park plus 
 (one line in `_compact_to_cpu`'s `out is None` allocation), NOT a revert to `e49081b` — both arms allocate
 zero device bytes in the park, so the comparison isolates host pinning and nothing else.
 
-**LEAD, with a mechanism and a test — not yet a diagnosis.** The expert VRAM tier is **7.35 GB** in all four
-boots, and the restore moves ~**3.53 GB** of KV (13,915 x 253,952 B) onto the device. D2's
-`rebased_tier_budget` (`vaayu/vram_plan.py`) re-applies the load-time inequality against MEASURED free VRAM
-only at the **prefill -> decode boundary** — and a ~100 % prefix-HIT request has no prefill pass, so the tier
-is never re-based for it and the restore collides with a tier sized for a different request. **This is
-D2's own open item firing on hardware** (its closed row: "a literal 100 % prefix-hit request (no prefill
-pass) has a unit test but no on-device arm"). To confirm or kill it, run one arm with the expert tier forced
-smaller; nobody has done that yet.
+**ROOT-CAUSED 2026-11-27 — the expert VRAM tier starves the restore. Q1 answered on device, two arms, one
+pair each** (`.superpowers/sdd/2026-11-27-D1-q1-tier-off/`, rig copied to the D1 artifacts dir):
+
+| arm | tier at load | driver-free AT the restore | restore needs | HIT `ttft_s` | `tokens` | `finish` |
+|---|---|---|---|---|---|---|
+| `on` (shipped main + instrumentation) | 7.34 GB budget, 4.64 GB in use | **2,284,978,176 B (2.28 GB)** | 3,540,090,880 B | 7.07 | **0** | **error** |
+| `off` (same + tier forced to 0) | none (`expert_vram_cache_gb: None`) | **7,633,567,744 B (7.63 GB)** | 3,540,090,880 B | 7.12 | **16** | **length** |
+
+`2.28 GB < 3.54 GB` fails; `7.63 GB > 3.54 GB` serves. **Forcing the tier smaller makes the 13.9 k HIT
+serve — the lead is confirmed.** The control also makes it 13 of 13.
+
+**Two things the original lead got WRONG, corrected here:**
+1. **The restore itself never fails.** `[D1-Q1] restore AFTER` prints driver-free UNCHANGED at
+   `2,284,978,176 B` — the 3.54 GB of KV lands inside PyTorch's already-reserved pool, so `to_device`
+   completes. The OOM is the **25-token tail-prefill forward** (match 13,915 of 13,940) dying at
+   `model.layers.37` with no workspace left. Fix the restore's admission, not the copy.
+2. **The boundary re-base DOES run on this request.** A ~100 % HIT is not a 0-prefill request: the 25-token
+   tail gives it a prefill pass, and `tier re-base: ... budget 7004 -> 4428 MiB` fires **33 ms before** the
+   restore. It does not help, because the tail prefill then **refills the tier right back up to that new
+   budget** (usage `4,641,635,460 B` by the time the restore runs) — the re-base cuts the budget BEFORE the
+   bytes the restore is about to need are knowable, and nothing re-checks after.
+
+**`ttft_s ~7.1 s` is time-to-failure on the control AND the true HIT cost on the probe** (7.07 vs 7.12) —
+the OOM lands at the very end of the tail prefill, so the two coincide. The 12x win is real: 82.07 s cold ->
+7.12 s served.
+
+**Tier-off is NOT the fix — it costs 4.6x cold TTFT.** Same boot, same pair: cold turn 1 went
+**82.07 s -> 376.27 s** (and the 1,500-token warm 22.73 -> 46.65 s), because prefill retention is sized off
+the tier budget (`moe_patch.py:3435-3445`, the same coupling D2 measured). A fix must yield tier bytes only
+for the restore that needs them and refund them after, which is what D2's `_rebase_cut` machinery already
+does in the other direction.
 
 **Probably NOT a fresh regression — it is size-dependent.** Row 31 recorded a WORKING turn-2 match at 7.4 k
 (7422/7517, TTFT 25.0 -> 51.3 s), so HIT restore serves at half this chain. What is new is that nobody had
@@ -568,12 +591,20 @@ driven a 13.9 k HIT on device.
 restore it byte-identical afterwards).
 
 **Open questions, in priority order:**
-- [ ] Does forcing the expert tier smaller make a 13.9 k HIT serve? That tests the lead directly.
-- [ ] Where is the ceiling? 7.4 k served (row 31), 13.9 k fails 12/12 — bisect.
-- [ ] Should a HIT restore re-base the tier the way the prefill boundary does, or be admitted against the
-      restore's own byte count? The second is the honest shape if the restore is simply not in any budget.
-- [ ] Should a failed restore fall back to a full re-prefill instead of erroring? A 82 s answer beats a 7 s
-      failure, and the pool already crops-and-restores elsewhere.
+- [x] **ANSWERED 2026-11-27 — yes.** Forcing the expert tier smaller makes a 13.9 k HIT serve (table above).
+- [ ] **THE FIX, and it is now a design decision, not an investigation.** Admit the restore against its OWN
+      byte count: `kv.resident_bytes()` is already on the cache object and the single live call site is
+      `_adopt_prefix_hit` (`vaayu_base.py:7335`; `batch.py`'s N>1 site at `:7914` is not reachable per
+      CLAUDE.md §8). Shape: before `to_device`, evict the tier until `driver-free >= resident_bytes +
+      margin`, refund through `_rebase_cut` after the request — and re-check AFTER the tail prefill refills
+      the tier, which is the step the boundary re-base is missing. Needs a knob decision (§8) and a
+      derived-not-literal margin (§5).
+- [ ] **The backstop, independent of the above.** Should a restore that cannot be admitted fall back to a
+      full re-prefill instead of erroring? A 82 s answer beats a 7 s failure, and on a 16 GB box a long
+      enough chain will not fit however the tier yields. Also fixes the HTTP-200-with-zero-tokens shape.
+- [ ] Where is the ceiling? 7.4 k served (row 31), 13.9 k fails 13/13 — bisect. Lower priority now that the
+      mechanism is known: the ceiling is wherever `resident_bytes` crosses driver-free, so it is derivable
+      rather than needing a search.
 
 ## [~] RUDRA-CTX-COMPACTION — a 78-min Rudra stress run on MiniMax-M2.7 spends **19 % of its wall clock on context compaction forced by `MAX_SEQ_LEN=16384`**. The ceiling can DOUBLE: flash's `S_max` is 32768 (measured on device 2026-11-24) at sdpa-16384's budget profile
 
