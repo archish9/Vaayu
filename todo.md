@@ -74,7 +74,7 @@ Measured so far (all CLOSED, full text + numbers in `todo-backlog.md` ARCHIVE):
 - **S53** MiniMax-M2.7 (MoE EXL3, streamed): batching **0.60× (1.67× SLOWER)** — routing union per chunk.
 - **S54** Llama-3.3-70B (dense EXL3, streamed): batching **1.25× FASTER** — shared weights, no union.
 
-Status keys: `[ ]` pending · `[~]` in progress · `[!]` blocked · `[bug]` open bug/regression.
+Status keys: `[ ]` pending · `[~]` in progress · `[x]` done and verified · `[!]` blocked · `[bug]` open bug/regression.
 Protocol: `CLAUDE.md` §6 (this ledger), §7 (all plans / RESULTS go in `docs/`, gitignored — so every row carries its
 own numbers), §8 (every change must reach the server; say if it is banked).
 
@@ -410,8 +410,12 @@ speculative path is the one every dense load takes. Nothing here is banked.
       unusable as a served cost — the request failed in decode right after it, exactly the reading this row
       warns against (and see that bug's corrected item: the figure is a genuine engine first-token time, which
       makes it MORE tempting to misread, not less); what it DID bank for this row is cold turn 1
-      **82.062 s** versus shipped main's 82.068 s, so the restore guard costs the cold turn nothing and the
-      positional baseline is unchanged. **The 5 % trigger is UNMEASURABLE until that bug is fixed** and no
+      **82.062 s** versus shipped main's 82.068 s, i.e. the positional baseline is unchanged. **Do NOT bank
+      that as "the restore guard costs the cold turn nothing"** — it costs nothing only because the guard's cut
+      was refunded inside the same request, so a fix that makes the cut survive can REGRESS cold turn 1 (that
+      arm evicted 4502 MiB to admit a 9 MiB entry, `need` being priced at the full 13,925-token prompt). This
+      row's cold baseline must be re-measured on whatever tree finally serves the HIT, not inherited.
+      **The 5 % trigger is UNMEASURABLE until that bug is fixed** and no
       verdict was manufactured from the failures: the HIT `ttft_s` of 6.90-9.13 s is TIME-TO-FAILURE, not
       time-to-first-token, so reading it as "pinning costs nothing" would be exactly backwards — nothing was
       restored in either arm. Unblocks the moment a 13.9 k HIT serves; the rig is BUILT and reusable
@@ -735,24 +739,73 @@ restore it byte-identical afterwards).
       was served** — HIT `ttft_s` **7.081 s** against the <=9.0 s bar, a real engine first-token time, yet the
       client received no content (`first_content_s` None, `chunks_sent` 1 = the 242-byte preamble,
       `decode_tok_s` null) and the request died in decode at 8.53 s; the broken `on` arm scored 7.068 s on this
-      same clock, so the figure does not separate a served HIT from a failed one; **bar 3 PASS** — cold turn 1
-      **82.062 s** against the <=90.3 s bar, versus main's 82.068 s, so the guard costs the cold turn NOTHING;
-      **bar 4 FAIL** — decode STARTED on a tier the refund had just restored to 7016 MiB and died there, so it
-      never completed a step: no tok/s exists (`decode_tok_s` null, token summary `vram=0hit/0miss/0evict
-      hit_rate=n/a`). The tier was non-empty; that was the problem, not the bar; **bar 5 PASS** — `config_local.py`
-      md5 `caae6ccf7fd13745458e96b3e3909b79`, byte-identical, `MAX_SEQ_LEN = 32768` / `PREFIX_COMPRESS = 9`
-      restored, tree clean apart from the pre-existing `M notes.md`.
+      same clock, so the figure does not separate a served HIT from a failed one; **bar 3 PASS — but it is an
+      ARTEFACT OF THE DEFECT, not a property of the guard, and ATTEMPT 2 MUST RE-MEASURE IT RATHER THAN
+      INHERIT IT** — cold turn 1 **82.062 s** against the <=90.3 s bar, versus main's 82.068 s, i.e. zero cost,
+      *because the cut was handed straight back*. The same log shows the hazard a surviving cut would carry:
+      turn 1 evicted **4502 MiB to admit a 9 MiB entry** (`server.log:359` admitted `need 4485 MiB`, tier
+      `7016 -> 2514 MiB`, `entry 9 MiB`; `:362` refunds `+4502 MiB`), because `need` is priced at the FULL
+      13,925-token prompt regardless of the 39-token match. A cut that actually survived would therefore run a
+      13,886-token FULL prefill on a ~2.5 GB tier — exactly the regime `_refund_expert_tier`'s own docstring
+      measured at warm TTFT **129.22 -> 219.05 s** on MiniMax at 21,551 tokens, with budget-vs-TTFT Spearman
+      -0.9856. So ATTEMPT 2 must price `need` against the UNMATCHED tail, not the whole prompt, or it trades
+      the HIT crash for a cold/warm-prefill regression;
+      **bar 4 FAIL** — decode STARTED on a non-empty tier and died there, so it never completed a step: no
+      tok/s exists (`decode_tok_s` null, token summary `vram=0hit/0miss/0evict hit_rate=n/a`). **The figure
+      decode actually started on is 5886 MiB, not 7016**: the refund restored 7016 MiB, and then the
+      prefill->decode boundary re-base (`server.log:390`, `tier re-base: driver-free 3399 MiB, margin 205 MiB,
+      budget 7016 -> 5886 MiB (planned 7018 MiB)`) cut it to **5886 MiB** before the decode pass that OOMed.
+      **UNSETTLED, and ATTEMPT 2 must settle it:** that line prints only the BUDGET, so whether the 1130 MiB
+      shrink returned any VRAM to the DRIVER is unknown — a budget cut is not an eviction, and even an
+      eviction returns only 13-78 % of what it frees (20 MiB allocator-segment physics, `cuda_allocator_partial_free`).
+      Settle it by reading `torch.cuda.mem_get_info()[0]` immediately AFTER the re-base, next to the
+      driver-free it already reads before, and printing both -- one line in `_rebase_expert_tier`, which
+      already reads driver-free at entry. The tier was non-empty either way; that was the problem, not the bar;
+      **bar 5 PASS** — `vaayu/server/config_local.py` md5 `caae6ccf7fd13745458e96b3e3909b79`, byte-identical,
+      `MAX_SEQ_LEN = 32768` / `PREFIX_COMPRESS = 9` restored, tree clean apart from the pre-existing
+      `M notes.md`.
       The mechanism is the previous item's `_rebase_cut` double-write. Evidence doc
       `docs/superpowers/specs/2026-11-28-prefix-hit-restore-admission-RESULTS.md`, raw arm under
       `docs/superpowers/specs/2026-11-28-prefix-hit-restore-admission-arm/` and
       `.superpowers/sdd/2026-11-27-prefix-hit-restore-admission/d1t4-none-1.*`.
+      **PROVENANCE GAP, fixed in the rig 2026-11-28:** `env.json` records no git sha, so this arm's tree could
+      only be corroborated circumstantially (an empty `git diff --stat vaayu/` printed by the script, plus plan
+      budgets matching the reference arms). The rig now records it itself — `d1_q1.py` writes
+      `rev-parse HEAD`, branch, `status --porcelain` and `diff --stat -- vaayu/ tests/` into the arm JSON as
+      `res["git"]`, and `run_q1.sh` echoes the sha before the boot. The right long-term home is `env.json`,
+      written by the server; that is engine code and was NOT changed here.
+- [ ] **THE MISSING OFFLINE TEST — an ATTEMPT 2 deliverable, and the reason an inert change went 4441-green.**
+      One invariant test that drives `_admit_prefix_restore` to a cut, then evaluates `_refund_expert_tier`'s own
+      predicate (the in-forward hook's `self._moe_prefill_pass and _already_reset`), and asserts the budget is
+      **STILL CUT** afterwards. Nothing in the suite asserted that the guard's cut survives to the work it was
+      taken for; `tests/test_admission_tier_eviction.py:647` asserts the opposite behaviour (the cut landing in
+      `_rebase_cut` for the refund to return), which is why 4441 passed over a change that does nothing on
+      device. Seconds to run, and it fails on today's tree — write it BEFORE the next arm, not after.
 - [ ] **ON-DEVICE ARM, ATTEMPT 2 (the stop rule for closing this row) — blocked on a fix that survives the
-      refund.** Same cell, same rig (`run_q1.sh none 1` in
-      `.superpowers/sdd/2026-11-27-prefix-hit-restore-admission/`, which is one command and needs no rebuild;
-      the `none` arm applies no patch, because `probe_instr_only.patch`'s context is the `kv.to_device(...)` line
-      the fix rewrote). The HIT must either serve with ids identical to a cold re-prefill, or decline and serve
-      in full (`prefix_hit=false`, `declines=1`) - never the CUDA OOM. Until that passes, the D1 Task 4 ABBA
-      block stays `[!]`.
+      refund.** Same cell. **Two candidate fixes, and the general one may be the better buy:**
+      (a) the narrow one — stop sharing `self._rebase_cut` between the admission cut and the refund, or make the
+      in-forward refund skip the pass the admission just made room for; the yield must reach DECODE, and `need`
+      must be priced against the UNMATCHED tail (see bar 3 above, or it regresses cold/warm prefill);
+      (b) the general one — **`[bug] ADMISSION-COUNTS-UNUSABLE-POOL` below explicitly says it SUBSUMES this
+      fix**, and its re-open condition is "when a second narrow site would otherwise be added", which (a) now
+      meets. This arm hands that row a fresh datum: **1.03 GiB reserved-but-unallocated at the OOM** against a
+      263.85 MiB reserve on shipped `main`'s arm — i.e. the optimistic `reusable_pool` term grew 4x on the
+      fixed tree and still did not correspond to spendable VRAM. Weigh (b) against (a) before building (a) a
+      second time; do NOT add a third VRAM-reasoning site.
+      **Rig** (one command, no rebuild): `bash run_q1.sh none 1` from
+      `.superpowers/sdd/2026-11-27-prefix-hit-restore-admission/` — the `none` arm applies NO patch, because
+      `probe_instr_only.patch`'s context is the `kv.to_device(...)` line the fix rewrote. **CAVEAT, same as this
+      row's older rig paragraph: BOTH rig trees are GITIGNORED** (`.superpowers/sdd/.gitignore:1` and
+      `.gitignore:32` for `docs/`), so they do NOT survive a fresh clone — copy `run_q1.sh`, `d1_q1.py` and
+      `prompts.json` out before relying on them, and if they are gone, rebuild from this row's cell: one pair,
+      turn 1 13,925 tokens cold, turn 2 the same text plus a short suffix on the SAME `session_id` (13,940
+      tokens, 13,915 matched), `MAX_SEQ_LEN=16384` / `PREFIX_COMPRESS=None` in `vaayu/server/config_local.py`
+      (pristine md5 `caae6ccf7fd13745458e96b3e3909b79` — restore it byte-identical), under
+      `systemd-run --user --scope -p MemoryMax=28G`, FOREGROUND.
+      **Stop rule:** the HIT must either serve with ids identical to a cold re-prefill, or decline and serve
+      in full (`prefix_hit=false`, `declines=1`) - never the CUDA OOM. Re-measure cold turn 1 in the same arm
+      (do not inherit the 82.062 s PASS) and report the tier budget decode actually starts on. Until that
+      passes, the D1 Task 4 ABBA block stays `[!]`.
 - [ ] Where is the ceiling? 7.4 k served (row 31), 13.9 k fails 13/13 — bisect. Lower priority now that the
       mechanism is known: the ceiling is wherever `resident_bytes` crosses driver-free, so it is derivable
       rather than needing a search.
@@ -809,6 +862,16 @@ TTFT and refusal rate at 2k/8k/16k, both MoE checkpoints, before and after.
 
 **Re-open condition / priority:** do this when a non-prefix-HIT request shows the same shape, or when a
 second narrow site would otherwise be added. Do NOT add a third VRAM-reasoning site instead.
+
+**THE RE-OPEN CONDITION ARGUABLY FIRED, 2026-11-28.** PREFIX-HIT-RESTORE-OOM's narrow fix was measured on
+device and REFUTED (the guard's cut is refunded inside the same request), so its ATTEMPT 2 is about to build
+a SECOND narrow site at that same spot — which is exactly the trigger above. That arm also hands this row a
+fresh datum: at the OOM on the FIXED tree, PyTorch held **1.03 GiB reserved-but-unallocated** against a
+263.85 MiB reserve on shipped `main`'s arm — the optimistic `reusable_pool` term grew ~4x and still did not
+correspond to VRAM the failing allocation could spend, with 79 MiB driver-free. A second unsettled reading
+this row would also answer: the boundary re-base prints a budget cut (`7016 -> 5886 MiB`) but never the
+driver-free AFTER it, so nobody knows whether a budget cut returns anything to the driver. Decide (general
+here vs narrow there) before ATTEMPT 2 builds, not after.
 
 ## [~] RUDRA-CTX-COMPACTION — a 78-min Rudra stress run on MiniMax-M2.7 spends **19 % of its wall clock on context compaction forced by `MAX_SEQ_LEN=16384`**. The ceiling can DOUBLE: flash's `S_max` is 32768 (measured on device 2026-11-24) at sdpa-16384's budget profile
 
