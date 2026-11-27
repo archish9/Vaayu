@@ -95,3 +95,126 @@ def test_an_admitted_restore_is_unchanged(monkeypatch):
     assert kv.calls == [("to_device", "cpu"), ("crop", 11)]
     assert m._kv_writer.truncates == [("s", 11)]
     assert seen == []
+
+
+# --- the two call sites: a declined HIT must run as a MISS ------------------
+import pytest
+import torch
+from transformers.generation.utils import GenerationMixin
+
+from tests.test_speculative_prefix_reuse import _FakeSpecModel
+from vaayu.prefix_cache import PrefixCacheStore
+
+_PROMPT = torch.tensor([[1, 2, 3, 4, 5]])
+
+
+def _parked_pool():
+    """A pool holding one session's entry, so the next lookup HITs."""
+    from tests.test_speculative_prefix_reuse import _FakeSpecCache
+    pc = PrefixCacheStore(budget_bytes=10 ** 9)
+    popped = _FakeSpecCache(seq_len=5)
+    pc.store("s1", [1, 2, 3, 4, 5], popped)
+    return pc
+
+
+def _spy_pool_cache(pc):
+    """Records the cache object lookup() hands out."""
+    handed = []
+    real = pc.lookup
+
+    def lookup(*a, **k):
+        kv, m = real(*a, **k)
+        handed.append(kv)
+        return kv, m
+
+    pc.lookup = lookup
+    return handed
+
+
+def _decline_lines(out):
+    return ([l for l in out.splitlines() if "RESTORE DECLINED" in l],
+            [l for l in out.splitlines() if "] MISS" in l or " MISS " in l],
+            [l for l in out.splitlines() if "] HIT" in l or " HIT " in l])
+
+
+def test_generate_runs_a_declined_hit_as_a_fresh_miss(monkeypatch, capsys):
+    seen = []
+    monkeypatch.setattr(
+        GenerationMixin, "generate",
+        lambda self, *a, **k: seen.append(k["past_key_values"]) or torch.tensor([[9]]))
+    pc = _parked_pool()
+    handed = _spy_pool_cache(pc)
+    model = VaayuBaseModel.__new__(VaayuBaseModel)
+    model.running_device = "cpu"
+    model._prefix_cache = pc
+    model._kv_writer = _Writer()
+    model._admit_prefix_restore = lambda kv, n: False
+    model._assert_context_fits = lambda *a, **k: None
+    model._create_kv_cache = lambda: _FRESH
+    model._persist_and_store = lambda *a, **k: None
+    VaayuBaseModel.generate(model, input_ids=_PROMPT, session_id="s1",
+                            max_new_tokens=3)
+    assert handed[0] is not None, "premise: lookup HIT"
+    assert seen == [_FRESH] and seen[0] is not handed[0]
+    decl, miss, hit = _decline_lines(capsys.readouterr().out)
+    assert len(decl) == 1 and miss == [] and hit == []
+    assert model._kv_writer.truncates == []
+
+
+class _FakeCacheMarker:
+    pass
+
+
+_FRESH = _FakeCacheMarker()
+
+
+def test_speculative_generate_runs_a_declined_hit_as_a_fresh_miss(
+        monkeypatch, capsys):
+    from tests.test_speculative_prefix_reuse import _FakeSpecCache
+    pc = _parked_pool()
+    handed = _spy_pool_cache(pc)
+    model = _FakeSpecModel(pc)
+    model._admit_prefix_restore = lambda kv, n: False
+    fresh = _FakeSpecCache(seq_len=0)
+    model._create_kv_cache = lambda: fresh
+    forwards = []
+    real_forward = model.forward
+
+    def forward(input_ids, past_key_values=None, **k):
+        forwards.append((past_key_values, input_ids.shape[1]))
+        return real_forward(input_ids, past_key_values=past_key_values, **k)
+
+    model.forward = forward
+    VaayuBaseModel.speculative_generate(model, _PROMPT, max_new_tokens=2,
+                                        session_id="s1")
+    assert handed[0] is not None, "premise: lookup HIT"
+    assert forwards[0][0] is fresh and fresh is not handed[0]
+    assert forwards[0][1] == _PROMPT.shape[1], "full prefill, not a tail"
+    decl, miss, hit = _decline_lines(capsys.readouterr().out)
+    assert len(decl) == 1 and miss == [] and hit == []
+
+
+def test_speculative_generate_does_not_re_park_a_declined_entry_on_abort(
+        monkeypatch):
+    """_checked_out must stay None on a decline: the entry is already back in
+    the pool, so the except handler re-parking it would park it twice."""
+    pc = _parked_pool()
+    model = _FakeSpecModel(pc)
+    model._admit_prefix_restore = lambda kv, n: False
+    calls = []
+    real = prefix_cache.restore_on_abort
+
+    def spy(*a, **k):
+        calls.append(a[3])
+        return real(*a, **k)
+
+    monkeypatch.setattr(prefix_cache, "restore_on_abort", spy)
+
+    def boom(*a, **k):
+        raise RuntimeError("forward died")
+
+    model.forward = boom
+    with pytest.raises(RuntimeError):
+        VaayuBaseModel.speculative_generate(model, _PROMPT, max_new_tokens=2,
+                                            session_id="s1")
+    assert len(calls) == 1, "only _adopt_prefix_hit may re-park the entry"
