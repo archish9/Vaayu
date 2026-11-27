@@ -77,6 +77,7 @@ class _FakeSpecModel:
     # The REAL helper, not a stand-in: it is what owes the enqueue_truncate on a
     # HIT, so a fake copy here would test the fake instead of the engine.
     _adopt_prefix_hit = VaayuBaseModel._adopt_prefix_hit
+    _admit_prefix_restore = VaayuBaseModel._admit_prefix_restore
     # Also real: speculative_generate calls self._build_spec_gate(), and a
     # fake copy here would test the fake's gate-building instead of the
     # engine's is_moe/_moe_geometry/_expert_cache gating (S1d).

@@ -7264,13 +7264,20 @@ class VaayuBaseModel(GenerationMixin):
             # device= so a compressed entry is rebuilt straight onto the GPU; the
             # store raises rather than handing back a packed container.
             kv, match_len = pc.lookup(session_id, ids_list, device=self.running_device)
+            declined = False
+            if kv is not None:
+                match_len = self._adopt_prefix_hit(
+                    kv, match_len, input_ids.shape[1], session_id, ids_list)
+                if match_len == 0:
+                    # Declined: the entry is already back in the pool. Take the
+                    # MISS branch so the re-prefill starts from a fresh cache.
+                    kv, declined = None, True
             if kv is None:
                 kv = self._create_kv_cache()
-                print(f"[Vaayu-Prefix] MISS session={session_id} "
-                      f"prompt_len={input_ids.shape[1]} — full prefill")
+                if not declined:
+                    print(f"[Vaayu-Prefix] MISS session={session_id} "
+                          f"prompt_len={input_ids.shape[1]} — full prefill")
             else:
-                match_len = self._adopt_prefix_hit(
-                    kv, match_len, input_ids.shape[1], session_id)
                 print(f"[Vaayu-Prefix] HIT session={session_id} "
                       f"match_len={match_len}/{input_ids.shape[1]} — "
                       f"prefill only {input_ids.shape[1] - match_len} new positions")
@@ -7375,8 +7382,9 @@ class VaayuBaseModel(GenerationMixin):
             # store never inserted. Guarded by test_prefix_cache.py.
 
     def _adopt_prefix_hit(self, kv, match_len: int, prompt_len: int,
-                          session_id) -> int:
-        """Take ownership of a prefix-cache HIT. Returns the clamped match_len.
+                          session_id, token_ids) -> int:
+        """Take ownership of a prefix-cache HIT. Returns the clamped match_len,
+        or 0 when the restore was DECLINED and nothing was adopted.
 
         Every caller of PrefixCacheStore.lookup() owes the same three steps, and
         H7 was one caller doing only two of them: generate() cropped the on-disk
@@ -7392,7 +7400,27 @@ class VaayuBaseModel(GenerationMixin):
         session_id=None the store resolves an auto id by HASHING the prompt, so
         each turn is a different record and there is nothing to truncate --
         truncating would crop some unrelated session's file.
+
+        The fourth step, and the first one: ask `_admit_prefix_restore` whether
+        the restore fits in VRAM before touching the cache. A decline hands the
+        popped entry back to the pool (restore_on_abort) and returns 0 -- before
+        to_device, crop or enqueue_truncate can run, so neither the cache nor
+        the on-disk record is changed. Every adopted length is >= 1, so 0 is
+        unambiguous; the caller re-prefills from a fresh cache.
         """
+        if not self._admit_prefix_restore(kv, prompt_len):
+            from .prefix_cache import restore_on_abort
+            sid = (session_id if session_id is not None
+                   else _auto_session_id(token_ids))
+            if not restore_on_abort(self._prefix_cache, sid, token_ids, kv,
+                                    match_len):
+                print(f"[Vaayu-Prefix] WARNING: declined restore on session "
+                      f"{sid!r}: the entry could not be put back; "
+                      f"the pool loses it.")
+            print(f"[Vaayu-Prefix] RESTORE DECLINED session={session_id} "
+                  f"match_len={match_len}/{prompt_len} — not enough VRAM to "
+                  f"restore the cached prefix; full prefill")
+            return 0
         kv.to_device(self.running_device)
         if match_len >= prompt_len:
             match_len = prompt_len - 1   # leave >=1 position to run
@@ -7572,23 +7600,34 @@ class VaayuBaseModel(GenerationMixin):
                 kv, ids_list = None, input_ids[0].tolist()
                 if pc is not None:
                     kv, match_len = pc.lookup(session_id, ids_list, device=self.running_device)
-                    if kv is None:
-                        kv = self._create_kv_cache()
-                        print(f"[Vaayu-Prefix] MISS session={session_id} "
-                              f"prompt_len={input_ids.shape[1]} — full prefill")
-                    else:
+                    declined = False
+                    if kv is not None:
                         # The CLAMPED length, not lookup()'s raw value: that is
                         # what crop() used, so it is what the log line may claim
                         # and what an abort must restore to. Discarding it is how
                         # this path came to print nothing and restore nothing.
                         match_len = self._adopt_prefix_hit(
-                            kv, match_len, input_ids.shape[1], session_id)
+                            kv, match_len, input_ids.shape[1], session_id,
+                            ids_list)
+                        if match_len == 0:
+                            # Declined: the entry is already back in the pool.
+                            # Take the MISS branch for a fresh cache.
+                            kv, declined = None, True
+                    if kv is None:
+                        kv = self._create_kv_cache()
+                        if not declined:
+                            print(f"[Vaayu-Prefix] MISS session={session_id} "
+                                  f"prompt_len={input_ids.shape[1]} — full prefill")
+                    else:
                         print(f"[Vaayu-Prefix] HIT session={session_id} "
                               f"match_len={match_len}/{input_ids.shape[1]} — "
                               f"prefill only {input_ids.shape[1] - match_len} new positions")
                     _resolved_sid = (session_id if session_id is not None
                                      else _auto_session_id(ids_list))
-                    _checked_out = (pc, _resolved_sid, ids_list, kv, match_len)
+                    # A decline already re-parked its entry: holding it here
+                    # would re-park it a second time on a later abort.
+                    if not declined:
+                        _checked_out = (pc, _resolved_sid, ids_list, kv, match_len)
 
                 # A HIT crops `kv` to match_len < prompt length. generate()'s HIT path
                 # gets away with passing the untouched prompt because HF's own
