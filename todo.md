@@ -574,6 +574,35 @@ serve — the lead is confirmed.** The control also makes it 13 of 13.
 the OOM lands at the very end of the tail prefill, so the two coincide. The 12x win is real: 82.07 s cold ->
 7.12 s served.
 
+**WHY admission let it through — measured on a third instrumented boot, and this names the defect.** The
+HIT's own admission call:
+
+```
+[D1-Q1b] admission: n_tokens=13956 need=4727737404 headroom=5031834684
+         free_vram=2204303360 reusable_pool=5516273664 reserve=5031834684
+         tier_budget=7263125240 tier_usage=4721510640 verdict=ADMIT
+```
+
+`headroom` is **exactly** `plan.reserve_bytes`: with a tier active, `admission_headroom`
+(`vram_plan.py`) clamps to the reserve because the tier is entitled to everything ABOVE it — so the
+reserve is treated as available to the request. **It is not:** driver-free is 2.20 GB while the tier
+holds 4.72 GB. `need` 4.73 GB slips under the 5.03 GB clamp, the gate `need > headroom` is FALSE, and
+**S18's existing evict-and-cap path (`vaayu_base.py:4686-4719`, `evict_until_free` +
+`cap_tier_after_admission_eviction`) is never reached.** The machinery to fix this is already in the
+tree; it is simply not called. The optimistic term is `reusable_pool` (5.52 GB,
+`memory_reserved() - memory_allocated()`), whose own docstring accepts being "mildly optimistic under
+fragmentation" — and D2 measured the sharper version: **90.2 % of reserved-unallocated sat on the
+decode-graph stream**, unreachable by the allocation that fails. **Turn 1 admits on the same false
+premise** (`free_vram=199,426,048`, `reusable_pool=4,982,459,392`) and survives only because a cold
+prefill allocates chunk by chunk; a HIT wants the whole KV resident and then runs a forward on top.
+
+**DESIGN WRITTEN 2026-11-27, user-approved shape:** `docs/superpowers/specs/2026-11-27-prefix-hit-restore-admission-design.md`
+— charge the restore its own `kv.resident_bytes()` at `_adopt_prefix_hit` (`vaayu_base.py:7335`, the one
+live N=1 site), yield exactly the shortfall through admission's own `evict_until_free`, refund via D2's
+`_rebase_cut`, and fall back to a FULL RE-PREFILL rather than erroring when it still will not fit.
+**§8 answer: NO KNOB** — the choice between "serve slowly" and "fail" is not a preference, and a knob
+whose wrong value is a dead request is not a feature. Reachable on the default path; nothing to plumb.
+
 **Tier-off is NOT the fix — it costs 4.6x cold TTFT.** Same boot, same pair: cold turn 1 went
 **82.07 s -> 376.27 s** (and the 1,500-token warm 22.73 -> 46.65 s), because prefill retention is sized off
 the tier budget (`moe_patch.py:3435-3445`, the same coupling D2 measured). A fix must yield tier bytes only
@@ -605,6 +634,30 @@ restore it byte-identical afterwards).
 - [ ] Where is the ceiling? 7.4 k served (row 31), 13.9 k fails 13/13 — bisect. Lower priority now that the
       mechanism is known: the ceiling is wherever `resident_bytes` crosses driver-free, so it is derivable
       rather than needing a search.
+
+## [bug] ADMISSION-COUNTS-UNUSABLE-POOL — `admission_headroom` counts reserved-but-unallocated bytes that the admitted allocation cannot reach, so admission can admit a request the card cannot run. **Found 2026-11-27 while root-causing PREFIX-HIT-RESTORE-OOM; filed rather than fixed, because the fix changes the admission decision for EVERY request on every MoE load**
+
+`reusable_pool = memory_reserved() - memory_allocated()` is added to headroom before the reserve clamp
+(`vram_plan.py`'s `admission_headroom`, bug 11a, 2026-08-16 — and it was the right fix then: it stopped
+refusing prefills that provably run). Its docstring already accepts being "mildly optimistic under
+fragmentation". **D2 measured the sharper fact: 90.2 % of reserved-unallocated sat on the DECODE-GRAPH
+stream**, which the failing allocation cannot use. Measured instance: the HIT above was admitted with
+`reusable_pool=5,516,273,664` against `free_vram=2,204,303,360`, and died in the forward.
+
+**The general fix:** discount pool segments on a stream the admitted allocation cannot spend — a
+`torch.cuda.memory_snapshot()` walk summing `total_size - allocated_size` per segment, keyed on the
+segment's `stream`. No such helper exists in the tree today (D2's 90.2 % came from a probe, not shipped
+code). With a truthful headroom, the prefix-HIT case becomes SHORT and S18's evict-and-cap path fires on
+its own — i.e. **this row subsumes PREFIX-HIT-RESTORE-OOM's fix**, which is why that one was scoped
+narrowly instead.
+
+**Why not first:** blast radius is the whole admission gate on every MoE request, the per-stream
+accounting has one probe's worth of evidence, and a too-pessimistic headroom REFUSES contexts the plan
+advertises — the exact regression bug 11a was filed for. Needs its own on-device arm: cold TTFT, warm
+TTFT and refusal rate at 2k/8k/16k, both MoE checkpoints, before and after.
+
+**Re-open condition / priority:** do this when a non-prefix-HIT request shows the same shape, or when a
+second narrow site would otherwise be added. Do NOT add a third VRAM-reasoning site instead.
 
 ## [~] RUDRA-CTX-COMPACTION — a 78-min Rudra stress run on MiniMax-M2.7 spends **19 % of its wall clock on context compaction forced by `MAX_SEQ_LEN=16384`**. The ceiling can DOUBLE: flash's `S_max` is 32768 (measured on device 2026-11-24) at sdpa-16384's budget profile
 
