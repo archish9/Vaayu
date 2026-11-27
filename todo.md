@@ -635,6 +635,21 @@ restore it byte-identical afterwards).
       mechanism is known: the ceiling is wherever `resident_bytes` crosses driver-free, so it is derivable
       rather than needing a search.
 
+## [bug] MIDSTREAM-ERROR-SERVES-HTTP-200 — any error raised after the SSE headers are sent yields **HTTP 200 with `tokens: 0`**, so a client checking status codes reads success and gets nothing. **Found 2026-11-27 as the shape of PREFIX-HIT-RESTORE-OOM; filed separately because it is general, not prefix-specific**
+
+Measured instance: 13 of 13 failing prefix-HIT restores returned `status 200`, `tokens: 0`,
+`finish: "error"`, and the driver's own `first_content_s` was `None` because no content chunk ever
+arrived. The row's own fix (the restore backstop) makes THAT trigger unreachable, which is exactly why
+this must be filed: the next mid-stream raise will wear the same disguise.
+
+Same family as repo memory `sse_toolcall_wire_silence`: **status is not evidence of a served answer.**
+Once headers are out, HTTP cannot carry the failure — so the answer is an SSE error frame the client can
+see, a `finish` the client is obliged to read, or both, decided with Rudra since Rudra is the client.
+
+**Not scoped yet.** Needs: which of Vaayu's error bridges can fire post-header, what `langchain_openai`
+does with an SSE error frame (`cached_tokens` was already measured as zero-parse there), and whether
+Rudra reads `finish`. No code until that is known.
+
 ## [bug] ADMISSION-COUNTS-UNUSABLE-POOL — `admission_headroom` counts reserved-but-unallocated bytes that the admitted allocation cannot reach, so admission can admit a request the card cannot run. **Found 2026-11-27 while root-causing PREFIX-HIT-RESTORE-OOM; filed rather than fixed, because the fix changes the admission decision for EVERY request on every MoE load**
 
 `reusable_pool = memory_reserved() - memory_allocated()` is added to headroom before the reserve clamp
