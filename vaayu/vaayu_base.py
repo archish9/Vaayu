@@ -1871,6 +1871,10 @@ class FP8DynamicCache(DynamicCache):
         self._k_out_cache: list = []    # dequantized K, [B, H, capacity, D]
         self._v_out_cache: list = []
         self._seq_len: list = []        # per-layer used length
+        # Position ceiling on the DOUBLING (derived from the VRAM plan; None =
+        # unclamped). A restored cache arrives compacted to exactly its used
+        # length, so its first decode token finds cap == used and doubles.
+        self._cap_ceiling = None
 
     _GROWTH = 2  # capacity doubling factor (amortized O(1) append)
 
@@ -1888,7 +1892,16 @@ class FP8DynamicCache(DynamicCache):
         cap = self.key_cache[layer_idx].shape[-2] if layer_idx < len(self.key_cache) else 0
         if layer_idx < len(self.key_cache) and cap >= needed:
             return
-        new_cap = max(needed, max(1, cap) * self._GROWTH)
+        # Clamp the doubling to the ceiling, never the requirement. A restored
+        # cache has zero slack, so position cap + 1 doubled 13,940 -> 27,880 =
+        # 1.70x max_seq_len, asking 5.94 GB against a 4.16 GB KV reserve and
+        # 3.442 GB free (docs/superpowers/specs/2026-11-29-kv-capacity-ceiling-
+        # design.md). `needed <= ceiling` keeps growth geometric ABOVE it: else
+        # each further position would grow by one and re-copy the whole buffer.
+        grown = max(1, cap) * self._GROWTH
+        if self._cap_ceiling and needed <= self._cap_ceiling:
+            grown = min(grown, int(self._cap_ceiling))
+        new_cap = max(needed, grown)
         B, H, _, D = template_kv.shape
         dev, kv_dtype = template_kv.device, template_kv.dtype
         # unquantized: template_kv IS the source K, so its dtype is the storage
@@ -2281,7 +2294,16 @@ class TurboQuantKVCache(FP8DynamicCache):
         cap = self.key_cache[layer_idx].shape[-2] if layer_idx < len(self.key_cache) else 0
         if layer_idx < len(self.key_cache) and cap >= needed:
             return
-        new_cap = max(needed, max(1, cap) * self._GROWTH)
+        # Clamp the doubling to the ceiling, never the requirement. A restored
+        # cache has zero slack, so position cap + 1 doubled 13,940 -> 27,880 =
+        # 1.70x max_seq_len, asking 5.94 GB against a 4.16 GB KV reserve and
+        # 3.442 GB free (docs/superpowers/specs/2026-11-29-kv-capacity-ceiling-
+        # design.md). `needed <= ceiling` keeps growth geometric ABOVE it: else
+        # each further position would grow by one and re-copy the whole buffer.
+        grown = max(1, cap) * self._GROWTH
+        if self._cap_ceiling and needed <= self._cap_ceiling:
+            grown = min(grown, int(self._cap_ceiling))
+        new_cap = max(needed, grown)
         for name, t in zip(self._BUFFER_LISTS, tensors):
             lst = getattr(self, name)
             B, H, _, D = t.shape
