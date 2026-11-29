@@ -152,7 +152,8 @@ def _hit_arm(model, ids1, ids2, pc):
 
     restored, match = pc.lookup("s1", ids2[0].tolist(), device="cpu")
     assert restored is not None, "premise failed: the store did not produce a HIT"
-    match = adopter._adopt_prefix_hit(restored, match, ids2.shape[1], "s1")
+    match = adopter._adopt_prefix_hit(restored, match, ids2.shape[1], "s1",
+                                       ids2[0].tolist())
     # The adopted cache must HOLD what it reports, or the walk below quietly
     # recomputes the difference and the pool saves nothing.
     assert restored.get_seq_length() == match, (

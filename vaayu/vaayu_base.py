@@ -6193,6 +6193,81 @@ class VaayuBaseModel(GenerationMixin):
                   "nothing to evict, the tier stays at 0 for this request")
         return _new
 
+    def _admit_prefix_restore(self, kv, prompt_len: int) -> bool:
+        """Charge a prefix-HIT restore (and its tail prefill) against driver-free
+        VRAM, yielding expert-tier bytes for exactly what it needs. True = the
+        restore may proceed, False = decline (fall back to a full prefill).
+
+        The figure is `predict_peak_vram` at N=1 for the full prompt length, not
+        the KV entry's own bytes: the restore is followed by a forward whose
+        working set the plan prices. A no-op (True) with no tier, no CUDA, an
+        elastic tier (it owns the budget per request) or no plan shape -- a
+        diagnostic never becomes the crash.
+
+        The budget is capped to the tier's post-eviction usage ONLY after the
+        eviction covered the need; a decline leaves the budget alone, because the
+        full re-prefill that follows needs its retention budget. The cut is added
+        to `_rebase_cut` (relative, like `_rebase_expert_tier`) so the next
+        boundary re-base or the refund hook hands it back."""
+        tier = getattr(self, "_expert_vram_cache", None)
+        shape = getattr(self, "_vram_shape", None)
+        if (tier is None or shape is None or not torch.cuda.is_available()
+                or getattr(self, "_elastic_tier", None) is not None):
+            return True
+        import dataclasses
+        from .vram_plan import predict_peak_vram
+        _mib = 1024.0 ** 2
+        # D3: a diagnostic must never be the crash. A failed reading or eviction
+        # resolves to DECLINE, not admit: declining costs a full re-prefill (slow,
+        # safe), admitting on a reading we do not have is the OOM this guard exists
+        # to stop. Everything that can raise sits BEFORE the `_rebase_cut` update,
+        # and `set_budget` is the last raising call, so a raise in the guard's own
+        # code leaves no cut applied and none recorded. (A raise INSIDE `set_budget`
+        # is the tier's own to keep atomic; this guard does not claim it.)
+        try:
+            need = int(predict_peak_vram(dataclasses.replace(shape, N=1), int(prompt_len)))
+            margin = int(getattr(self, "_expert_tier_margin_bytes", 0))
+            target = need + margin
+            free_before = int(torch.cuda.mem_get_info()[0])
+            if target <= free_before:
+                return True
+            tier.evict_until_free(target)
+            free_after = int(torch.cuda.mem_get_info()[0])
+            try:
+                entry = f"{int(kv.resident_bytes()) / _mib:.0f} MiB"
+            except Exception:              # noqa: BLE001
+                entry = "unknown"
+            if free_after < target:
+                print(f"[Vaayu-VRAM] prefix restore declined: need {need / _mib:.0f} MiB "
+                      f"+ margin {margin / _mib:.0f} MiB, driver-free "
+                      f"{free_before / _mib:.0f} -> {free_after / _mib:.0f} MiB after "
+                      f"eviction (entry {entry})")
+                return False
+            # Cap inline, NOT through cap_tier_after_admission_eviction. `min(before,
+            # usage)` is kept: with the tier not full, only the usage left after the
+            # eviction satisfies the budget inequality, and a bare set_budget(usage)
+            # could RAISE the budget and make the cut negative. The helper's layer-range
+            # re-derivation (set_tier_layer_range) is dropped on purpose: this cut is
+            # TEMPORARY, and the refund / re-base paths widen the budget with a bare
+            # set_budget and never widen the range, so narrowing it here would be
+            # permanent (measured: 39/62 layers for the rest of the process, ~4 GB of
+            # budget unreachable). What it trades: between the cut and the refund the
+            # tier holds a small budget over a full range and self-evicts, as `main`
+            # already does at a small budget; the arm measured that window at ~0 ms.
+            before = int(tier.budget_bytes)
+            after = min(before, int(tier.current_usage))
+            tier.set_budget(after)
+        except Exception as _e:            # noqa: BLE001
+            print(f"[Vaayu-VRAM] prefix restore declined: admission failed with "
+                  f"{type(_e).__name__}: {_e}")
+            return False
+        self._rebase_cut = getattr(self, "_rebase_cut", 0) + (before - after)
+        print(f"[Vaayu-VRAM] prefix restore admitted: need {need / _mib:.0f} MiB "
+              f"+ margin {margin / _mib:.0f} MiB, driver-free {free_before / _mib:.0f}"
+              f" -> {free_after / _mib:.0f} MiB, tier budget {before / _mib:.0f}"
+              f" -> {after / _mib:.0f} MiB (entry {entry})")
+        return True
+
     def _release_failed_forward(self, held, batch, exc=None) -> None:
         """D2 (c): hand back what a forward that is dying still holds on the
         device -- the streamed layer's weights (its `free_from_gpu` sits after the
@@ -7203,13 +7278,20 @@ class VaayuBaseModel(GenerationMixin):
             # device= so a compressed entry is rebuilt straight onto the GPU; the
             # store raises rather than handing back a packed container.
             kv, match_len = pc.lookup(session_id, ids_list, device=self.running_device)
+            declined = False
+            if kv is not None:
+                match_len = self._adopt_prefix_hit(
+                    kv, match_len, input_ids.shape[1], session_id, ids_list)
+                if match_len == 0:
+                    # Declined: the entry is already back in the pool. Take the
+                    # MISS branch so the re-prefill starts from a fresh cache.
+                    kv, declined = None, True
             if kv is None:
                 kv = self._create_kv_cache()
-                print(f"[Vaayu-Prefix] MISS session={session_id} "
-                      f"prompt_len={input_ids.shape[1]} — full prefill")
+                if not declined:
+                    print(f"[Vaayu-Prefix] MISS session={session_id} "
+                          f"prompt_len={input_ids.shape[1]} — full prefill")
             else:
-                match_len = self._adopt_prefix_hit(
-                    kv, match_len, input_ids.shape[1], session_id)
                 print(f"[Vaayu-Prefix] HIT session={session_id} "
                       f"match_len={match_len}/{input_ids.shape[1]} — "
                       f"prefill only {input_ids.shape[1] - match_len} new positions")
@@ -7314,8 +7396,9 @@ class VaayuBaseModel(GenerationMixin):
             # store never inserted. Guarded by test_prefix_cache.py.
 
     def _adopt_prefix_hit(self, kv, match_len: int, prompt_len: int,
-                          session_id) -> int:
-        """Take ownership of a prefix-cache HIT. Returns the clamped match_len.
+                          session_id, token_ids) -> int:
+        """Take ownership of a prefix-cache HIT. Returns the clamped match_len,
+        or 0 when the restore was DECLINED and nothing was adopted.
 
         Every caller of PrefixCacheStore.lookup() owes the same three steps, and
         H7 was one caller doing only two of them: generate() cropped the on-disk
@@ -7331,7 +7414,32 @@ class VaayuBaseModel(GenerationMixin):
         session_id=None the store resolves an auto id by HASHING the prompt, so
         each turn is a different record and there is nothing to truncate --
         truncating would crop some unrelated session's file.
+
+        The fourth step, and the first one: ask `_admit_prefix_restore` whether
+        the restore fits in VRAM before touching the cache. A decline hands the
+        popped entry back to the pool (restore_on_abort) and returns 0 -- before
+        to_device, crop or enqueue_truncate can run, so neither the cache nor
+        the on-disk record is changed. A 1-token prompt is declined too: the
+        clamp below would leave 0 positions, which callers read as a decline.
+        So every adopted length is >= 1 and 0 is unambiguous; the caller
+        re-prefills from a fresh cache. A decline also takes the lookup's
+        hit back out of the store's counters (record_declined_restore), so
+        requests.jsonl's prefix_hit stays true to what ran.
         """
+        if prompt_len <= 1 or not self._admit_prefix_restore(kv, prompt_len):
+            from .prefix_cache import restore_on_abort
+            sid = (session_id if session_id is not None
+                   else _auto_session_id(token_ids))
+            if not restore_on_abort(self._prefix_cache, sid, token_ids, kv,
+                                    match_len):
+                print(f"[Vaayu-Prefix] WARNING: declined restore on session "
+                      f"{sid!r}: the entry could not be put back; "
+                      f"the pool loses it.")
+            self._prefix_cache.record_declined_restore(match_len)
+            print(f"[Vaayu-Prefix] RESTORE DECLINED session={session_id} "
+                  f"match_len={match_len}/{prompt_len} — the cached prefix "
+                  f"cannot be restored; full prefill")
+            return 0
         kv.to_device(self.running_device)
         if match_len >= prompt_len:
             match_len = prompt_len - 1   # leave >=1 position to run
@@ -7511,23 +7619,34 @@ class VaayuBaseModel(GenerationMixin):
                 kv, ids_list = None, input_ids[0].tolist()
                 if pc is not None:
                     kv, match_len = pc.lookup(session_id, ids_list, device=self.running_device)
-                    if kv is None:
-                        kv = self._create_kv_cache()
-                        print(f"[Vaayu-Prefix] MISS session={session_id} "
-                              f"prompt_len={input_ids.shape[1]} — full prefill")
-                    else:
+                    declined = False
+                    if kv is not None:
                         # The CLAMPED length, not lookup()'s raw value: that is
                         # what crop() used, so it is what the log line may claim
                         # and what an abort must restore to. Discarding it is how
                         # this path came to print nothing and restore nothing.
                         match_len = self._adopt_prefix_hit(
-                            kv, match_len, input_ids.shape[1], session_id)
+                            kv, match_len, input_ids.shape[1], session_id,
+                            ids_list)
+                        if match_len == 0:
+                            # Declined: the entry is already back in the pool.
+                            # Take the MISS branch for a fresh cache.
+                            kv, declined = None, True
+                    if kv is None:
+                        kv = self._create_kv_cache()
+                        if not declined:
+                            print(f"[Vaayu-Prefix] MISS session={session_id} "
+                                  f"prompt_len={input_ids.shape[1]} — full prefill")
+                    else:
                         print(f"[Vaayu-Prefix] HIT session={session_id} "
                               f"match_len={match_len}/{input_ids.shape[1]} — "
                               f"prefill only {input_ids.shape[1] - match_len} new positions")
                     _resolved_sid = (session_id if session_id is not None
                                      else _auto_session_id(ids_list))
-                    _checked_out = (pc, _resolved_sid, ids_list, kv, match_len)
+                    # A decline already re-parked its entry: holding it here
+                    # would re-park it a second time on a later abort.
+                    if not declined:
+                        _checked_out = (pc, _resolved_sid, ids_list, kv, match_len)
 
                 # A HIT crops `kv` to match_len < prompt length. generate()'s HIT path
                 # gets away with passing the untouched prompt because HF's own

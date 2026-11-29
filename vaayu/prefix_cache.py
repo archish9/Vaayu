@@ -51,6 +51,7 @@ class PrefixCacheStore:
         self.misses = 0
         self.evictions = 0
         self.matched_tokens = 0
+        self.declines = 0
         self.lookup_tokens = 0
         # Hits served from ANOTHER session's entry, which are copied rather
         # than checked out. Counted separately because they are the expensive
@@ -309,12 +310,28 @@ class PrefixCacheStore:
                 # session keeps re-prefilling its own context, which hit_rate
                 # alone renders as a healthy 75%.
                 out += f" borrow={self.borrows}"
+            if self.declines:
+                out += f" declined={self.declines}"
             if self.recurrent_partial_misses:
                 out += f" recurrent_partial={self.recurrent_partial_misses}"
             if self.compress_bits is not None:
                 out += (f" compress={self.compress_bits}b "
                         f"{self.compressions}pack/{self.decompressions}unpack")
             return out
+
+    def record_declined_restore(self, matched: int) -> None:
+        """Take back the HIT lookup() counted for a restore that was declined.
+
+        lookup() counts the hit before the caller's VRAM admission runs. A
+        declined restore prefills in full, so it is a MISS: leaving the hit in
+        place makes requests.jsonl claim `prefix_hit: true` with a full match
+        for a request that re-prefilled everything. `declines` keeps the signal
+        from being erased."""
+        with self._lock:
+            self.hits -= 1
+            self.misses += 1
+            self.matched_tokens -= matched
+            self.declines += 1
 
     def reset_stats(self) -> None:
         """Zero the counters, leaving the pool untouched. Called between
@@ -333,6 +350,7 @@ class PrefixCacheStore:
             self.evictions = 0
             self.matched_tokens = 0
             self.lookup_tokens = 0
+            self.declines = 0
             self.borrows = 0
             self.recurrent_partial_misses = 0
             self.compressions = 0
