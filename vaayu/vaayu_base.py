@@ -2068,6 +2068,9 @@ class FP8DynamicCache(DynamicCache):
                                 .contiguous().clone()
                                 for i, t in enumerate(src)])
         out._seq_len = [min(length, n) for n in self._seq_len]
+        # Sliced to exactly `length`: the same zero-slack shape a parked cache
+        # has, so the first grow after a lend needs the same clamp.
+        out._cap_ceiling = self._cap_ceiling
         return out
 
     def _recurrent_state_layers(self):
@@ -4886,6 +4889,11 @@ class VaayuBaseModel(GenerationMixin):
         from .windowed_kv import WindowedKVCache, kv_windows_of
         windows = kv_windows_of(self)
         chunk = int(getattr(self, "prefill_chunk_size", 0) or 0)
+        # A POSITION count (the plan's max_seq_len), never bytes and never scaled
+        # by batch width: it bounds the capacity the geometric growers may ask for
+        # (see FP8DynamicCache._cap_ceiling). None without a plan (CPU loads,
+        # partial stand-ins) keeps the unclamped doubling.
+        ceiling = getattr(getattr(self, "_vram_plan", None), "max_seq_len", None)
 
         if mode == "fp16":
             if self.kv_cache_mode == "fp8":
@@ -4898,9 +4906,12 @@ class VaayuBaseModel(GenerationMixin):
             print("[Vaayu] KV Cache: bf16 ring buffer (no quantization, ~33% "
                   "less VRAM than fp8 mode)")
             if windows:
-                return WindowedKVCache(quantize=False, config=cfg, windows=windows,
-                                       chunk=chunk)
-            return FP8DynamicCache(quantize=False, config=cfg)
+                cache = WindowedKVCache(quantize=False, config=cfg,
+                                        windows=windows, chunk=chunk)
+            else:
+                cache = FP8DynamicCache(quantize=False, config=cfg)
+            cache._cap_ceiling = ceiling
+            return cache
 
         if mode == "turboquant" or mode.startswith("turboquant:"):
             bits_total = int(mode.split(":", 1)[1]) if ":" in mode else 4
@@ -4910,16 +4921,21 @@ class VaayuBaseModel(GenerationMixin):
                   f"({bits_total / 8:.3f} bytes/element of indices + 4 bytes per "
                   f"token-head of norms, vs bf16's 2.0). LOSSY — see the Plan H "
                   f"RESULTS quality gate.")
-            return TurboQuantKVCache(bits_total=bits_total, config=cfg)
+            cache = TurboQuantKVCache(bits_total=bits_total, config=cfg)
+            cache._cap_ceiling = ceiling
+            return cache
 
         if mode == "fp8":
             # The float8-unavailable fallback is resolved above, not here, so
             # env.json reports the fp16 that actually ran (resolve_kv_cache_mode).
             print("[Vaayu] KV Cache: FP8 quantized (~50% VRAM savings)")
             if windows:
-                return WindowedKVCache(quantize=True, config=cfg, windows=windows,
-                                       chunk=chunk)
-            return FP8DynamicCache(config=cfg)
+                cache = WindowedKVCache(quantize=True, config=cfg,
+                                        windows=windows, chunk=chunk)
+            else:
+                cache = FP8DynamicCache(config=cfg)
+            cache._cap_ceiling = ceiling
+            return cache
 
         # H1: fp8 used to be the FALL-THROUGH, so any unrecognised mode string
         # -- a typo included -- silently got a different cache format than the
@@ -7462,6 +7478,13 @@ class VaayuBaseModel(GenerationMixin):
                   f"match_len={match_len}/{prompt_len} — the cached prefix "
                   f"cannot be restored; full prefill")
             return 0
+        # decompress_cache and kv_persist.build_cache construct the cache
+        # themselves (bypassing _create_kv_cache) and return it compacted to
+        # exactly its used positions, so a HIT arrives with no ceiling and its
+        # first decode token doubles every layer past the plan's KV. Set it
+        # here, whatever built the cache, and before to_device allocates.
+        kv._cap_ceiling = getattr(getattr(self, "_vram_plan", None),
+                                  "max_seq_len", None)
         kv.to_device(self.running_device)
         if match_len >= prompt_len:
             match_len = prompt_len - 1   # leave >=1 position to run
