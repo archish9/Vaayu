@@ -1638,6 +1638,16 @@ def format_byte_fields(read_bytes_delta: int) -> str:
     return f"  bytes={read_bytes_delta}  gb_tok={read_bytes_delta / 1e9:.2f}"
 
 
+def planned_cap_ceiling(model):
+    """The KV capacity ceiling the plan implies: `max_seq_len`, a POSITION count
+    (per sequence, so never bytes and never scaled by batch width), or None when
+    the model carries no plan (CPU loads, partial stand-ins), which keeps the
+    unclamped doubling. A function, not a method: the callers include fake
+    `self`s driving unbound methods. Every site that hands a request a KV cache
+    must set `cache._cap_ceiling` from this."""
+    return getattr(getattr(model, "_vram_plan", None), "max_seq_len", None)
+
+
 def resolve_kv_cache_mode(mode: str, loader_strategy) -> str:
     """The mode `_create_kv_cache` will actually honour, given a REQUESTED one.
 
@@ -4893,7 +4903,7 @@ class VaayuBaseModel(GenerationMixin):
         # by batch width: it bounds the capacity the geometric growers may ask for
         # (see FP8DynamicCache._cap_ceiling). None without a plan (CPU loads,
         # partial stand-ins) keeps the unclamped doubling.
-        ceiling = getattr(getattr(self, "_vram_plan", None), "max_seq_len", None)
+        ceiling = planned_cap_ceiling(self)
 
         if mode == "fp16":
             if self.kv_cache_mode == "fp8":
@@ -7483,8 +7493,7 @@ class VaayuBaseModel(GenerationMixin):
         # exactly its used positions, so a HIT arrives with no ceiling and its
         # first decode token doubles every layer past the plan's KV. Set it
         # here, whatever built the cache, and before to_device allocates.
-        kv._cap_ceiling = getattr(getattr(self, "_vram_plan", None),
-                                  "max_seq_len", None)
+        kv._cap_ceiling = planned_cap_ceiling(self)
         kv.to_device(self.running_device)
         if match_len >= prompt_len:
             match_len = prompt_len - 1   # leave >=1 position to run
@@ -8075,6 +8084,11 @@ class VaayuBaseModel(GenerationMixin):
             if kv is None or m <= 0:
                 kv, m = None, 0
             else:
+                # A pool hit arrives compacted to its used positions with no
+                # ceiling (same as _adopt_prefix_hit, which this path does not
+                # call: it handles decline/crop/truncate its own way). Without
+                # it the first decode position doubles every layer, N rows wide.
+                kv._cap_ceiling = planned_cap_ceiling(self)
                 kv.to_device(device)
                 m = resolve_matched_len(kv, m)
                 broadcast_cache_rows(kv, N)

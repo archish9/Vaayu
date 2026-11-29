@@ -137,3 +137,23 @@ def test_one_decode_position_after_a_restore_stays_within_the_planned_kv(shape):
     assert unclamped.resident_bytes() > planned, (
         "without the ceiling the doubling must overshoot the plan; otherwise "
         "this test cannot tell the clamp from its absence")
+
+
+def test_planned_cap_ceiling_is_positions_from_the_plan():
+    from vaayu.vaayu_base import planned_cap_ceiling
+    assert planned_cap_ceiling(SimpleNamespace(_vram_plan=_plan())) == K
+    assert planned_cap_ceiling(SimpleNamespace()) is None
+    assert planned_cap_ceiling(SimpleNamespace(_vram_plan=None)) is None
+
+
+def test_batched_generate_sets_the_ceiling_on_a_pool_hit_before_it_is_used():
+    # NARROW seam test. batched_generate needs a model forward, so this does NOT
+    # run it: it pins, in its source, that a pool hit gets the ceiling before
+    # to_device / broadcast_cache_rows touch it. It covers the line existing and
+    # being ordered correctly; it does not prove the value reaches a live batch.
+    import inspect
+    src = inspect.getsource(VaayuBaseModel.batched_generate)
+    hit = src.index("pc.lookup(None, common_ids")
+    setter = src.index("kv._cap_ceiling = planned_cap_ceiling(self)", hit)
+    assert setter < src.index("kv.to_device(device)", hit)
+    assert setter < src.index("broadcast_cache_rows(kv, N)", hit)
