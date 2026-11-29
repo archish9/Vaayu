@@ -813,6 +813,32 @@ restore it byte-identical afterwards).
       263.85 MiB reserve on shipped `main`'s arm — i.e. the optimistic `reusable_pool` term grew 4x on the
       fixed tree and still did not correspond to spendable VRAM. Weigh (b) against (a) before building (a) a
       second time; do NOT add a third VRAM-reasoning site.
+      **FIX SHAPE CHOSEN BY THE USER 2026-11-29: (b), THE GENERAL ONE.** Build the fix in
+      `[bug] ADMISSION-COUNTS-UNUSABLE-POOL`, not a second narrow site here. Four constraints, pre-gathered
+      the same day so ATTEMPT 2 can start cold:
+      1. **It is NOT "delete the `reusable_pool` term".** That term is itself a FIX (bug 11a, 2026-08-16) with
+         on-device evidence in `admission_headroom`'s own docstring (`vram_plan.py:839-851`): without it this
+         function "saw 4.09 GiB and refused a request needing 4.88, while 1.57 GiB sat reusable in the pool --
+         and the same prefill SUCCEEDS in 63.7 s with the guard bypassed", on "essentially every multi-turn MoE
+         session". Removing it re-opens 11a. The fix must separate REACHABLE pool bytes from unreachable ones.
+      2. **The discriminator is already measured, twice.** D2 found **90.2 % of reserved-but-unallocated sitting
+         on the DECODE-GRAPH stream**, i.e. unreachable by the allocating stream; and this arm adds **1.03 GiB
+         reserved-unallocated at the OOM against a 263.85 MiB reserve** (4x shipped `main`'s arm) that still did
+         not correspond to spendable VRAM. So the candidate rule is "count only pool bytes on the ALLOCATING
+         stream", not a flat discount factor.
+      3. **D2's four release cells must be re-validated in the same work, not after it.** A stricter admission
+         can REFUSE requests that serve today, and **R1 is already RELEASED** against those cells (A, B at
+         21,550 tok / `PREFIX_COMPRESS=None`; C2, D2 at 27,802 tok / `PREFIX_COMPRESS=9`; cold ttft 160.57 /
+         163.60 s, peak VRAM 15.03-15.09 GB of 16). A regression there is a release regression, not a test
+         failure.
+      4. **~20 assertions in `tests/test_vram_plan.py` pin today's behaviour**, including the explicit 11a
+         regression tests (`:1026-1062`) and the measured-trace tests (`:1118-1198`). Each one the fix changes
+         needs a measured justification in its own right - re-baselining them to make a new rule pass is how
+         11a would come back silently.
+      **Then** this row's narrow guard (`_admit_prefix_restore`) is re-evaluated: if (b) makes admission refuse
+      or resize correctly, the guard may become unnecessary and should be REMOVED rather than left as a
+      second site that no longer earns its cost (it still evicts near-all of the tier per HIT - see the
+      full-prompt `need` bug below).
       **Rig** (one command, no rebuild): `bash run_q1.sh none 1` from
       `.superpowers/sdd/2026-11-27-prefix-hit-restore-admission/` — the `none` arm applies NO patch, because
       `probe_instr_only.patch`'s context is the `kv.to_device(...)` line the fix rewrote. **CAVEAT, same as this
@@ -884,7 +910,7 @@ TTFT and refusal rate at 2k/8k/16k, both MoE checkpoints, before and after.
 **Re-open condition / priority:** do this when a non-prefix-HIT request shows the same shape, or when a
 second narrow site would otherwise be added. Do NOT add a third VRAM-reasoning site instead.
 
-**THE RE-OPEN CONDITION ARGUABLY FIRED, 2026-11-28.** PREFIX-HIT-RESTORE-OOM's narrow fix was measured on
+**THE RE-OPEN CONDITION FIRED, AND THIS ROW IS NOW THE CHOSEN BUILD (user, 2026-11-29).** PREFIX-HIT-RESTORE-OOM's ATTEMPT 2 was ruled to come through HERE rather than through a second narrow site; the four constraints that bind the build (the `reusable_pool` term is bug 11a's own FIX and may not simply be deleted; the allocating-stream discriminator is already measured twice; D2's four release cells must be re-validated in the same work because R1 ships against them; ~20 assertions in `tests/test_vram_plan.py` pin today's behaviour) are written out in that row's ATTEMPT 2 item. Original note, 2026-11-28: PREFIX-HIT-RESTORE-OOM's narrow fix was measured on
 device and REFUTED (the guard's cut is refunded inside the same request), so its ATTEMPT 2 is about to build
 a SECOND narrow site at that same spot — which is exactly the trigger above. That arm also hands this row a
 fresh datum: at the OOM on the FIXED tree, PyTorch held **1.03 GiB reserved-but-unallocated** against a
