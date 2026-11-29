@@ -22,6 +22,8 @@ it to `todo.md`.
 
 ## ARCHIVE — rows closed 2026-11-29 (moved from `todo.md`)
 
+**CLOSED 2026-11-29 by the KV capacity ceiling — see the one-line verdict in `todo.md`. Everything below is the verbatim pre-close text; its "STAYS OPEN" / "blocked" statements are history.**
+
 ## [bug] PREFIX-HIT-RESTORE-OOM — a ~100 % prefix-HIT request CUDA-OOMs mid-restore at a 13.9 k chain. **Found on device 2026-11-27, 12 of 12 across two code arms and four boots — deterministic.** This kills the engine's largest TTFT lever at the context length Rudra actually runs
 
 **Found by:** D1 Task 4's ABBA block (that task is now `[!]` blocked on this). **Root-caused 2026-11-27; a fix

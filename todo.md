@@ -409,29 +409,9 @@ speculative path is the one every dense load takes. Nothing here is banked.
       1 Hz sampler fits the same numbers. Do not close the open item on this.
 - [ ] **Task 4 — UNBLOCKED 2026-11-29: its blocker `PREFIX-HIT-RESTORE-OOM` is CLOSED (HIT serves, ttft 82.333 -> 7.016 s); re-run the ABBA block.** Original note: RAN 2026-11-27 and was blocked on that bug. The full mirrored ABBA block
       executed at `MAX_SEQ_LEN=16384` / `PREFIX_COMPRESS=None` on MiniMax (4 boots, `pin, nopin, nopin, pin`,
-      3 two-turn sessions each) and **every one of the 12 prefix-HIT restores FAILED** — see
-      `[bug] PREFIX-HIT-RESTORE-OOM` below. **STILL BLOCKED after that bug's first fix was measured on device
-      2026-11-28: the fix was REFUTED** — the 13.9 k HIT still CUDA-OOMs (`tokens: 0`, `finish: "error"`,
-      `model.layers.54`), because the guard's tier eviction is handed straight back by `_refund_expert_tier`
-      inside the same request. So this row is NOT unblocked. That arm's HIT `ttft_s` of **7.081 s** is again
-      unusable as a served cost — the request failed in decode right after it, exactly the reading this row
-      warns against (and see that bug's corrected item: the figure is a genuine engine first-token time, which
-      makes it MORE tempting to misread, not less); what it DID bank for this row is cold turn 1
-      **82.062 s** versus shipped main's 82.068 s, i.e. the positional baseline is unchanged. **Do NOT bank
-      that as "the restore guard costs the cold turn nothing"** — it costs nothing only because the guard's cut
-      was refunded inside the same request, so a fix that makes the cut survive can REGRESS cold turn 1 (that
-      arm evicted 4502 MiB to admit a 9 MiB entry, `need` being priced at the full 13,925-token prompt). This
-      row's cold baseline must be re-measured on whatever tree finally serves the HIT, not inherited.
-      **The 5 % trigger is UNMEASURABLE until that bug is fixed** and no
-      verdict was manufactured from the failures: the HIT `ttft_s` of 6.90-9.13 s is a real engine
-      first-token time (the tail prefill succeeded and emitted a token; the request then died in DECODE, see
-      the 2026-11-28 correction below), but it is the first token of a request that FAILED, so reading it as
-      "pinning costs nothing" would be exactly backwards — no HIT was served in either arm. Unblocks the moment a 13.9 k HIT serves; the rig is BUILT and reusable
-      (`docs/superpowers/specs/2026-11-25-D1-artifacts/` has the driver, the prompt snapshot and the one-line
-      pin patch), so the re-run is one command, not a rebuild. What the block cost: nothing yet — the arms
-      also proved the rig's premise (match 13,915 of 13,940) and re-confirmed this box's ~3 % positional
-      drift (cold TTFT climbed 82.1 -> 86.9 s monotonically across the four positions), which is why the
-      mirrored block is mandatory for a 5 % effect. Original text: 16 k is the window Rudra actually runs, the one the ~13,926-
+      3 two-turn sessions each) and **every one of the 12 prefix-HIT restores FAILED** — see `PREFIX-HIT-RESTORE-OOM` (now CLOSED; its full text is in `todo-backlog.md`, "ARCHIVE — rows closed 2026-11-29").
+      [SUPERSEDED 2026-11-29: the "STILL BLOCKED / do NOT bank" note that stood here described the refuted first fix; the blocker is closed and the old note is in that archive. Standing facts: HIT ttft is now a real served number (7.016 s); cold turn 1 must be re-measured, not inherited; mirrored ABBA is mandatory for a 5 % effect (box drift ~82 -> 87 s across positions).]
+      Original text: 16 k is the window Rudra actually runs, the one the ~13,926-
       token chain and the ~3.3 GiB-per-entry figures above are quoted for, and the handoff's own advice is
       "stay at the 16 k window — we have not reproduced any of this at that size". Every failure that
       blocks Task 4 was measured at 32,768 with 21.5k-token requests. Prefix-HIT restore pricing is the
@@ -605,7 +585,7 @@ EMPTY, MiniMax-M2.7 EXL3, the PREFIX-HIT cell (13,925 cold / 13,940 with 13,915 
    the regime measured at **4.6x cold TTFT** (82.07 → 376.27 s), because prefill retention is sized off
    the tier budget (`moe_patch.py:3435-3445`).
 3. **The row's premise is downstream of a bigger one.** The dying allocation is an unplanned KV
-   doubling, not a mis-priced pool: see PREFIX-HIT-RESTORE-OOM's ATTEMPT 2 item, which this probe
+   doubling, not a mis-priced pool: see PREFIX-HIT-RESTORE-OOM's ATTEMPT 2 item (now only in `todo-backlog.md`, "ARCHIVE — rows closed 2026-11-29"), which this probe
    re-root-caused. At the raise 525,421,568 B of 540 MB pool WAS on the right stream, in runs no
    58.7 MB request could use (largest 37,355,520 B) — on this cell the residual is CONTIGUITY, not
    stream ownership.
@@ -650,8 +630,8 @@ TTFT and refusal rate at 2k/8k/16k, both MoE checkpoints, before and after.
 **Re-open condition / priority:** do this when a non-prefix-HIT request shows the same shape, or when a
 second narrow site would otherwise be added. Do NOT add a third VRAM-reasoning site instead.
 
-**THE RE-OPEN CONDITION FIRED, AND THIS ROW IS NOW THE CHOSEN BUILD (user, 2026-11-29).** PREFIX-HIT-RESTORE-OOM's ATTEMPT 2 was ruled to come through HERE rather than through a second narrow site; the four constraints that bind the build (the `reusable_pool` term is bug 11a's own FIX and may not simply be deleted; the allocating-stream discriminator is already measured twice; D2's four release cells must be re-validated in the same work because R1 ships against them; ~20 assertions in `tests/test_vram_plan.py` pin today's behaviour) are written out in that row's ATTEMPT 2 item. Original note, 2026-11-28: PREFIX-HIT-RESTORE-OOM's narrow fix was measured on
-device and REFUTED (the guard's cut is refunded inside the same request), so its ATTEMPT 2 is about to build
+**SUPERSEDED 2026-11-29 — THIS ROW IS NO LONGER THE CHOSEN BUILD.** Its premise (the prefix-HIT OOM needed a truthful pool figure) was closed from the other end: the KV capacity ceiling removed the unplanned allocation, so the HIT serves (ttft 82.333 -> 7.016 s) with the `reusable_pool` term UNTOUCHED, and PREFIX-HIT-RESTORE-OOM is CLOSED (no ATTEMPT 2 will build). The row stays open only as the narrower, still-true observation in its PROBE (A) verdict, with the re-open condition that verdict states; the probe's two measured facts (97.4 % of the HIT's pool on the allocating stream; 12.5 % on cold turn 1) are unchanged. The paragraph below is HISTORY of the 2026-11-29 ruling it replaces: **THE RE-OPEN CONDITION FIRED, AND THIS ROW WAS THE CHOSEN BUILD (user, 2026-11-29).** PREFIX-HIT-RESTORE-OOM's ATTEMPT 2 was ruled to come through HERE rather than through a second narrow site; the four constraints that bind the build (the `reusable_pool` term is bug 11a's own FIX and may not simply be deleted; the allocating-stream discriminator is already measured twice; D2's four release cells must be re-validated in the same work because R1 ships against them; ~20 assertions in `tests/test_vram_plan.py` pin today's behaviour) are written out in that row's ATTEMPT 2 item. Original note, 2026-11-28: PREFIX-HIT-RESTORE-OOM's narrow fix was measured on
+device and REFUTED (the guard's cut is refunded inside the same request), so its ATTEMPT 2 was about to build
 a SECOND narrow site at that same spot — which is exactly the trigger above. That arm also hands this row a
 fresh datum: at the OOM on the FIXED tree, PyTorch held **1.03 GiB reserved-but-unallocated** against a
 263.85 MiB reserve on shipped `main`'s arm — the optimistic `reusable_pool` term grew ~4x and still did not
