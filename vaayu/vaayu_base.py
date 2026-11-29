@@ -1645,7 +1645,15 @@ def planned_cap_ceiling(model):
     unclamped doubling. A function, not a method: the callers include fake
     `self`s driving unbound methods. Every site that hands a request a KV cache
     must set `cache._cap_ceiling` from this."""
-    return getattr(getattr(model, "_vram_plan", None), "max_seq_len", None)
+    msl = getattr(getattr(model, "_vram_plan", None), "max_seq_len", None)
+    if msl is None:
+        return None
+    # speculative_generate's verify pass writes draft_tokens + 1 positions past
+    # the last accepted one and trims AFTER, so a request that spends its whole
+    # budget asks for max_seq_len + draft_tokens + 1. Below that the clamp would
+    # disengage (needed > ceiling) and re-allocate every layer to 2x.
+    draft = getattr(model, "draft_tokens", None)
+    return msl if draft is None else msl + draft + 1
 
 
 def resolve_kv_cache_mode(mode: str, loader_strategy) -> str:
@@ -7663,10 +7671,10 @@ class VaayuBaseModel(GenerationMixin):
                 # Fail fast here too (Task 8), same entry-point policy as generate().
                 # This loop is single-stream (N=1, the default); the per-step verify
                 # forward routes draft_tokens+1 positions at once, but that transient
-                # is far below a full prefill chunk and the final KV length is capped
-                # by prompt_len + max_new_tokens regardless of how many draft/verify
-                # rounds it takes to get there -- the same total this predicate checks
-                # for generate().
+                # is far below a full prefill chunk. The verify pass writes
+                # draft_tokens + 1 positions beyond past_len and trims only after,
+                # so peak KV is prompt_len + max_new_tokens + draft_tokens + 1,
+                # not the total this predicate checks (planned_cap_ceiling adds it).
                 self._assert_context_fits(input_ids.shape[-1] + max_new_tokens)
 
                 pc = getattr(self, "_prefix_cache", None)

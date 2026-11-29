@@ -167,3 +167,11 @@ def test_a_plain_fp16_request_does_not_claim_an_fp8_fallback(capsys):
     fp16 request must not print it."""
     VaayuBaseModel._create_kv_cache(_model("fp16"))
     assert "FP8 KV cache unavailable" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("mode", ["bf16", "fp8", "turboquant", "turboquant:4"])
+def test_every_cache_mode_carries_the_planned_ceiling(mode):
+    """A branch that drops `_cap_ceiling` leaves the fix silently inert for that mode."""
+    m = _model(mode)
+    m._vram_plan = types.SimpleNamespace(max_seq_len=777)
+    assert VaayuBaseModel._create_kv_cache(m)._cap_ceiling == 777

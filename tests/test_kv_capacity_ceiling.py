@@ -111,3 +111,24 @@ def test_both_growers_respect_the_ceiling(grower, shape):
         assert _cap(cache) == C
         _step(cache, shape)
         assert _cap(cache) == K
+
+
+def test_needed_exactly_at_the_ceiling_binds_the_clamp(shape):
+    # cap C, one update asking for exactly K positions: grows to K, not 2C.
+    cache = _filled(shape, K)
+    _step(cache, shape, n=K - C)
+    assert _cap(cache) == K
+
+
+def test_needed_a_verify_pass_past_the_budget_stays_under_the_ceiling(shape):
+    # The speculative final round asks for max_seq_len + draft_tokens; with the
+    # ceiling derived as max_seq_len + draft_tokens + 1 that is still clamped.
+    from types import SimpleNamespace
+    from vaayu.vaayu_base import planned_cap_ceiling
+    draft, msl = 5, K
+    ceiling = planned_cap_ceiling(SimpleNamespace(
+        _vram_plan=SimpleNamespace(max_seq_len=msl), draft_tokens=draft))
+    assert ceiling == msl + draft + 1
+    cache = _filled(shape, ceiling)
+    _step(cache, shape, n=msl + draft - C)   # needed == msl + draft
+    assert _cap(cache) == ceiling            # clamped, not 2 * ceiling

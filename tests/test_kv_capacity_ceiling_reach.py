@@ -155,5 +155,7 @@ def test_batched_generate_sets_the_ceiling_on_a_pool_hit_before_it_is_used():
     src = inspect.getsource(VaayuBaseModel.batched_generate)
     hit = src.index("pc.lookup(None, common_ids")
     setter = src.index("kv._cap_ceiling = planned_cap_ceiling(self)", hit)
+    line_start = src.rindex("\n", 0, setter) + 1
+    assert not src[line_start:setter].lstrip().startswith("#"), "setter is commented out"
     assert setter < src.index("kv.to_device(device)", hit)
     assert setter < src.index("broadcast_cache_rows(kv, N)", hit)
