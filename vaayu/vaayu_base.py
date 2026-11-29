@@ -1638,6 +1638,24 @@ def format_byte_fields(read_bytes_delta: int) -> str:
     return f"  bytes={read_bytes_delta}  gb_tok={read_bytes_delta / 1e9:.2f}"
 
 
+def planned_cap_ceiling(model):
+    """The KV capacity ceiling the plan implies: `max_seq_len`, a POSITION count
+    (per sequence, so never bytes and never scaled by batch width), or None when
+    the model carries no plan (CPU loads, partial stand-ins), which keeps the
+    unclamped doubling. A function, not a method: the callers include fake
+    `self`s driving unbound methods. Every site that hands a request a KV cache
+    must set `cache._cap_ceiling` from this."""
+    msl = getattr(getattr(model, "_vram_plan", None), "max_seq_len", None)
+    if msl is None:
+        return None
+    # speculative_generate's verify pass writes draft_tokens + 1 positions past
+    # the last accepted one and trims AFTER, so a request that spends its whole
+    # budget asks for max_seq_len + draft_tokens + 1. Below that the clamp would
+    # disengage (needed > ceiling) and re-allocate every layer to 2x.
+    draft = getattr(model, "draft_tokens", None)
+    return msl if draft is None else msl + draft + 1
+
+
 def resolve_kv_cache_mode(mode: str, loader_strategy) -> str:
     """The mode `_create_kv_cache` will actually honour, given a REQUESTED one.
 
@@ -1871,6 +1889,10 @@ class FP8DynamicCache(DynamicCache):
         self._k_out_cache: list = []    # dequantized K, [B, H, capacity, D]
         self._v_out_cache: list = []
         self._seq_len: list = []        # per-layer used length
+        # Position ceiling on the DOUBLING (derived from the VRAM plan; None =
+        # unclamped). A restored cache arrives compacted to exactly its used
+        # length, so its first decode token finds cap == used and doubles.
+        self._cap_ceiling = None
 
     _GROWTH = 2  # capacity doubling factor (amortized O(1) append)
 
@@ -1888,7 +1910,16 @@ class FP8DynamicCache(DynamicCache):
         cap = self.key_cache[layer_idx].shape[-2] if layer_idx < len(self.key_cache) else 0
         if layer_idx < len(self.key_cache) and cap >= needed:
             return
-        new_cap = max(needed, max(1, cap) * self._GROWTH)
+        # Clamp the doubling to the ceiling, never the requirement. A restored
+        # cache has zero slack, so position cap + 1 doubled 13,940 -> 27,880 =
+        # 1.70x max_seq_len, asking 5.94 GB against a 4.16 GB KV reserve and
+        # 3.442 GB free (docs/superpowers/specs/2026-11-29-kv-capacity-ceiling-
+        # design.md). `needed <= ceiling` keeps growth geometric ABOVE it: else
+        # each further position would grow by one and re-copy the whole buffer.
+        grown = max(1, cap) * self._GROWTH
+        if self._cap_ceiling and needed <= self._cap_ceiling:
+            grown = min(grown, int(self._cap_ceiling))
+        new_cap = max(needed, grown)
         B, H, _, D = template_kv.shape
         dev, kv_dtype = template_kv.device, template_kv.dtype
         # unquantized: template_kv IS the source K, so its dtype is the storage
@@ -2055,6 +2086,9 @@ class FP8DynamicCache(DynamicCache):
                                 .contiguous().clone()
                                 for i, t in enumerate(src)])
         out._seq_len = [min(length, n) for n in self._seq_len]
+        # Sliced to exactly `length`: the same zero-slack shape a parked cache
+        # has, so the first grow after a lend needs the same clamp.
+        out._cap_ceiling = self._cap_ceiling
         return out
 
     def _recurrent_state_layers(self):
@@ -2281,7 +2315,16 @@ class TurboQuantKVCache(FP8DynamicCache):
         cap = self.key_cache[layer_idx].shape[-2] if layer_idx < len(self.key_cache) else 0
         if layer_idx < len(self.key_cache) and cap >= needed:
             return
-        new_cap = max(needed, max(1, cap) * self._GROWTH)
+        # Clamp the doubling to the ceiling, never the requirement. A restored
+        # cache has zero slack, so position cap + 1 doubled 13,940 -> 27,880 =
+        # 1.70x max_seq_len, asking 5.94 GB against a 4.16 GB KV reserve and
+        # 3.442 GB free (docs/superpowers/specs/2026-11-29-kv-capacity-ceiling-
+        # design.md). `needed <= ceiling` keeps growth geometric ABOVE it: else
+        # each further position would grow by one and re-copy the whole buffer.
+        grown = max(1, cap) * self._GROWTH
+        if self._cap_ceiling and needed <= self._cap_ceiling:
+            grown = min(grown, int(self._cap_ceiling))
+        new_cap = max(needed, grown)
         for name, t in zip(self._BUFFER_LISTS, tensors):
             lst = getattr(self, name)
             B, H, _, D = t.shape
@@ -4864,6 +4907,11 @@ class VaayuBaseModel(GenerationMixin):
         from .windowed_kv import WindowedKVCache, kv_windows_of
         windows = kv_windows_of(self)
         chunk = int(getattr(self, "prefill_chunk_size", 0) or 0)
+        # A POSITION count (the plan's max_seq_len), never bytes and never scaled
+        # by batch width: it bounds the capacity the geometric growers may ask for
+        # (see FP8DynamicCache._cap_ceiling). None without a plan (CPU loads,
+        # partial stand-ins) keeps the unclamped doubling.
+        ceiling = planned_cap_ceiling(self)
 
         if mode == "fp16":
             if self.kv_cache_mode == "fp8":
@@ -4876,9 +4924,12 @@ class VaayuBaseModel(GenerationMixin):
             print("[Vaayu] KV Cache: bf16 ring buffer (no quantization, ~33% "
                   "less VRAM than fp8 mode)")
             if windows:
-                return WindowedKVCache(quantize=False, config=cfg, windows=windows,
-                                       chunk=chunk)
-            return FP8DynamicCache(quantize=False, config=cfg)
+                cache = WindowedKVCache(quantize=False, config=cfg,
+                                        windows=windows, chunk=chunk)
+            else:
+                cache = FP8DynamicCache(quantize=False, config=cfg)
+            cache._cap_ceiling = ceiling
+            return cache
 
         if mode == "turboquant" or mode.startswith("turboquant:"):
             bits_total = int(mode.split(":", 1)[1]) if ":" in mode else 4
@@ -4888,16 +4939,21 @@ class VaayuBaseModel(GenerationMixin):
                   f"({bits_total / 8:.3f} bytes/element of indices + 4 bytes per "
                   f"token-head of norms, vs bf16's 2.0). LOSSY — see the Plan H "
                   f"RESULTS quality gate.")
-            return TurboQuantKVCache(bits_total=bits_total, config=cfg)
+            cache = TurboQuantKVCache(bits_total=bits_total, config=cfg)
+            cache._cap_ceiling = ceiling
+            return cache
 
         if mode == "fp8":
             # The float8-unavailable fallback is resolved above, not here, so
             # env.json reports the fp16 that actually ran (resolve_kv_cache_mode).
             print("[Vaayu] KV Cache: FP8 quantized (~50% VRAM savings)")
             if windows:
-                return WindowedKVCache(quantize=True, config=cfg, windows=windows,
-                                       chunk=chunk)
-            return FP8DynamicCache(config=cfg)
+                cache = WindowedKVCache(quantize=True, config=cfg,
+                                        windows=windows, chunk=chunk)
+            else:
+                cache = FP8DynamicCache(config=cfg)
+            cache._cap_ceiling = ceiling
+            return cache
 
         # H1: fp8 used to be the FALL-THROUGH, so any unrecognised mode string
         # -- a typo included -- silently got a different cache format than the
@@ -7440,6 +7496,12 @@ class VaayuBaseModel(GenerationMixin):
                   f"match_len={match_len}/{prompt_len} — the cached prefix "
                   f"cannot be restored; full prefill")
             return 0
+        # decompress_cache and kv_persist.build_cache construct the cache
+        # themselves (bypassing _create_kv_cache) and return it compacted to
+        # exactly its used positions, so a HIT arrives with no ceiling and its
+        # first decode token doubles every layer past the plan's KV. Set it
+        # here, whatever built the cache, and before to_device allocates.
+        kv._cap_ceiling = planned_cap_ceiling(self)
         kv.to_device(self.running_device)
         if match_len >= prompt_len:
             match_len = prompt_len - 1   # leave >=1 position to run
@@ -7609,10 +7671,10 @@ class VaayuBaseModel(GenerationMixin):
                 # Fail fast here too (Task 8), same entry-point policy as generate().
                 # This loop is single-stream (N=1, the default); the per-step verify
                 # forward routes draft_tokens+1 positions at once, but that transient
-                # is far below a full prefill chunk and the final KV length is capped
-                # by prompt_len + max_new_tokens regardless of how many draft/verify
-                # rounds it takes to get there -- the same total this predicate checks
-                # for generate().
+                # is far below a full prefill chunk. The verify pass writes
+                # draft_tokens + 1 positions beyond past_len and trims only after,
+                # so peak KV is prompt_len + max_new_tokens + draft_tokens + 1,
+                # not the total this predicate checks (planned_cap_ceiling adds it).
                 self._assert_context_fits(input_ids.shape[-1] + max_new_tokens)
 
                 pc = getattr(self, "_prefix_cache", None)
@@ -8030,6 +8092,11 @@ class VaayuBaseModel(GenerationMixin):
             if kv is None or m <= 0:
                 kv, m = None, 0
             else:
+                # A pool hit arrives compacted to its used positions with no
+                # ceiling (same as _adopt_prefix_hit, which this path does not
+                # call: it handles decline/crop/truncate its own way). Without
+                # it the first decode position doubles every layer, N rows wide.
+                kv._cap_ceiling = planned_cap_ceiling(self)
                 kv.to_device(device)
                 m = resolve_matched_len(kv, m)
                 broadcast_cache_rows(kv, N)
