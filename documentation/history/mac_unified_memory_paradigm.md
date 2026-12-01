@@ -1,5 +1,9 @@
 # Apple Silicon & The Unified Memory Paradigm
 
+> **Historical record, not current documentation.** Figures, file names and features
+> described here are out of date. For how Vaayu works today, see the
+> [documentation index](../README.md). Vaayu does not run on macOS; this is a design note only.
+
 Deploying Vaayu on Apple Silicon (M1/M2/M3/M4 Max and Ultra) introduces a major architectural shift due to Apple's **Unified Memory Architecture (UMA)**. This paradigm completely alters how the model is processed compared to standard PC layouts.
 
 This document outlines the UMA physics and details how a Mac-specific "Vaayu-Apple" engine behaves as a high-speed manual swap manager.

@@ -160,6 +160,19 @@ ppl 5.98 (`attn=sdpa`, 40 layers).
 crash + `FUSED-EXL3-GATE`, `EXL3-UP`, `EXL3-K`, `S55-B`, `S56`, `TOOLCALL` and `TOOLCALL-RT`. Rows below cite some
 of them by name (e.g. `ATTN-AB`'s `sdpa` +2.2 %) — look there, not in git.
 
+## [x] DOCS-README-REWRITE — README is a short overview; detail lives in `documentation/`, checked page by page against the code (2026-12-01)
+Docs-only plus comment-only edits to `vaayu/server/config.py`; no knob or plumbing (CLAUDE.md §8: n/a).
+- [x] README.md: what Vaayu is / does / how it works / must-knows / tested models / quick start / doc links (keeps the strings `tests/test_docs_reporting.py` checks)
+- [x] new `documentation/README.md` (index), `parameters.md` (library args), `log_reference.md` (run-log fields); history pages to `documentation/history/`
+- [x] user pages rewritten in plain language; private tailnet IP/host names removed from `remote-access.md` (still in git history)
+- [x] claims fixed against code: DELETE_ORIGINAL default, AUTO_PREFIX_MATCH scope (`prefix_cache.lookup()`), no EAGLE option, `generate()` returns a tensor,
+  markerless tool calls stream as `content`, prefill heartbeat is a CHUNK, `/v1/models` key is `speculative`, ignored request fields, session_id in examples
+- [x] verified: links/anchors 0 broken; `test_docs_reporting` + `test_docs_speed_knobs` assertions pass via a stdlib shim (no pytest on the Mac); install/start NOT run on device
+- [ ] [bug] server accepts `seed`, `tool_choice`, per-request `kv_cache_mode` / `drafter_model_path` (`vaayu/server/schemas.py`) but never reads them; docs say "no effect"
+- [ ] [bug] `tune_advisor.py` defaults `MODEL_PATH` to a developer-machine path; the docs pass it explicitly
+- [ ] stale text outside `documentation/`: `install.sh` header (`uv venv` makes `.venv`, service installer expects `venv`), `setup.py` description
+
+
 ## [x] COLD-FIRST-LONG-PREFILL-OOM — **CLOSED 2026-11-27 (branch `d2-cold-cell`, `8a6a1f5..e376fd9`): a cold boot's first long request now SERVES at all four release-bar cells — A, B at 21,550 tok / `PREFIX_COMPRESS=None`, C2, D2 at 27,802 tok / `PREFIX_COMPRESS=9` on the untouched pinned config (`finish: "length"`, ttft 160.57 / 163.60 s, peak VRAM 15.03-15.09 GB of 16) — plus a fresh boot with TWO consecutive long requests (129.22 / 129.05 s); decode graphs kept, 115-143 experts evicted at the first decode forward, warm 6/6 with decode 0.6441 vs 0.6339 s/token (+1.6 %); 27,800 tok is the largest cold request MEASURED to serve, NOT a ceiling (no N bisected); conditional on no other GPU process (rustdesk 148 MiB held in every arm). R1 is RELEASED: handoff §19.**
 
 **Full text of this row:** `todo-backlog.md`, section "ARCHIVE — rows closed 2026-11-27". Detail: `docs/superpowers/specs/2026-11-25-D2-cold-first-long-prefill-oom-design.md` §5.4 and `docs/superpowers/specs/2026-11-25-D2-artifacts/cold-cells-RESULTS.md` Part I (both gitignored; this row carries its own numbers).

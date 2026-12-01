@@ -1,5 +1,9 @@
 # Vaayu Engineering Bugfix & Maintenance Log
 
+> **Historical record, not current documentation.** Figures, file names and features
+> described here are out of date. For how Vaayu works today, see the
+> [documentation index](../README.md).
+
 This document is the definitive chronicle of every engineering victory, bugfix, and systemic optimization applied during the development of the Vaayu engine. It serves as an active developer handbook and historic record, documenting error signatures, root cause analyses, and precise patching logics.
 
 ---
