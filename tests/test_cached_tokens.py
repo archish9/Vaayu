@@ -38,7 +38,7 @@ def test_a_declined_restore_reads_zero_with_no_special_case():
 
 
 def test_a_diff_wider_than_the_prompt_cannot_overclaim():
-    # CACHED-TOKENS: the counter is process-wide (engine.py:479-487). A
+    # CACHED-TOKENS: the counter is process-wide (engine.py:500-508). A
     # concurrent library caller in the same process makes the diff exceed this
     # request's prompt. The wire must never claim more cached positions than
     # the prompt has.

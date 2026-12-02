@@ -128,7 +128,7 @@ def test_each_job_gets_a_final_result_with_its_own_counts():
 
 
 def test_no_job_in_a_batch_reports_a_cached_token_count():
-    # The count comes from PROCESS-WIDE counters (engine.py:479-487), so under
+    # The count comes from PROCESS-WIDE counters (engine.py:500-508), so under
     # N>1 it is batch-wide and belongs to no one stream. Absent is honest;
     # a plausible-looking batch-wide number is WIRE-BATCHED-ZERO again.
     script = [(0, ord("a")), (1, ord("z"))]
