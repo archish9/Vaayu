@@ -177,11 +177,24 @@ class Choice(BaseModel):
     finish_reason: str
 
 
+class PromptTokensDetails(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    # Required, not optional: the outer Usage.prompt_tokens_details is the one
+    # that is suppressed (set to None and dropped by exclude_none). If this
+    # field were optional too, None could serialise as an empty {} -- a shape
+    # no client expects.
+    cached_tokens: int
+
+
 class Usage(BaseModel):
     model_config = ConfigDict(extra="ignore")
     prompt_tokens: int
     completion_tokens: int
     total_tokens: int
+    # Optional on purpose: on the batched (N>1) path the prefix-cache counter is
+    # process-wide, not per-stream, so the figure is not truthful there and a
+    # later task suppresses the whole block by leaving this None.
+    prompt_tokens_details: PromptTokensDetails | None = None
 
 
 class ChatCompletionResponse(BaseModel):
