@@ -69,6 +69,39 @@ _DEFAULT_BITS = 9
 # channels are chosen per layer rather than per head).
 _DEFAULT_OUTLIERS = 8
 
+def packed_bytes_per_element(*, head_dim: int, bits_total: int,
+                             outlier_channels: int = _DEFAULT_OUTLIERS,
+                             exact_itemsize: int = 2) -> float:
+    """Bytes ONE KV element costs inside a CompressedKV: the per-(head, token)
+    payload divided by `head_dim`.
+
+    Mirrors, as of this writing: the outlier snap (kv_compress.py:187-189),
+    `b_mse = bits_total - 1` (kv_compress.py:136), `pack_codes` (turboquant.py:
+    131-145: one byte per code when `dim % 8` or `bits == 8`, else
+    `dim * bits / 8`), `pack_signs` (turboquant.py:162-164: one bit per sign when
+    `dim % 8 == 0`, else one byte), two fp16 norms (turboquant.py:190), and `m`
+    exact channels in the cache dtype.
+    `outlier_channels` is the RAW request, snapped here exactly as compress_cache
+    snaps it. `exact_itemsize` defaults to 2 (bf16), which is what compress_cache
+    requires of its input -- the default of a pure function, not a model constant.
+
+    Deliberately LEFT OUT: the per-layer `chan` index (`m` int16 per layer per
+    side). It is fixed per entry, not per token (~0.00006 B/elem at the test
+    sizes), so this estimate is very slightly OPTIMISTIC.
+
+    Not clamped: a residual that cannot be bit-packed can exceed `exact_itemsize`.
+    """
+    m = min(outlier_channels, head_dim - 1)
+    if m > 0:
+        m = min(m + ((head_dim - m) % 8), head_dim - 1)
+    m = max(m, 0)
+    d = head_dim - m
+    b = bits_total - 1
+    codes = d if (b >= 8 or d % 8) else d * b / 8
+    signs = d / 8 if d % 8 == 0 else d
+    return (codes + signs + 4 + m * exact_itemsize) / head_dim
+
+
 _ROT_SEED = 0x5EED
 _QJL_SEED = 0x9317
 

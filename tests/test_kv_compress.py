@@ -2,7 +2,8 @@
 import pytest
 import torch
 
-from vaayu.kv_compress import CompressedKV, compress_cache, decompress_cache
+from vaayu.kv_compress import (CompressedKV, compress_cache, decompress_cache,
+                               packed_bytes_per_element)
 from vaayu.vaayu_base import FP8DynamicCache
 
 DIM = 128
@@ -53,23 +54,11 @@ def test_four_bits_is_much_worse_and_much_smaller():
     assert e4 > e8
 
 
-def _rate(dim, bits, m, heads, seq):
-    """Bytes per stored element: packed residual + exact outlier channels.
-
-    Per (token, head): (dim-m) codes at bits-1 bits, (dim-m) QJL sign bits, two
-    fp16 norms, and m channels kept in the cache dtype. Once per LAYER, shared
-    by every head and not paid per token: the m int16 channel indices.
-    """
-    r = dim - m
-    per_token = r * (bits - 1) / 8 + r / 8 + 4 + 2 * m
-    return (per_token * seq * heads + 2 * m) / (heads * seq * dim)
-
-
 def test_nbytes_beats_the_bf16_cache_and_matches_the_rate():
     c = _cache(layers=2, heads=4, seq=64)
     p = compress_cache(c, bits_total=8)
     elems = sum(c._seq_len) * 2 * 4 * DIM
-    rate = _rate(DIM, 8, p.outlier_channels, 4, 64)
+    rate = packed_bytes_per_element(head_dim=DIM, bits_total=8, outlier_channels=p.outlier_channels)
     assert p.nbytes / elems == pytest.approx(rate, abs=0.002)
     assert p.nbytes < c.resident_bytes()
 
@@ -184,7 +173,7 @@ def test_default_outliers_is_eight_and_costs_the_measured_rate():
     p = compress_cache(c)
     assert p.outlier_channels == 8
     elems = sum(c._seq_len) * 2 * 4 * DIM
-    assert p.nbytes / elems == pytest.approx(_rate(DIM, 9, 8, 4, 64), abs=0.002)
+    assert p.nbytes / elems == pytest.approx(packed_bytes_per_element(head_dim=DIM, bits_total=9), abs=0.002)
     assert p.nbytes / elems < 2.0 * 0.65        # still well under 0.65x bf16
 
 
@@ -246,5 +235,35 @@ def test_m_is_snapped_to_a_bit_packable_residual():
     p = compress_cache(c, outlier_channels=4)
     assert p.k_chan[0].shape[0] == 8
     elems = sum(c._seq_len) * 2 * 2 * DIM
-    assert p.nbytes / elems == pytest.approx(_rate(DIM, 9, 8, 2, 16), abs=0.002)
+    assert p.nbytes / elems == pytest.approx(
+        packed_bytes_per_element(head_dim=DIM, bits_total=9, outlier_channels=4), abs=0.005)
+    # abs=0.005 not 0.002: at layers=1, heads=2, seq=16 the per-layer chan index the
+    # analytic rate omits is 0.0039 B/elem. The unsnapped failure it guards is 2.031.
 
+
+
+# --- analytic packed rate (D5 Task 2) ---------------------------------------
+
+@pytest.mark.parametrize("heads,dim,outliers", [
+    (8, 128, 8),     # the only head_dim on device
+    (4, 96, 8),      # residual 88 after the snap -- still a multiple of 8
+    (2, 100, 8),     # snap 8 -> 12, residual 88
+    (2, 100, 0),     # unsplit, residual 100: codes AND signs fall back to 1 byte each
+])
+def test_analytic_matches_the_real_packer(heads, dim, outliers):
+    layers, seq = 3, 64
+    c = _cache(layers=layers, heads=heads, seq=seq, dim=dim)
+    payload = compress_cache(c, bits_total=9, outlier_channels=outliers)
+    elems = layers * 2 * heads * seq * dim
+    analytic = packed_bytes_per_element(head_dim=dim, bits_total=9, outlier_channels=outliers)
+    assert analytic == pytest.approx(payload.nbytes / elems, abs=0.002)
+
+
+def test_eight_bit_codes_do_not_pack():
+    """bits_total 9 -> b_mse 8 -> one byte per code, so the rate is nowhere near 9/16."""
+    assert packed_bytes_per_element(head_dim=128, bits_total=9) == pytest.approx(155 / 128, rel=1e-6)
+
+
+def test_rate_may_exceed_bf16():
+    """A residual that cannot be bit-packed costs MORE than 2 B/element. Not clamped."""
+    assert packed_bytes_per_element(head_dim=100, bits_total=9, outlier_channels=0) > 2.0
