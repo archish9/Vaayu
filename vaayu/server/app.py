@@ -496,6 +496,72 @@ def batching_hint_payload(model, scheduler) -> dict:
     return {"helps": helps, "recommended_client_concurrency": rec, "reason": reason}
 
 
+def safe_prefix_chain_payload(model, max_seq_len: int) -> dict:
+    """The longest pooled chain (tokens) the prefix pool can hold across
+    `prefix_sessions` concurrent sessions, capped at the hard `max_seq_len`.
+
+    A CHAIN length, not a window: the client applies its own trigger fraction.
+    Every figure is derived from the model/store, nothing is a model literal.
+    The store's MEASURED bytes/token is trusted only on a compressed pool: an
+    uncompressed entry's `nbytes` is the ring buffer's capacity, which overstates
+    a decoded cache by up to ~2x, so there the analytic uncompressed cost (exact
+    per token) is used. Total (never raises), like `batching_hint_payload`:
+    /health must never be the thing that fails.
+    """
+    window = int(max_seq_len)
+    derived = {"max_seq_len": window}
+
+    def _out(tokens, why):
+        return {"tokens": int(tokens), "binding_constraint": why, "derived_from": derived}
+
+    try:
+        pc = getattr(model, "_prefix_cache", None)
+        sessions = int(getattr(model, "prefix_sessions", 0) or 0)
+        if pc is None or sessions <= 0:
+            return _out(window, "prefix_cache_disabled")
+        budget = int(pc.budget_bytes)
+        bits = pc.compress_bits
+        derived.update(prefix_sessions=sessions, pool_budget_bytes=budget,
+                       compress_bits=bits)
+        per_token_full = float(model.pooled_kv_bytes_per_token())
+        if per_token_full <= 0:
+            return _out(window, "pooled_kv_cost_unknown")
+        derived["pooled_kv_bytes_per_token"] = per_token_full
+        ratio = 1.0
+        if bits is not None:
+            from ..kv_compress import packed_bytes_per_element
+            from ..vaayu_base import resolve_kv_cache_mode
+            from ..vram_plan import kv_elem_bytes
+            cfg = model.config
+            head_dim = getattr(cfg, "head_dim", None)
+            if not isinstance(head_dim, int):
+                head_dim = cfg.hidden_size // cfg.num_attention_heads
+            import torch
+            itemsize = torch.empty((), dtype=model.dtype).element_size()
+            ratio = (packed_bytes_per_element(head_dim=head_dim, bits_total=bits,
+                                              exact_itemsize=itemsize)
+                     / kv_elem_bytes(resolve_kv_cache_mode(
+                         model.kv_cache_mode, model.loader_strategy), head_dim))
+        per_token, source = per_token_full * ratio, "analytic"
+        if bits is not None:
+            try:
+                measured = pc.measured_bytes_per_token()
+            except Exception:
+                measured = None
+            if measured is not None and measured > 0:
+                per_token, source = float(measured), "measured"
+                ratio = per_token / per_token_full
+        derived.update(packing_ratio=ratio, ratio_source=source)
+        pool_tokens = int(budget // sessions // per_token)
+        if pool_tokens < 1:
+            return _out(window, "prefix_pool_below_one_session")
+        if pool_tokens < window:
+            return _out(pool_tokens, "prefix_pool_capacity")
+        return _out(window, "max_seq_len")
+    except Exception:
+        return _out(window, "pooled_kv_cost_unknown")
+
+
 def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
     """`engine` is for tests: pass one and no model is loaded."""
 
