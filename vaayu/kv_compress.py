@@ -76,8 +76,8 @@ def packed_bytes_per_element(*, head_dim: int, bits_total: int,
     """Bytes ONE KV element costs inside a CompressedKV: the per-(head, token)
     payload divided by `head_dim`.
 
-    Mirrors, as of this writing: the outlier snap (kv_compress.py:187-189),
-    `b_mse = bits_total - 1` (kv_compress.py:136), `pack_codes` (turboquant.py:
+    Mirrors, as of this writing: `_quantize_split`'s outlier snap block,
+    `_params`'s `b_mse = bits_total - 1`, `pack_codes` (turboquant.py:
     131-145: one byte per code when `dim % 8` or `bits == 8`, else
     `dim * bits / 8`), `pack_signs` (turboquant.py:162-164: one bit per sign when
     `dim % 8 == 0`, else one byte), two fp16 norms (turboquant.py:190), and `m`
