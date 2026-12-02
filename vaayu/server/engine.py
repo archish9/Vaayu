@@ -140,6 +140,26 @@ class GenerationResult:
     completion_tokens: int
     finish_reason: str
     tool_calls: list = field(default_factory=list)
+    # Prompt positions the prefix cache served (CACHED-TOKENS / D4). None means
+    # "not known / not attributable", which is what the batched path reports.
+    cached_tokens: int | None = None
+
+
+def cached_prompt_tokens(matched_delta: int, prompt_tokens: int) -> int:
+    """Per-request `cached_tokens` from a prefix-cache counter diff.
+
+    `matched_delta` is a PROCESS-WIDE counter difference taken around one
+    request, so it is correct per request only when exactly one request runs
+    at a time (MAX_BATCH_SIZE=1 under BatchScheduler._run's serial path); a
+    concurrent library caller in the same process would inflate it.
+
+    The clamp is `prompt_tokens - 1`, not the raw match: the engine always
+    re-runs at least the last prompt token (vaayu_base.py:7507, "leave >=1
+    position to run"), so on a full match the raw diff equals the whole prompt
+    while one position was in fact prefilled. A client computing
+    `prompt_tokens - cached_tokens` must never read 0.
+    """
+    return max(0, min(matched_delta, prompt_tokens - 1))
 
 
 class _Detok:
@@ -779,7 +799,9 @@ class EngineHandle:
             return GenerationResult(
                 text=cleaned, tool_calls=calls,
                 prompt_tokens=len(prompt_ids), completion_tokens=len(new_ids),
-                finish_reason=finish)
+                finish_reason=finish,
+                cached_tokens=cached_prompt_tokens(
+                    self._prefix_matched() - matched_before, len(prompt_ids)))
         except BaseException as ex:              # noqa: BLE001 -- re-raised
             row["error"] = ex
             if isinstance(ex, (ContextTooLong, TemplateLacksToolSupport,
@@ -991,7 +1013,9 @@ class EngineHandle:
             yield ("final", GenerationResult(
                 text=cleaned, tool_calls=calls,
                 prompt_tokens=len(prompt_ids), completion_tokens=produced,
-                finish_reason=finish))
+                finish_reason=finish,
+                cached_tokens=cached_prompt_tokens(
+                    self._prefix_matched() - matched_before, len(prompt_ids))))
         except BaseException as ex:              # noqa: BLE001 -- re-raised
             # An OUTER net, not a replacement for the inner handler above:
             # that one still cancels the in-flight generation before
@@ -1265,6 +1289,11 @@ class EngineHandle:
                                 text=cleaned, tool_calls=calls,
                                 prompt_tokens=len(j.prompt_ids),
                                 completion_tokens=len(streams[i].ids),
+                                # cached_tokens stays None on purpose
+                                # (WIRE-BATCHED-ZERO): the prefix counter is
+                                # process-wide (see the batch-wide note above),
+                                # so under N>1 any diff belongs to no one
+                                # stream, and a plausible number would lie.
                                 finish_reason=finish)))
                     except Exception as e:
                         # A failure finalising job i (parse_tool_calls,
