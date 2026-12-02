@@ -311,11 +311,12 @@ def test_a_dense_prefix_hit_reports_cached_tokens(client):
         "reach bug class (prefix-cache-dense-reach)")
     # Never more cached positions than the prompt has, and at least one ran.
     assert u2["prompt_tokens_details"]["cached_tokens"] <= u2["prompt_tokens"] - 1
-    # The cold turn carries the block too. Asserting presence, not `>= 0`: a
-    # non-negative int assertion cannot fail and so tests nothing. The value is
-    # legitimately a few dozen (the shared chat-template header), which is why
-    # there is no upper bound here.
-    assert "prompt_tokens_details" in u1
+    # Cold turn: the pool holds nothing for this session and auto-borrow is off
+    # (the fixture), so the count is exactly 0 -- this asserts the true-miss
+    # premise of turn 1. The block must still be PRESENT: a zero is a real
+    # measurement (a cold miss) and must reach the client, not be dropped as if
+    # the server never sent it. A missing block raises KeyError here.
+    assert u1["prompt_tokens_details"]["cached_tokens"] == 0
 
 
 def test_an_exact_replay_reports_the_clamped_cached_tokens(client):
