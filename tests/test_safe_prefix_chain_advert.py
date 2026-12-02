@@ -126,3 +126,79 @@ def test_ratio_above_one_narrows_the_chain():
                                                  head_dim=8), 32768)
     assert narrow["derived_from"]["packing_ratio"] > 1.0
     assert narrow["tokens"] < wide["tokens"]
+
+
+# ---- fix round 1: labels, fallbacks, stable key set ----
+
+def _delete(m, name):
+    m.__dict__.pop(name, None)
+    return m
+
+
+def test_missing_dtype_falls_back_to_unpacked_and_keeps_deriving():
+    m = FakeModel(budget=60_000_000, sessions=3, per_token=1000, compress_bits=9)
+    m.dtype = None
+    p = safe_prefix_chain_payload(m, 32768)
+    assert p["binding_constraint"] == "prefix_pool_capacity" and p["tokens"] == 20_000
+    assert p["derived_from"]["ratio_source"] == "analytic_unpacked"
+    assert p["derived_from"]["packing_ratio"] == 1.0
+    p = safe_prefix_chain_payload(_delete(
+        FakeModel(budget=60_000_000, sessions=3, per_token=1000, compress_bits=9),
+        "dtype"), 32768)
+    assert p["derived_from"]["ratio_source"] == "analytic_unpacked"
+    assert p["tokens"] == 20_000
+
+
+def test_bad_kv_cache_mode_falls_back_to_unpacked():
+    m = FakeModel(budget=60_000_000, sessions=3, per_token=1000, compress_bits=9)
+    m.kv_cache_mode = "no-such-mode"
+    p = safe_prefix_chain_payload(m, 32768)
+    assert p["derived_from"]["ratio_source"] == "analytic_unpacked"
+    assert p["tokens"] == 20_000
+
+
+def test_missing_budget_bytes_is_underived_not_cost_unknown():
+    m = FakeModel(budget=60_000_000)
+    del m._prefix_cache.budget_bytes
+    p = safe_prefix_chain_payload(m, 32768)
+    assert p["binding_constraint"] == "underived" and p["tokens"] == 32768
+
+
+def test_raising_measured_falls_back_to_analytic():
+    class Raises(FakePC):
+        def measured_bytes_per_token(self):
+            raise RuntimeError("x")
+    m = FakeModel(budget=30_000_000, sessions=3, per_token=1000, compress_bits=9)
+    m._prefix_cache = Raises(30_000_000, 9, None)
+    p = safe_prefix_chain_payload(m, 32768)
+    assert p["derived_from"]["ratio_source"] == "analytic"
+
+
+def test_zero_measured_falls_back_to_analytic():
+    m = FakeModel(budget=30_000_000, sessions=3, per_token=1000, compress_bits=9,
+                  measured=0.0)
+    p = safe_prefix_chain_payload(m, 32768)
+    assert p["derived_from"]["ratio_source"] == "analytic"
+    assert p["tokens"] > 0
+
+
+def test_derived_from_key_set_is_identical_across_all_six_labels():
+    class Boom(FakeModel):
+        def pooled_kv_bytes_per_token(self):
+            raise RuntimeError("no geometry")
+    nobudget = FakeModel()
+    del nobudget._prefix_cache.budget_bytes
+    cases = {
+        "prefix_pool_capacity": FakeModel(budget=60_000_000),
+        "max_seq_len": FakeModel(budget=10 ** 12),
+        "prefix_pool_below_one_session": FakeModel(budget=1000),
+        "prefix_cache_disabled": FakeModel(pc=None),
+        "pooled_kv_cost_unknown": Boom(),
+        "underived": nobudget,
+    }
+    keysets = set()
+    for label, m in cases.items():
+        p = safe_prefix_chain_payload(m, 32768)
+        assert p["binding_constraint"] == label
+        keysets.add(frozenset(p["derived_from"]))
+    assert len(keysets) == 1
