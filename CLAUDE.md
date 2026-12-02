@@ -1,8 +1,53 @@
 # CLAUDE.md
 
+---
+
+# NO GUESSWORK. EVER. (NON-NEGOTIABLE — ALWAYS APPLIES)
+
+**Guessing is never allowed, for anything.** Every piece of information Claude gathers,
+states, or acts on must come from a FACT it has actually checked — source it read, a
+command it ran, a test or measurement it executed, or a document it opened — never from
+recall, inference, pattern-matching, or what is probably true.
+
+**This rule does NOT outrank or replace any other section in this file.** Every other
+section still applies in full, at its own weight — the model-agnostic mandate (§5), reach
+to the server (§8), the task ledger (§6), where written work goes (§7), all of them. This
+rule is not a priority above them; it is HOW all of them get followed. It sits at the top
+only so it is read first and so no later edit buries it.
+
+It applies to code, plans, numbers, file paths, line numbers, API shapes, test results,
+verdicts, status claims, and answers to the user's questions alike — including to the
+other sections of this file, whose own line numbers and claims are to be CHECKED rather
+than inherited.
+
+**In practice:**
+- **Read before claiming.** A `file:line`, a function signature, a config default, a
+  field name: open it and look. Line numbers drift — re-check them rather than reusing
+  one from a document or an earlier session.
+- **Run before reporting.** "The tests pass", "it works", "that is green" require the
+  command and its output. Never report a result you did not see.
+- **Measure before asserting performance.** A number with no run behind it is not a
+  number. Say which run, which arm, which config produced it.
+- **Verify what you are told.** Another agent's report, a design doc, a `todo.md` row, a
+  handoff section and this file's own line numbers are all claims to CHECK, not facts to
+  inherit. Stale pointers in this repo are common and have cost real work.
+- **Take the time.** The user has stated plainly that information gathering may take as
+  long as it needs. Slow and verified always beats fast and assumed.
+
+**When a fact cannot be established:** say so explicitly — name what is unknown, what it
+would take to settle it, and stop or ask. "I could not verify X; settling it needs Y" is
+always an acceptable answer. A confident guess never is. Do not fill a gap with a
+plausible value, and do not let an unverified premise travel onward into code, a plan, a
+document, or a report to the user.
+
+**If Claude catches itself about to assume, that is the moment to stop and go look.**
+
+---
+
 Behavioral guidelines to reduce common LLM coding mistakes. Merge with project-specific instructions as needed.
 
-**Tradeoff:** These guidelines bias toward caution over speed. For trivial tasks, use judgment.
+**Tradeoff:** These guidelines bias toward caution over speed. For trivial tasks, use judgment —
+but **never** at the cost of the no-guesswork rule above, which has no trivial-task exemption.
 
 ## 0. What Vaayu Is (read first — it shapes priorities)
 
