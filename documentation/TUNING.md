@@ -144,6 +144,8 @@ and says so. It works fine with `prefix_compress`.
 
 ## 3b. `prefix_sessions` — leave it at 3 unless you run ONE agent at short context
 
+(The longest chain the pool can hold at your setting is advertised live as `safe_prefix_chain.tokens` on `/health` and `/v1/models`; see `documentation/server.md`.)
+
 **Default:** `3`. It is not a limit on how many sessions you may open — it is how many
 full-length sessions the engine reserves RAM for **before** the MoE expert cache claims
 what is left:

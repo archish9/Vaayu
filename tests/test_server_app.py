@@ -178,15 +178,38 @@ def test_models_lists_the_one_loaded_model_with_its_derived_window():
     assert body["data"][0]["max_seq_len"] == 8192
 
 
+def _engine_with_live_pool():
+    """The shipped default is ENABLE_PREFIX_CACHE=True, so a fake without a pool
+    would test only the branch the real server essentially never takes."""
+    e = FakeEngine()
+    e.model._prefix_cache = type("PC", (), {
+        "budget_bytes": 60_000_000, "compress_bits": None,
+        "measured_bytes_per_token": lambda s: None})()
+    e.model.prefix_sessions = 3
+    e.model.pooled_kv_bytes_per_token = lambda: 4000.0
+    return e                                  # 60e6 // 3 // 4000 = 5000 < 8192
+
+
 def test_health_advertises_the_safe_prefix_chain():
-    body = _client(FakeEngine()).get("/health").json()
-    assert body["safe_prefix_chain"]["tokens"] == 8192
-    assert body["safe_prefix_chain"]["binding_constraint"] == "prefix_cache_disabled"
+    adv = _client(_engine_with_live_pool()).get("/health").json()["safe_prefix_chain"]
+    assert adv["tokens"] == 5000
+    assert adv["binding_constraint"] == "prefix_pool_capacity"
 
 
 def test_models_advertises_the_same_field():
-    body = _client(FakeEngine()).get("/v1/models").json()
-    assert body["data"][0]["safe_prefix_chain"]["tokens"] == 8192
+    c = _client(_engine_with_live_pool())
+    adv = c.get("/v1/models").json()["data"][0]["safe_prefix_chain"]
+    assert adv["tokens"] == 5000
+    assert adv["binding_constraint"] == "prefix_pool_capacity"
+    assert adv == c.get("/health").json()["safe_prefix_chain"]
+
+
+def test_safe_prefix_chain_with_no_pool_is_the_window_on_both_endpoints():
+    c = _client(FakeEngine())
+    for adv in (c.get("/health").json()["safe_prefix_chain"],
+                c.get("/v1/models").json()["data"][0]["safe_prefix_chain"]):
+        assert adv["tokens"] == 8192
+        assert adv["binding_constraint"] == "prefix_cache_disabled"
 
 
 def test_models_reports_whether_speculation_is_actually_running():

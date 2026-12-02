@@ -508,9 +508,10 @@ def safe_prefix_chain_payload(model, max_seq_len: int) -> dict:
     four `tokens` is the window because there is no derived number.
     `derived_from` always carries the same keys, None where unknown.
 
-    The store's MEASURED bytes/token is trusted only on a compressed pool: an
-    uncompressed entry's `nbytes` is the ring buffer's capacity, which
-    overstates a decoded cache by up to ~2x. If the packing ratio cannot be
+    The store's MEASURED bytes/token is trusted only on a compressed pool:
+    `pooled_kv_bytes_per_token()` is exact per token by construction for an
+    uncompressed cache, whereas the measured figure folds in fixed per-entry
+    overhead that a short pool misweights. If the packing ratio cannot be
     computed it falls back to 1.0 (uncompressed, the conservative worst case),
     reported as ratio_source "analytic_unpacked". Total (never raises), like
     `batching_hint_payload`: /health must never be the thing that fails.
@@ -527,8 +528,10 @@ def safe_prefix_chain_payload(model, max_seq_len: int) -> dict:
     try:
         pc = getattr(model, "_prefix_cache", None)
         sessions = int(getattr(model, "prefix_sessions", 0) or 0)
-        if pc is None or sessions <= 0:
+        if pc is None:
             return _out(window, "prefix_cache_disabled")
+        if sessions <= 0:
+            return _out(window, "underived")
         bits = pc.compress_bits
         d["prefix_sessions"] = sessions
         d["compress_bits"] = bits
@@ -554,7 +557,7 @@ def safe_prefix_chain_payload(model, max_seq_len: int) -> dict:
                 head_dim = getattr(cfg, "head_dim", None)
                 if not isinstance(head_dim, int):
                     head_dim = cfg.hidden_size // cfg.num_attention_heads
-                itemsize = torch.empty((), dtype=model.dtype).element_size()
+                itemsize = model.dtype.itemsize
                 ratio = (packed_bytes_per_element(head_dim=head_dim, bits_total=bits,
                                                   exact_itemsize=itemsize)
                          / kv_elem_bytes(resolve_kv_cache_mode(

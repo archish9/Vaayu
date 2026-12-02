@@ -2014,8 +2014,12 @@ Nothing in §21 asks you for a config change.
 
 **Read this first: the unit is a CHAIN, not a window.** Your Q9 asked for "a number to enforce", which reads like a
 window. What Vaayu advertises is **the length, in tokens, of ONE pooled chain that the prefix pool can hold while
-`PREFIX_SESSIONS` sessions are pooled** — i.e. how long a context can be re-served turn after turn. **You divide by
-your own 0.85 (or whatever trigger fraction you choose); Vaayu holds none of your constants and applies none.**
+`PREFIX_SESSIONS` sessions are pooled** — i.e. how long a context can be re-served turn after turn. **The advertised number
+IS the chain cap, so: (1) compact when your chain reaches `safe_prefix_chain.tokens`; that is the direct use and needs no
+arithmetic. (2) If you keep deriving your trigger from `context_tokens x 0.85`, set
+`context_tokens = min(tokens / 0.85, 27,800)`: the division is what makes your 0.85 trigger land ON the advertised chain,
+and the clamp keeps the resulting window inside §19.1's cold-first-request limit (the division alone gives 28,795 on the
+boot in §22.3, which crosses that clamp). Vaayu holds none of your constants and applies none.**
 
 ### 22.1 What is live
 
@@ -2068,8 +2072,9 @@ entry.** Do not hard-code 24,476.
 
 On this one boot the advertised chain (24,476) sat **100 tokens BELOW** your interim threshold (24,576), so the interim
 was slightly too high *on this boot*. That is a one-sample observation: do not generalise it in either direction, and it
-does not mean your constant is badly wrong. **Recommendation:** read `safe_prefix_chain.tokens` at startup, apply your
-own fraction to it, and keep the interim as a fallback for when `binding_constraint` is `pooled_kv_cost_unknown` or
+does not mean your constant is badly wrong. **Recommendation:** read `safe_prefix_chain.tokens` at startup, compact when
+your chain reaches it (or, if you derive the trigger from `context_tokens x 0.85`, set `context_tokens` as in the opening of
+this section: `min(tokens / 0.85, 27,800)`; the cold clamp is §22.5), and keep the interim as a fallback for when `binding_constraint` is `pooled_kv_cost_unknown` or
 `underived`, or the field is absent (older server). Re-read it per boot (the budget moves), not once per deployment.
 
 ### 22.5 The earlier ~27,800-token pool estimate did not hold, and it has nothing to do with §19.1's clamp
@@ -2080,7 +2085,7 @@ this boot the pool (24,476) binds first, but with a larger pool budget (more fre
 exceed 27,800 — up to the 32,768 window — and then the cold clamp is the binding limit on a first request. Do not treat
 `safe_prefix_chain.tokens` above 27,800 as licence to send a longer cold first request.
 
-The other ~27,800 was an earlier **pool-capacity** estimate that coincidentally matched the clamp's number; nothing here
+The other ~27,800 was an earlier **pool-capacity** estimate that shares the clamp's number; nothing here
 bears on the clamp. We claim only consistency, not cause: 27,800 tokens would imply a pool budget of ~12.8 GB, the assumed
 budget was not read from the run, and the live budget was 11.29 GB. **That pool estimate did not hold; the measurement wins.**
 Clamp to the advertised figure and to §19.1's number, not to prose in this file (as §20.4 already said).

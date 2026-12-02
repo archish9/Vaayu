@@ -112,8 +112,8 @@ and ~98 s time-to-first-token:
 illustrative, not a measurement) answers a different question from `max_seq_len`.
 `max_seq_len` is what will be **served**; `safe_prefix_chain.tokens` is how long a
 context can be **served repeatedly, with `PREFIX_SESSIONS` sessions pooled** at
-once. **Its unit is one pooled CHAIN of tokens, not a window**: apply your own
-trigger fraction to it (compact at, say, 85 % of the chain). Nothing is refused
+once. **Its unit is one pooled CHAIN of tokens, not a window**: compact when
+your chain reaches it (the advertised number is the chain cap, not a window to multiply). Nothing is refused
 above it — it is advice, not policy; `max_seq_len` is unchanged.
 
 `tokens` is derived as `pool budget ÷ PREFIX_SESSIONS ÷ packed bytes per token`,
@@ -134,10 +134,10 @@ exactly like `max_seq_len`'s own advertisement.
 |---|---|---|
 | `prefix_pool_capacity` | the pool, split across `PREFIX_SESSIONS`, holds fewer tokens per session than `max_seq_len` | **yes** — the number to use |
 | `max_seq_len` | the pool could hold the full window per session; the window is the limit | yes (equals `max_seq_len`) |
-| `prefix_pool_below_one_session` | the budget is under one token's worth per session; the pool still keeps one entry regardless of budget, so one full-length session still pools | `tokens` = the window, which is correct here |
+| `prefix_pool_below_one_session` | the budget is under one token's worth per session; the pool still keeps one entry regardless of budget, so one full-length session still pools | `tokens` = the window; deliberate, because the pool keeps one entry regardless of budget, so single-session reuse still works while concurrent reuse does not |
 | `prefix_cache_disabled` | no prefix pool, so there is no pooled-chain constraint | `tokens` = the window, which is correct here |
 | `pooled_kv_cost_unknown` | the per-token KV cost could not be read | **no** — `tokens` is the hard window, meaning "no advice available" |
-| `underived` | something else was unreadable | **no** — `tokens` is the hard window, meaning "no advice available" |
+| `underived` | something else was unreadable, or `PREFIX_SESSIONS` is 0 on a live pool (no per-session chain can be derived) | **no** — `tokens` is the hard window, meaning "no advice available" |
 
 `derived_from` always carries the same seven keys (`max_seq_len`, `prefix_sessions`,
 `pool_budget_bytes`, `pooled_kv_bytes_per_token`, `compress_bits`, `packing_ratio`,

@@ -73,9 +73,6 @@ def test_unbudgeted_pool_advertises_the_window_not_zero():
 def test_prefix_cache_off_advertises_the_window():
     p = safe_prefix_chain_payload(FakeModel(pc=None), 32768)
     assert p["tokens"] == 32768 and p["binding_constraint"] == "prefix_cache_disabled"
-    p = safe_prefix_chain_payload(FakeModel(budget=10 ** 9, sessions=0,
-                                            per_token=1000), 32768)
-    assert p["binding_constraint"] == "prefix_cache_disabled"
 
 
 def test_measured_overrides_analytic_and_says_so():
@@ -89,15 +86,24 @@ def test_measured_overrides_analytic_and_says_so():
     assert p["derived_from"]["packing_ratio"] == pytest.approx(0.5)
 
 
-def test_uncompressed_measured_is_ignored_because_capacity_inflates_it():
-    """An uncompressed entry's nbytes is the ring CAPACITY (~2x used after a
-    decode append), so it must not shrink the advertised chain."""
+def test_uncompressed_pool_uses_the_exact_analytic_cost():
+    """On an uncompressed pool pooled_kv_bytes_per_token() is exact per token by
+    construction, so a measured figure (which folds in fixed per-entry overhead
+    a short pool misweights) is ignored: ratio 1.0, source analytic."""
     m = FakeModel(budget=60_000_000, sessions=3, per_token=1000, compress_bits=None,
                   measured=1980.0)
     p = safe_prefix_chain_payload(m, 32768)
     assert p["tokens"] == 20_000                      # 60e6 // 3 // 1000, not //1980
     assert p["derived_from"]["ratio_source"] == "analytic"
     assert p["derived_from"]["packing_ratio"] == 1.0
+
+
+def test_zero_sessions_on_a_live_pool_is_underived_not_disabled():
+    """PREFIX_SESSIONS=0 with a pool running: the pool exists, so it is not
+    'disabled'; a per-session chain just cannot be derived."""
+    p = safe_prefix_chain_payload(FakeModel(sessions=0), 32768)
+    assert p["tokens"] == 32768
+    assert p["binding_constraint"] == "underived"
 
 
 def test_a_junk_model_does_not_raise():
