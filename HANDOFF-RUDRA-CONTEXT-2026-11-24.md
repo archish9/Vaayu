@@ -1927,3 +1927,57 @@ the engine, all inside `_run`). (4) **Not banked.**
   prose; D5 will advertise the derived safe window and will need this number plus D1's.
 - Merge status: the fix is on branch `d2-cold-cell`; it reaches a running service only when merged and the server restarted.
 - R6 and R2 remain clear to go. Nothing here asks Rudra for a config change.
+
+## 20. D1 is CLOSED (2026-12-02). The shipped default is safe for long sessions, and the price is now measured: ~0.8 s per prefix-HIT turn, accepted. R1's status is UNCHANGED by this.
+
+### 20.1 What closed
+
+`HOST-RAM-CEILING` — the row behind the two Rudra kills on **2026-11-24 (06:39:43 and 08:13:35 UTC**, matched to
+their 502s within 3-4 s). Root cause: uncompressed pooled prefix entries were **pinned**, so the pool was
+unreclaimable; `shmem` climbed 11.94 -> 29.90 GB while `anon` collapsed 2.31 -> 0.02 (the kernel reclaiming the
+process's own working memory, because pinned pages cannot be reclaimed), `memory.current` hit `memory.max`
+exactly, and the cgroup killed it. **Fixed by unpinning the park** (`cbb1bf4`). Every Rudra run that day ran
+with `PREFIX_COMPRESS` off, which is why it bit then and not earlier.
+
+### 20.2 The default is safe — measured twice, at both windows
+
+- `MAX_SEQ_LEN=32768`, `PREFIX_COMPRESS=None` (the shipped default), 2026-11-27: **10 of 10** sessions of
+  21,550 tokens served, `shmem` FLAT from t+20 s, peak 25.85 GB against a 30.06 GB cap, swap 0.87 GB, PSI some
+  avg10 max 0.36, **zero kills in both journals**.
+- `MAX_SEQ_LEN=16384` (the window you actually run), 2026-12-02: 4 boots, **28 of 28 requests served**, 12 real
+  prefix HITs at 13,915 of 13,940 tokens, `shmem` flat at the expert arena, pool in swappable `anon`.
+
+### 20.3 What it costs you, and why it is not a bug report
+
+Unpinning trades pinned host memory for pageable, which makes the **end-of-request park** (the D2H that saves
+your turn's KV for reuse) slower. Measured on the server's own wire clock, 12 prefix-HIT turns:
+
+| what you see | effect |
+|---|---|
+| **TTFT on a prefix HIT** | **+1.00 %** (6.996 -> 7.066 s). Arms overlap; effectively nothing. |
+| token streaming / decode | **-0.37 %**, overlapping. Untouched. |
+| **total turn latency on a prefix HIT** | **+5.25 %** (15.08 -> 15.87 s) — **~0.80 s per turn**, all of it after your last token arrives. |
+
+**The user ACCEPTED this on 2026-12-02** as the price of a reclaimable pool. It is the known, expected cost of
+the fix, not a regression: **do not file it, and do not treat a ~0.8 s per-turn increase on HIT turns as a
+defect.** If you see materially more than that, it is something else and worth reporting.
+
+The engine's largest lever is unaffected: a prefix HIT still turns an 82.3 s cold TTFT into **7.0 s**.
+
+### 20.4 R1: unchanged. D1 does NOT re-hold it
+
+**R1 stays released**, exactly as §19.7 states — clamped to **27,800 tokens** for a cold first request, released
+by **D2** on 2026-11-27. D1 neither held it nor releases it, and does not change that clamp. (D1's own build doc
+still carries an instruction to write "R1 remains held on D2" here; that wording is **stale** — it predates §19,
+which superseded it. Ignore it.) Keep clamping to advertised figures (D5), not to prose in this file.
+
+### 20.5 What is NOT proven
+
+- One model (MiniMax-M2.7 EXL3), one window (16 k) for the cost figure, **N=1**. The 32 k safety arm held one
+  resident entry; multi-entry residency past three entries is not characterised.
+- The ~0.80 s is attributed to the park by decomposition and code reading — the inside of `pc.store` was never
+  timed, and ~0.20 s of the faster arm's tail is unattributed.
+- Nothing here is a quality claim: unpinning a destination buffer does not change output bits, and the separate
+  A/B of `cbb1bf4` established it costs no VRAM either.
+
+**Nothing in §20 asks Rudra for a config change.**
