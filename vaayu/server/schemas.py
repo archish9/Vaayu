@@ -191,9 +191,11 @@ class Usage(BaseModel):
     prompt_tokens: int
     completion_tokens: int
     total_tokens: int
-    # Optional on purpose: on the batched (N>1) path the prefix-cache counter is
-    # process-wide, not per-stream, so the figure is not truthful there and a
-    # later task suppresses the whole block by leaving this None.
+    # Optional on purpose (CACHED-TOKENS / D4): the count comes from process-wide
+    # prefix-cache counters, so it is attributable to one request only while the
+    # server runs one request at a time. A count that cannot be attributed is
+    # carried as None, and exclude_none then drops the whole block rather than
+    # sending a number that would be wrong.
     prompt_tokens_details: PromptTokensDetails | None = None
 
 

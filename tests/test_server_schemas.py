@@ -159,9 +159,10 @@ def test_usage_carries_cached_tokens_at_the_openai_path():
 
 
 def test_a_zero_cached_count_survives_exclude_none():
-    # Review Focus 1: a real cold MISS reports 0. exclude_none must drop the
-    # field only when the whole nested model is None -- a vanishing key on a
-    # miss is indistinguishable from a server that does not send it at all.
+    # CACHED-TOKENS (D4): a real cold cache miss legitimately reports zero, so
+    # exclude_none must drop the block only when the whole nested model is None.
+    # A vanishing key on a miss is indistinguishable from a server that does
+    # not send the field at all.
     d = Usage(prompt_tokens=11750, completion_tokens=1, total_tokens=11751,
               prompt_tokens_details=PromptTokensDetails(cached_tokens=0)
               ).model_dump(exclude_none=True)
@@ -169,7 +170,8 @@ def test_a_zero_cached_count_survives_exclude_none():
 
 
 def test_usage_omits_the_details_entirely_when_unknown():
-    # The N>1 suppression (spec 9.3) rides on this: absent, not zero, not null.
+    # CACHED-TOKENS (D4): an unattributable count must be absent, not zero and
+    # not null, so a client cannot mistake "unknown" for "no cache hit".
     d = Usage(prompt_tokens=3, completion_tokens=2, total_tokens=5
               ).model_dump(exclude_none=True)
     assert "prompt_tokens_details" not in d
