@@ -237,10 +237,13 @@ The client-side half of the same point is on the wire:
 request sends `stream_options.include_usage`). It is **always on, no knob**. It is
 `prefix_match_tokens` on a partial match and exactly 1 lower on a full match (the
 engine always re-runs the last prompt token, `vaayu_base.py:7507`), so
-`prompt_tokens - cached_tokens` is the number of positions actually prefilled.
-**Under N>1 batching it is absent** (the block is omitted, not zeroed): the
+`prompt_tokens - cached_tokens` is the number of positions actually prefilled
+(on a recurrent / linear-attention model that figure can read 1 too low; known
+bug `CACHED-TOKENS-ONE-LENGTH-OVERREPORT`).
+**In a genuine multi-member batch it is absent** (the block is omitted, not zeroed): the
 prefix-cache counter is process-wide, so the figure belongs to no single stream.
-At `MAX_BATCH_SIZE=1` it is always present; a genuine cold turn sends `0`.
+Every batch of one is served serially, so a lone request has it at any
+`MAX_BATCH_SIZE`; a genuine cold turn sends `0`.
 
 At boot, `[Vaayu] WARNING: N persistent buffer(s) have no tensor in this checkpoint` means the
 checkpoint dropped part of the model — MiniMax-M2.7's EXL3 build ships no MoE routing bias, so it

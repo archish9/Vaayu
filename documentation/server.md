@@ -523,7 +523,7 @@ while `prompt_tokens - 1` positions were actually reused.
 The same number is on the wire as `usage.prompt_tokens_details.cached_tokens`
 (§6.2), clamped to `prompt_tokens - 1`: it EQUALS `prefix_match_tokens` on a
 partial match and is exactly 1 lower on a full match, so
-`prompt_tokens - cached_tokens` is never 0. `prefix_match_tokens` itself stays the
+`prompt_tokens - cached_tokens` is never 0. On a recurrent / linear-attention model it can be 1 too high (known bug `CACHED-TOKENS-ONE-LENGTH-OVERREPORT`). `prefix_match_tokens` itself stays the
 raw counter.
 
 `expert_misses`, `expert_ram_hit_rate` and `expert_vram_hit_rate` are **not**
@@ -876,9 +876,9 @@ streaming request it arrives in the final chunk only if you send
 `usage_metadata.input_token_details.cache_read` on both paths. On a full match it
 reads `prompt_tokens - 1`, never `prompt_tokens`, because the engine always
 re-runs the last prompt token. A real cold turn reports `0` (or a few dozen: the
-shared chat-template header). When requests are batched (`MAX_BATCH_SIZE` > 1) the
+shared chat-template header). When your request actually runs inside a multi-member batch the
 underlying counter belongs to no single stream, so the `prompt_tokens_details`
-block is absent rather than wrong.
+block is absent rather than wrong. A lone request always gets it, whatever `MAX_BATCH_SIZE` is.
 
 On a model whose cache cannot be cropped (hybrid / linear-attention models, a fixed-cache streamed MoE) the rule is stricter: only a request that contains the previous turn's **whole** prompt and reply is reused. Editing or dropping anything earlier in the history, or starting a new task under the same system prompt, prefills in full; `/health` counts each as `recurrent_partial`. On a fixed-cache streamed MoE, reuse needs thinking off (`ENABLE_THINKING = False`, the default, and no per-request `"enable_thinking": true`): with thinking on, the checkpoint's own prompt encoder re-renders the previous assistant turn without its reasoning, so the new prompt no longer contains the stored entry and every turn prefills in full; `ENABLE_PREFIX_CACHE = False` then avoids parking a session for nothing.
 

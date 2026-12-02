@@ -1998,12 +1998,13 @@ partial match it EQUALS Vaayu's `requests.jsonl` `prefix_match_tokens`. A real c
 (the shared chat-template header; a streaming MiniMax miss read 23).
 
 **Measured on device (MiniMax-M2.7 EXL3).** Non-streaming MISS 0 of 4001, HIT 3997 of 4034; streaming MISS 23 of
-4001, HIT 3997 of 4034. All four equal `prefix_match_tokens` in Vaayu's log. Dense (Llama-3.2-1B and
+4001, HIT 3997 of 4034. All four equal `prefix_match_tokens` in Vaayu's log (that equality holds by construction, since both come from the same `match_len`; it confirms the clamp is applied consistently, not that the count is right. The independent check, `kv.get_seq_length()` after `_adopt_prefix_hit`, was not run). Dense (Llama-3.2-1B and
 Llama-3.3-70B-exl3): exact replay 49 of 50 (the full-match case), cold 0, partial HIT 57/74 and 58/74 (that one-token split is checkpoint-dependent, since the two models write different replies and so different turn-2 prompts; it carries no meaning, do not look for a cause).
 
+**Known gap.** On a recurrent / linear-attention model (Qwen3.6-35B) a prompt strictly longer than the stored entry reads `cached_tokens` 1 too high; filed as `CACHED-TOKENS-ONE-LENGTH-OVERREPORT` in Vaayu's `todo.md`. Not a blocker: `new_positions` still never reads 0.
+
 **N>1 caveat.** The counter underneath is process-wide, so under batching it belongs to no single stream. The
-`prompt_tokens_details` block is then ABSENT, not wrong; treat a missing block as "unknown", not 0. This server runs
-`MAX_BATCH_SIZE=1`, where it is always present. Per-stream prefix counters would unblock N>1; they do not exist.
+`prompt_tokens_details` block is then ABSENT, not wrong; treat a missing block as "unknown", not 0. It is absent only in a genuine multi-member batch: every batch of one is served serially (`scheduler.py:498-502`), so a lone request has it at any `MAX_BATCH_SIZE`. Per-stream prefix counters would unblock N>1; they do not exist.
 
 **Why it matters.** 42 % of the prompt positions in the 78-minute run were a re-prefill (113,911 of 269,083). You can
 now see that from your own logs. This is the evidence R5 and then R3 were waiting on. **One change per measured run.**

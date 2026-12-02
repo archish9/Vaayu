@@ -150,8 +150,14 @@ def cached_prompt_tokens(matched_delta: int, prompt_tokens: int) -> int:
 
     `matched_delta` is a PROCESS-WIDE counter difference taken around one
     request, so it is correct per request only when exactly one request runs
-    at a time (MAX_BATCH_SIZE=1 under BatchScheduler._run's serial path); a
-    concurrent library caller in the same process would inflate it.
+    at a time (every batch of one goes through BatchScheduler._run_serial at
+    any MAX_BATCH_SIZE, scheduler.py:498-502; only a genuine multi-member batch
+    is not serial); a concurrent library caller in the same process would
+    inflate it. An inflated diff is clamped to a plausible FULL-match value
+    rather than reported as unknown, the inverse of the absent-is-honest rule
+    the batched path applies. That is unreachable today: every batch of one is
+    serialised under engine._lock and the only other pc.lookup caller is the
+    suppressed batched path.
 
     The clamp is `prompt_tokens - 1`, not the raw match: the engine always
     re-runs at least the last prompt token (vaayu_base.py:7507, "leave >=1
