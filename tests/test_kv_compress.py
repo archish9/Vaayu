@@ -70,6 +70,8 @@ def test_uniform_rate_without_the_split_is_unchanged():
     p = compress_cache(c, bits_total=8, outlier_channels=0)
     elems = sum(c._seq_len) * 2 * 4 * DIM
     assert p.nbytes / elems == pytest.approx(1.031, abs=0.002)
+    assert packed_bytes_per_element(
+        head_dim=DIM, bits_total=8, outlier_channels=0) == pytest.approx(132 / 128)
     assert all(t is None for t in p.k_chan + p.v_chan + p.k_exact + p.v_exact)
 
 
@@ -241,7 +243,6 @@ def test_m_is_snapped_to_a_bit_packable_residual():
     # analytic rate omits is 0.0039 B/elem. The unsnapped failure it guards is 2.031.
 
 
-
 # --- analytic packed rate (D5 Task 2) ---------------------------------------
 
 @pytest.mark.parametrize("heads,dim,outliers", [
@@ -256,7 +257,9 @@ def test_analytic_matches_the_real_packer(heads, dim, outliers):
     payload = compress_cache(c, bits_total=9, outlier_channels=outliers)
     elems = layers * 2 * heads * seq * dim
     analytic = packed_bytes_per_element(head_dim=dim, bits_total=9, outlier_channels=outliers)
-    assert analytic == pytest.approx(payload.nbytes / elems, abs=0.002)
+    # abs=0.005 not 0.002: the omitted per-layer chan index is 0.001875 B/elem at
+    # (2, 100, 8) -- 3 layers x 2 sides x 12 x 2 B = 144 B over 76,800 elements.
+    assert analytic == pytest.approx(payload.nbytes / elems, abs=0.005)
 
 
 def test_eight_bit_codes_do_not_pack():

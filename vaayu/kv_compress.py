@@ -69,6 +69,7 @@ _DEFAULT_BITS = 9
 # channels are chosen per layer rather than per head).
 _DEFAULT_OUTLIERS = 8
 
+
 def packed_bytes_per_element(*, head_dim: int, bits_total: int,
                              outlier_channels: int = _DEFAULT_OUTLIERS,
                              exact_itemsize: int = 2) -> float:
@@ -86,8 +87,11 @@ def packed_bytes_per_element(*, head_dim: int, bits_total: int,
     requires of its input -- the default of a pure function, not a model constant.
 
     Deliberately LEFT OUT: the per-layer `chan` index (`m` int16 per layer per
-    side). It is fixed per entry, not per token (~0.00006 B/elem at the test
-    sizes), so this estimate is very slightly OPTIMISTIC.
+    side). It is fixed per entry, not per token, and NOT geometry-free: it is
+    4*m bytes per layer over 2*heads*seq*head_dim elements. At heads=4, seq=64,
+    head_dim=128, m=8 that is 32 B / 65,536 = 0.00049 B/elem; at layers=3,
+    heads=2, seq=64, head_dim=100, m=12 it is 144 B / 76,800 = 0.001875 B/elem.
+    The estimate is therefore slightly OPTIMISTIC, most at short sequences.
 
     Not clamped: a residual that cannot be bit-packed can exceed `exact_itemsize`.
     """
