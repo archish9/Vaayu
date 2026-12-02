@@ -68,7 +68,7 @@ server per model and route in front of them if you need several.
 | method | path | purpose |
 |---|---|---|
 | `POST` | `/v1/chat/completions` | generation, streaming and non-streaming |
-| `GET` | `/v1/models` | the one loaded model and its **derived** `max_seq_len` |
+| `GET` | `/v1/models` | the one loaded model, its **derived** `max_seq_len` and its **derived** `safe_prefix_chain` |
 | `GET` | `/health` | readiness, VRAM, queue depth, **prefix-cache stats**, **batch formation** |
 
 `/health` is not decoration. It is the only way to see whether prefix reuse is
@@ -80,6 +80,15 @@ and ~98 s time-to-first-token:
   "status": "ready",
   "model": "vaayu",
   "max_seq_len": 8192,
+  "safe_prefix_chain": {
+    "tokens": 6071,
+    "binding_constraint": "prefix_pool_capacity",
+    "derived_from": {"max_seq_len": 8192, "prefix_sessions": 3,
+                     "pool_budget_bytes": 2800000000,
+                     "pooled_kv_bytes_per_token": 253952.0,
+                     "compress_bits": 9, "packing_ratio": 0.6053,
+                     "ratio_source": "measured"}
+  },
   "queue_depth": 8,
   "queued": 0,
   "prefix_cache": "1hit/1miss/0evict hit_rate=50% saved=52/104 tok (50%)",
@@ -95,6 +104,39 @@ and ~98 s time-to-first-token:
   "vram_total_gib": 15.47
 }
 ```
+
+`safe_prefix_chain` (`/health` → `safe_prefix_chain.tokens`, `/v1/models` →
+`data[0].safe_prefix_chain.tokens`; the figures in the sample above are
+illustrative, not a measurement) answers a different question from `max_seq_len`.
+`max_seq_len` is what will be **served**; `safe_prefix_chain.tokens` is how long a
+context can be **served repeatedly, with `PREFIX_SESSIONS` sessions pooled** at
+once. **Its unit is one pooled CHAIN of tokens, not a window**: apply your own
+trigger fraction to it (compact at, say, 85 % of the chain). Nothing is refused
+above it — it is advice, not policy; `max_seq_len` is unchanged.
+
+`tokens` is derived as `pool budget ÷ PREFIX_SESSIONS ÷ packed bytes per token`,
+capped at `max_seq_len`, where the pool budget is *free RAM at load − the host
+reserve*. **The budget follows free RAM, so the number moves from boot to boot**
+— read the advertised field, do not copy a figure from a document. The packed
+bytes per token start from an analytic estimate and switch to the pool's measured
+value once an entry exists (`ratio_source`: `analytic` → `measured`). It is
+recomputed on every GET, so it cannot go stale. **There is no knob**: it is derived,
+exactly like `max_seq_len`'s own advertisement.
+
+`binding_constraint` says why `tokens` has the value it has:
+
+| value | meaning | is `tokens` a derived bound? |
+|---|---|---|
+| `prefix_pool_capacity` | the pool, split across `PREFIX_SESSIONS`, holds fewer tokens per session than `max_seq_len` | **yes** — the number to use |
+| `max_seq_len` | the pool could hold the full window per session; the window is the limit | yes (equals `max_seq_len`) |
+| `prefix_pool_below_one_session` | the budget is under one token's worth per session; the pool still keeps one entry regardless of budget, so one full-length session still pools | `tokens` = the window, which is correct here |
+| `prefix_cache_disabled` | no prefix pool, so there is no pooled-chain constraint | `tokens` = the window, which is correct here |
+| `pooled_kv_cost_unknown` | the per-token KV cost could not be read | **no** — `tokens` is the hard window, meaning "no advice available" |
+| `underived` | something else was unreadable | **no** — `tokens` is the hard window, meaning "no advice available" |
+
+`derived_from` always carries the same seven keys (`max_seq_len`, `prefix_sessions`,
+`pool_budget_bytes`, `pooled_kv_bytes_per_token`, `compress_bits`, `packing_ratio`,
+`ratio_source`), `null` where unknown or not applicable.
 
 `prefix_cache` gains ` borrow=N` once any request has been served by COPYING
 another session's prefix instead of reusing its own. Read it against `saved`: a
@@ -958,6 +1000,10 @@ non-recurrent checkpoints is a separate, unmeasured question.
 ### 6.4 Context is the binding constraint, not speed
 
 Check `/v1/models` at startup and budget against the real number:
+(for a context you will re-send turn after turn, budget against
+`data[0].safe_prefix_chain.tokens` instead — it is the length that can be served
+repeatedly with the prefix pool shared across sessions, and it can be below
+`max_seq_len`; see §2)
 
 | checkpoint | derived `max_seq_len` (sdpa) |
 |---|---|
