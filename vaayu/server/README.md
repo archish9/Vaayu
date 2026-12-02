@@ -192,6 +192,41 @@ over-fanning is capped but pays `sdpa`'s ~2–4 % tax for nothing. The `helps`/a
 check is a best case taken at the post-load VRAM snapshot; under live concurrent load the
 width-2 reserve can be tighter.
 
+## Safe pooled-chain length (`/v1/models`, `/health`)
+
+`max_seq_len` is what will be **served**. `safe_prefix_chain` is what can be served
+**repeatedly, with `PREFIX_SESSIONS` sessions pooled**. **Not a knob — an OUTPUT
+field**, derived per GET so it cannot go stale: `/v1/models` →
+`data[0].safe_prefix_chain.tokens`, `/health` → `safe_prefix_chain.tokens`.
+
+Illustrative sample (invented budget; not a measurement for any model):
+
+```json
+{"tokens": 6071, "binding_constraint": "prefix_pool_capacity",
+ "derived_from": {"max_seq_len": 8192, "prefix_sessions": 3,
+                  "pool_budget_bytes": 2800000000, "pooled_kv_bytes_per_token": 253952.0,
+                  "compress_bits": 9, "packing_ratio": 0.6053, "ratio_source": "measured"}}
+```
+
+**The unit is the length of ONE pooled chain,
+not a window**: the client compacts when its chain reaches `tokens` (the advertised number is the chain cap, not a window to multiply). `tokens` = `pool budget
+(free RAM at load - host reserve) / PREFIX_SESSIONS / packed bytes per token`, capped at
+`max_seq_len`; the packed bytes per token start analytic and switch to the pool's
+measured value once an entry exists, **only on a compressed pool** (`ratio_source`:
+`analytic` / `measured`, or `analytic_unpacked` when the packing ratio could not be
+computed and 1.0, the uncompressed worst case, is used). The budget follows free RAM,
+so it moves per boot: read the field, do not copy a number. **Nothing is refused above it**; it is advice, and `max_seq_len` is
+unchanged. No knob: derived, like `max_seq_len`'s own advertisement.
+
+`binding_constraint`: `prefix_pool_capacity` (the pool is the limit; `tokens` is the
+derived bound), `max_seq_len` (the window is the limit), `prefix_cache_disabled`
+(no pool: `tokens` is the window), `prefix_pool_below_one_session` (`tokens` is the
+window; deliberate, because the pool keeps one entry regardless of budget, so
+single-session reuse still works while concurrent reuse does not),
+`pooled_kv_cost_unknown` and `underived` (including `PREFIX_SESSIONS=0` on a live pool) (**`tokens` is NOT a derived bound** — it is the hard window, meaning
+"no advice available"). `derived_from` always has the same seven keys, `null` where
+unknown or not applicable.
+
 ## Reading the logs
 
 ```

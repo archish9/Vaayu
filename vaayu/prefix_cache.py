@@ -270,6 +270,17 @@ class PrefixCacheStore:
               f"POOL_BUDGET_GB={self.budget_bytes / 1e9:.2f} for the full trade-off. "
               f"(a real capacity limit, not a bug)")
 
+    def measured_bytes_per_token(self):
+        """Pooled host bytes per token across every live entry, or None when
+        the pool holds no tokens. Total bytes over total tokens, not a mean of
+        per-entry rates: a 50-token entry and a 20,000-token entry carry the
+        same per-layer fixed overhead."""
+        with self._lock:
+            tokens = sum(len(e.token_ids) for e in self._pool.values())
+            if tokens == 0:
+                return None
+            return sum(e.nbytes for e in self._pool.values()) / tokens
+
     def stats(self) -> str:
         """One grep-able line: pool hit/miss/evict, plus the share of requested
         prompt tokens the cache let us skip.

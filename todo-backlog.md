@@ -2740,3 +2740,79 @@ model is slow. `aggregate_timed_wall` = max of the 2 walls; speedup = serial ÷ 
 arm) to kill page-cache/ordering confounds. Back up and RESTORE the user's `config_local.py` after; leave no server
 running. Boot/kill a background server with the Bash tool; `pkill -9 -f "python -m vaayu.server"`.
 
+
+
+## [x] SAFE-WINDOW-ADVERT — CLOSED 2026-12-02: `safe_prefix_chain` on `/health` and `/v1/models`
+
+**Verdict:** see the `[x] SAFE-WINDOW-ADVERT` paragraph in `todo.md` (the durable verdict; this archive keeps the pre-close row).
+
+Original row, verbatim (one edit: "four consumers" softened, marked inline):
+
+## [ ] SAFE-WINDOW-ADVERT — advertise the DERIVED safe window, so Rudra clamps to a number that cannot go stale
+
+**READ BEFORE STARTING — pre-gathered 2026-12-02 on D4's close, so this row starts cold without reading that
+session: `docs/2026-12-02-D5-safe-window-advert-INPUTS.md`.** Every claim in it was verified against the tree or
+the box that day (CLAUDE.md's no-guesswork rule), and anything unverified is marked as such. Durable summary of what it
+found, because `docs/` is gitignored (§7):
+1. **The gate is OPEN.** Both D1 (`todo-backlog.md:88`/`:97`) and D2 (`:918`) are closed.
+2. **THREE of this row's four citations below are WRONG.** `/health`'s `max_seq_len` field is at `app.py:680`
+   (not `:670`); `/v1/models`'s is at `:733` (`:723` is the handler line); `prefix_sessions: int = 3` is at
+   `app.py:105` on `ServerConfig`, NOT in `config.py`. And **"propose it in HANDOFF §17" is stale by four
+   supersessions — the last section is now §21, so the proposal goes in §22.** Check the last section number
+   again before writing; this trap has now bitten three rows running.
+3. **A HARD CONSTRAINT THIS ROW OMITS:** `config_local.py:60-71` records that `MAX_SEQ_LEN = 32768` IS EXACTLY
+   `S_max` on this box, with one 512-token chunk of headroom — below 12.71 GiB of free VRAM at load the boot
+   REFUSES (`VramPlanError`, exit 3) and the unit stays failed until a human runs `systemctl start`. An `S_max`
+   read off an OLDER boot must never be pinned (a 26,620 pin derived minutes earlier was refused on the next
+   boot). So the advertised number cannot be captured once — it must be derived at the boot that serves it,
+   which decides this row's open "load or per GET" question.
+4. **The eviction floor is not in this row's formula:** the loop keeps one entry regardless of budget
+   (`while current_bytes > budget and len(pool) > 1`), so the FLOOR is ONE full-length entry — 3.3 GiB at a
+   13,926-token chain, **6.6 GiB at 27,853** against ~1.5 GB of real margin, ~4.0 GiB at 0.61x packing.
+5. **THE FORMULA'S PACKING CONSTANT IS UNSETTLED:** this row says `x 0.61` with "measured 0.55x on this model",
+   while `config_local.py` uses 0.61x. **Two numbers for one constant** — settle it BEFORE using the worked
+   table below to pick a window, since every figure in it depends on it.
+6. **NOT build-ready on its design question.** Unlike D4, the field's name/shape is undecided and Vaayu
+   committed (§15.5) to proposing it to Rudra BEFORE shipping. That is a round trip, not a build step.
+
+**BUILD DOC (self-contained, build it cold):** `docs/superpowers/specs/2026-11-25-D5-safe-window-advert-design.md`
+— **D5 of 8. NEEDS D1 AND D2's NUMBERS; do not ship before both.** Filed 2026-11-25 from
+`HANDOFF-RUDRA-CONTEXT-2026-11-24.md` §11.9/Q9 (Rudra asks what number to enforce) → §12.1 (Vaayu's formula and
+preference) → §15.5 (Rudra agrees and takes the interim).
+
+**Why.** Vaayu advertises `max_seq_len` on `/health` (`server/app.py:670`) and `/v1/models` (`:723`). That is the
+**hard ceiling, not the safe one**, for two measured reasons: at 32,768 one full-length prefix entry is
+32,768 × 248 KiB = **7.75 GiB**, so the ~12.9 GB pool holds about **1.7** of them against ~3.2 at 16,384, and
+with `PREFIX_SESSIONS=3` the pool goes over capacity and evicts; and **§14's "ceiling 32768" is verified WARM
+ONLY** (D2). Rudra's R1 derives its trigger as `window × 0.85` from whatever Vaayu advertises, so advertising a
+number Rudra cannot safely fill makes runs LESS stable and both sides would misread the deaths as a flash-flip
+regression.
+
+**DECIDED intent (agreed with Rudra, §15.5): do NOT hardcode a clamp constant** — Vaayu advertises, Rudra clamps,
+*"for the same reason R1 exists at all: a number that lives on one machine and is copied to the other goes
+stale."* **OPEN:** the field name/shape (**propose it to Rudra in HANDOFF §17 before shipping** — Vaayu said it
+would), the number itself (an output of D1/D2), and whether it is computed at load or per GET.
+
+**The formula is fixed (§12.1); only the number moves:**
+`entry = chain_tokens × 248 KiB × 0.61` (9-bit packing; **measured 0.55× on this model**),
+`chain_tokens = window × 0.85`, and `PREFIX_SESSIONS (3) × entry <= pool budget (12.82 GB today)`.
+16,384 → chain 13,926, entry 2.16 GB, 3 sessions **6.47 GB** (comfortable). **24,576 → 20,889 / 3.23 / 9.70 GB —
+the largest window with real headroom.** 32,768 → 27,853 / 4.31 / **12.94 GB = 0.12 GB OVER**, i.e. ~2.97
+sessions. Uncompressed, three 32 k sessions would need **21.2 GB** against the same budget.
+
+**The cliff is not graceful**, which is why advice beats discovery: at 7.4 k a turn-2 match fell **7422/7517 →
+44/7517** and TTFT went **25.0 → 51.3 s** — reuse collapses to zero rather than degrading.
+**Interim Rudra already accepted:** warn (not refuse) when a project's `context_tokens` exceeds advertised
+`max_seq_len × 0.75` = **24,576** today. Rudra's hold on R1 covers its DEFAULT only — a user who hand-edits
+`context_tokens = 32768` gets 27,853-token chains today with no code change on either side.
+**Rudra-side blast radius, so it is not discovered later:** their `context_tokens` also drives tool-result
+eviction thresholds and the memory recall budget (`context/budget.py`, `RECALL_FRACTION = 0.02`) — one number,
+several consumers. [SOFTENED 2026-12-02 at close: this said "four"; only THREE mechanisms are listed (compaction trigger, `evict_limit`, `RECALL_FRACTION`), their tree is not on this box and the claim is dated 2026-11-25, so the count is unverifiable from here. The 2026-11-25 dating of the claim stands: re-verify on their tree before relying on it.]
+
+**§8:** probably no knob (derived, like `max_seq_len`'s own advertisement) — state it, don't assume it; both
+`app.py:670` and `:723` must carry it. Rudra already fetches `/v1/models` at startup and reads only
+`batching.recommended_client_concurrency`, **discarding `max_seq_len`, a sibling key in the same response** — so
+a new sibling costs them one line. **Stop rules:** no hardcoded constant; do NOT start refusing between the safe
+window and `max_seq_len` (advice, not policy); no `max_tokens` recommendation here (deferred, depends on
+ELASTIC-TIER-MINIMAX); `PREFIX_SESSIONS 3 → 2` is REFUTED as a way to buy window (zero saving against the cap,
+and it moves the pool toward that cliff).

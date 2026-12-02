@@ -2009,3 +2009,94 @@ Llama-3.3-70B-exl3): exact replay 49 of 50 (the full-match case), cold 0, partia
 **Why it matters.** 42 % of the prompt positions in the 78-minute run were a re-prefill (113,911 of 269,083). You can
 now see that from your own logs. This is the evidence R5 and then R3 were waiting on. **One change per measured run.**
 Nothing in §21 asks you for a config change.
+
+## 22. D5 is CLOSED (2026-12-02). `safe_prefix_chain` is LIVE on `/health` and `/v1/models`: it advertises a CHAIN length, not a window. This is the proposal Vaayu committed to making before shipping it.
+
+**Read this first: the unit is a CHAIN, not a window.** Your Q9 asked for "a number to enforce", which reads like a
+window. What Vaayu advertises is **the length, in tokens, of ONE pooled chain that the prefix pool can hold while
+`PREFIX_SESSIONS` sessions are pooled** — i.e. how long a context can be re-served turn after turn. **The advertised number
+IS the chain cap, so: (1) compact when your chain reaches `safe_prefix_chain.tokens`; that is the direct use and needs no
+arithmetic. (2) If you keep deriving your trigger from `context_tokens x 0.85`, set
+`context_tokens = min(tokens / 0.85, 27,800)`: the division is what makes your 0.85 trigger land ON the advertised chain,
+and the clamp keeps the resulting window inside §19.1's cold-first-request limit (the division alone gives 28,795 on the
+boot in §22.3, which crosses that clamp). Vaayu holds none of your constants and applies none.**
+
+### 22.1 What is live
+
+| endpoint | JSON path |
+|---|---|
+| `GET /health` | `safe_prefix_chain.tokens` |
+| `GET /v1/models` | `data[0].safe_prefix_chain.tokens` |
+
+Beside `tokens`: `binding_constraint` (one of `prefix_pool_capacity`, `max_seq_len`, `prefix_pool_below_one_session`,
+`prefix_cache_disabled`, `pooled_kv_cost_unknown`, `underived`) and a `derived_from` block with 7 stable keys, always
+present, `null` where unknown or not applicable (`max_seq_len`, `prefix_sessions`, `pool_budget_bytes`,
+`pooled_kv_bytes_per_token`, `compress_bits`, `packing_ratio`, `ratio_source`). It is computed **per GET**, so it cannot
+go stale. **There is no knob** — it is derived, like `max_seq_len`'s own advertisement. This is what lets your clamp stop
+being a hand-copied constant. Field description: `documentation/server.md` §2 and §6.4.
+
+**Two cautions on reading `tokens`.** Under `pooled_kv_cost_unknown` and `underived`, `tokens` is **NOT a derived
+safety bound**: it is the hard window and means "no advice available" — treat it as absent. Under
+`prefix_cache_disabled` and `prefix_pool_below_one_session`, `tokens` equalling the window is **correct**, not a
+fallback (no pool means no pooled-chain constraint; and the pool keeps one entry regardless of budget, so one
+full-length session still pools).
+
+### 22.2 What it is NOT
+
+`max_seq_len` is **unchanged** and is still what will be **SERVED**. `safe_prefix_chain.tokens` is what can be served
+**repeatedly** with the pool shared. **Nothing is refused above it** — it is advice, not policy.
+
+### 22.3 The measured number, with its derivation
+
+MiniMax-M2.7 EXL3, one boot, 2026-12-02. **The derivation is the point, not the figure:**
+`tokens = pool budget (free RAM at load − the reserve) ÷ PREFIX_SESSIONS ÷ packed bytes per token`, capped at `max_seq_len`.
+**The pool budget follows free RAM, so the number moves from boot to boot** — that is the whole argument for reading the
+field instead of copying a constant.
+
+Live inputs the server reported: `pool_budget_bytes` 11,286,630,400 (log: `cross-turn prefix cache ENABLED: 11.29 GB
+budget (free RAM 15.04 GB - 3.76 GB reserve)` — the code constant is 3.5 GiB, which the log prints as 3.76 GB because it divides by 1e9), `pooled_kv_bytes_per_token` 253,952.0, `prefix_sessions` 3,
+`compress_bits` 9, `max_seq_len` 32,768. Result:
+
+| | pool empty | one entry pooled |
+|---|---|---|
+| `tokens` | 24,468 | **24,476** |
+| `binding_constraint` | `prefix_pool_capacity` | `prefix_pool_capacity` |
+| `packing_ratio` | 0.60546875 | 0.6052707194333996 |
+| `ratio_source` | `analytic` | `measured` (only on a compressed pool; a third value, `analytic_unpacked`, means the ratio could not be computed and 1.0, the worst case, was used) |
+
+The analytic and measured ratios agree to 0.033 %; `tokens` moved by only 8 across the flip. No `prefix pool over
+capacity` warning, no `VramPlanError`. **One sample, one boot; the measured ratio comes from a single 3,002-token
+entry.** Do not hard-code 24,476.
+
+### 22.4 Against your interim `max_seq_len × 0.75 = 24,576`
+
+On this one boot the advertised chain (24,476) sat **100 tokens BELOW** your interim threshold (24,576), so the interim
+was slightly too high *on this boot*. That is a one-sample observation: do not generalise it in either direction, and it
+does not mean your constant is badly wrong. **Recommendation:** read `safe_prefix_chain.tokens` at startup, compact when
+your chain reaches it (or, if you derive the trigger from `context_tokens x 0.85`, set `context_tokens` as in the opening of
+this section: `min(tokens / 0.85, 27,800)`; the cold clamp is §22.5), and keep the interim as a fallback for when `binding_constraint` is `pooled_kv_cost_unknown` or
+`underived`, or the field is absent (older server). Re-read it per boot (the budget moves), not once per deployment.
+
+### 22.5 The earlier ~27,800-token pool estimate did not hold, and it has nothing to do with §19.1's clamp
+
+Two different quantities share the number 27,800. **§19.1's 27,800-token cold-first-request clamp** is a measured
+VRAM / cold-start limit from D2, and **it is unchanged and independent of this field: apply the LOWER of the two.** On
+this boot the pool (24,476) binds first, but with a larger pool budget (more free RAM at load) the advertised chain can
+exceed 27,800 — up to the 32,768 window — and then the cold clamp is the binding limit on a first request. Do not treat
+`safe_prefix_chain.tokens` above 27,800 as licence to send a longer cold first request.
+
+The other ~27,800 was an earlier **pool-capacity** estimate that shares the clamp's number; nothing here
+bears on the clamp. We claim only consistency, not cause: 27,800 tokens would imply a pool budget of ~12.8 GB, the assumed
+budget was not read from the run, and the live budget was 11.29 GB. **That pool estimate did not hold; the measurement wins.**
+Clamp to the advertised figure and to §19.1's number, not to prose in this file (as §20.4 already said).
+
+### 22.6 Consequence on your side: one number, several consumers (CHECK BEFORE RELYING)
+
+As read in your tree at commit `cba6fff` on **2026-11-25 — NOT re-checked since, and your tree is not on this box**, so
+treat this as a dated verification, not a current fact: `cfg.model_for(role).context_tokens` (`context/budget.py:73`,
+`:172`) drives **(1)** the compaction trigger, **(2)** tool-result eviction thresholds (`evict_limit`, `:57`), and **(3)**
+the memory recall budget (`RECALL_FRACTION = 0.02`, `:125`). Feeding the advertised chain into that one value moves all
+of them at once; if you want only the compaction trigger to follow it, that is a change on your side to decide. Please
+re-confirm these locations against your current tree.
+
+**Nothing in §22 asks you for a config change.** It offers the field and a recommendation; adopting it is your call.

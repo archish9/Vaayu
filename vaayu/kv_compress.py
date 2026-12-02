@@ -69,6 +69,43 @@ _DEFAULT_BITS = 9
 # channels are chosen per layer rather than per head).
 _DEFAULT_OUTLIERS = 8
 
+
+def packed_bytes_per_element(*, head_dim: int, bits_total: int,
+                             outlier_channels: int = _DEFAULT_OUTLIERS,
+                             exact_itemsize: int = 2) -> float:
+    """Bytes ONE KV element costs inside a CompressedKV: the per-(head, token)
+    payload divided by `head_dim`.
+
+    Mirrors, as of this writing: `_quantize_split`'s outlier snap block,
+    `_params`'s `b_mse = bits_total - 1`, `pack_codes` (turboquant.py:
+    131-145: one byte per code when `dim % 8` or `bits == 8`, else
+    `dim * bits / 8`), `pack_signs` (turboquant.py:162-164: one bit per sign when
+    `dim % 8 == 0`, else one byte), two fp16 norms (turboquant.py:190), and `m`
+    exact channels in the cache dtype.
+    `outlier_channels` is the RAW request, snapped here exactly as compress_cache
+    snaps it. `exact_itemsize` defaults to 2 (bf16), which is what compress_cache
+    requires of its input -- the default of a pure function, not a model constant.
+
+    Deliberately LEFT OUT: the per-layer `chan` index (`m` int16 per layer per
+    side). It is fixed per entry, not per token, and NOT geometry-free: it is
+    4*m bytes per layer over 2*heads*seq*head_dim elements. At heads=4, seq=64,
+    head_dim=128, m=8 that is 32 B / 65,536 = 0.00049 B/elem; at layers=3,
+    heads=2, seq=64, head_dim=100, m=12 it is 144 B / 76,800 = 0.001875 B/elem.
+    The estimate is therefore slightly OPTIMISTIC, most at short sequences.
+
+    Not clamped: a residual that cannot be bit-packed can exceed `exact_itemsize`.
+    """
+    m = min(outlier_channels, head_dim - 1)
+    if m > 0:
+        m = min(m + ((head_dim - m) % 8), head_dim - 1)
+    m = max(m, 0)
+    d = head_dim - m
+    b = bits_total - 1
+    codes = d if (b >= 8 or d % 8) else d * b / 8
+    signs = d / 8 if d % 8 == 0 else d
+    return (codes + signs + 4 + m * exact_itemsize) / head_dim
+
+
 _ROT_SEED = 0x5EED
 _QJL_SEED = 0x9317
 

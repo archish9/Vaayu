@@ -496,6 +496,95 @@ def batching_hint_payload(model, scheduler) -> dict:
     return {"helps": helps, "recommended_client_concurrency": rec, "reason": reason}
 
 
+def safe_prefix_chain_payload(model, max_seq_len: int) -> dict:
+    """The longest pooled chain (tokens) the prefix pool can hold across
+    `prefix_sessions` concurrent sessions, capped at the hard `max_seq_len`.
+
+    A CHAIN length, not a window: the client applies its own trigger fraction.
+    Every figure is derived from the model/store, nothing is a model literal.
+    `binding_constraint` is one of: prefix_pool_capacity, max_seq_len,
+    prefix_pool_below_one_session, prefix_cache_disabled, pooled_kv_cost_unknown
+    (the cost lookup failed), underived (anything else unreadable). In the last
+    four `tokens` is the window because there is no derived number.
+    `derived_from` always carries the same keys, None where unknown.
+
+    The store's MEASURED bytes/token is trusted only on a compressed pool:
+    `pooled_kv_bytes_per_token()` is exact per token by construction for an
+    uncompressed cache, whereas the measured figure folds in fixed per-entry
+    overhead that a short pool misweights. If the packing ratio cannot be
+    computed it falls back to 1.0 (uncompressed, the conservative worst case),
+    reported as ratio_source "analytic_unpacked". Total (never raises), like
+    `batching_hint_payload`: /health must never be the thing that fails.
+    """
+    window = int(max_seq_len)
+    d = {"max_seq_len": window, "prefix_sessions": None, "pool_budget_bytes": None,
+         "pooled_kv_bytes_per_token": None, "compress_bits": None,
+         "packing_ratio": None, "ratio_source": None}
+
+    def _out(tokens, why):
+        return {"tokens": int(tokens), "binding_constraint": why,
+                "derived_from": dict(d)}
+
+    try:
+        pc = getattr(model, "_prefix_cache", None)
+        sessions = int(getattr(model, "prefix_sessions", 0) or 0)
+        if pc is None:
+            return _out(window, "prefix_cache_disabled")
+        if sessions <= 0:
+            return _out(window, "underived")
+        bits = pc.compress_bits
+        d["prefix_sessions"] = sessions
+        d["compress_bits"] = bits
+        budget = int(pc.budget_bytes)
+        d["pool_budget_bytes"] = budget
+        try:
+            per_token_full = float(model.pooled_kv_bytes_per_token())
+        except Exception:
+            return _out(window, "pooled_kv_cost_unknown")
+        if not per_token_full > 0:
+            return _out(window, "pooled_kv_cost_unknown")
+        d["pooled_kv_bytes_per_token"] = per_token_full
+        ratio, source = 1.0, "analytic"
+        if bits is not None:
+            try:
+                import torch
+                from ..kv_compress import packed_bytes_per_element
+                from ..vaayu_base import resolve_kv_cache_mode
+                from ..vram_plan import kv_elem_bytes
+                if model.dtype is None:
+                    raise ValueError("model.dtype is None")
+                cfg = model.config
+                head_dim = getattr(cfg, "head_dim", None)
+                if not isinstance(head_dim, int):
+                    head_dim = cfg.hidden_size // cfg.num_attention_heads
+                itemsize = model.dtype.itemsize
+                ratio = (packed_bytes_per_element(head_dim=head_dim, bits_total=bits,
+                                                  exact_itemsize=itemsize)
+                         / kv_elem_bytes(resolve_kv_cache_mode(
+                             model.kv_cache_mode, model.loader_strategy), head_dim))
+            except Exception:
+                ratio, source = 1.0, "analytic_unpacked"
+        per_token = per_token_full * ratio
+        if bits is not None:
+            try:
+                measured = pc.measured_bytes_per_token()
+            except Exception:
+                measured = None
+            if measured is not None and measured > 0:
+                per_token, source = float(measured), "measured"
+                ratio = per_token / per_token_full
+        d["packing_ratio"] = ratio
+        d["ratio_source"] = source
+        pool_tokens = int(budget // sessions // per_token)
+        if pool_tokens < 1:
+            return _out(window, "prefix_pool_below_one_session")
+        if pool_tokens < window:
+            return _out(pool_tokens, "prefix_pool_capacity")
+        return _out(window, "max_seq_len")
+    except Exception:
+        return _out(window, "underived")
+
+
 def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
     """`engine` is for tests: pass one and no model is loaded."""
 
@@ -678,6 +767,10 @@ def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
             "status": "ready",
             "model": _served_name(app),
             "max_seq_len": e.max_seq_len,
+            # max_seq_len is what will be SERVED. safe_prefix_chain is what can
+            # be POOLED repeatedly across PREFIX_SESSIONS sessions. Its unit is
+            # a CHAIN, and the client applies its own trigger fraction.
+            "safe_prefix_chain": safe_prefix_chain_payload(e.model, e.max_seq_len),
             "queue_depth": e.queue_depth,
             # scheduler.depth, not e.depth: routes admit through the
             # dispatcher now (P10), so e.depth/_inflight never moves.
@@ -731,6 +824,8 @@ def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
         return {"object": "list",
                 "data": [{"id": _served_name(app), "object": "model",
                           "owned_by": "vaayu", "max_seq_len": e.max_seq_len,
+                          "safe_prefix_chain": safe_prefix_chain_payload(
+                              e.model, e.max_seq_len),
                           "speculative": spec,
                           # S56: the static model property (does an N>1 batch
                           # help) plus the recommended client concurrency. A
