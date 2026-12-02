@@ -2066,8 +2066,8 @@ budget (free RAM 15.04 GB - 3.76 GB reserve)` — the code constant is 3.5 GiB, 
 | `ratio_source` | `analytic` | `measured` (only on a compressed pool; a third value, `analytic_unpacked`, means the ratio could not be computed and 1.0, the worst case, was used) |
 
 The analytic and measured ratios agree to 0.033 %; `tokens` moved by only 8 across the flip. No `prefix pool over
-capacity` warning, no `VramPlanError`. **One sample, one boot; the measured ratio comes from a single 3,002-token
-entry.** Do not hard-code 24,476.
+capacity` warning, no `VramPlanError`. **One sample, one boot; the measured ratio comes from a single pooled entry of 3,018
+token ids (a 3,002-token prompt plus its completion).** Do not hard-code 24,476.
 
 ### 22.4 Against your interim `max_seq_len × 0.75 = 24,576`
 
