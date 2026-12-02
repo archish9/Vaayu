@@ -178,6 +178,17 @@ def test_models_lists_the_one_loaded_model_with_its_derived_window():
     assert body["data"][0]["max_seq_len"] == 8192
 
 
+def test_health_advertises_the_safe_prefix_chain():
+    body = _client(FakeEngine()).get("/health").json()
+    assert body["safe_prefix_chain"]["tokens"] == 8192
+    assert body["safe_prefix_chain"]["binding_constraint"] == "prefix_cache_disabled"
+
+
+def test_models_advertises_the_same_field():
+    body = _client(FakeEngine()).get("/v1/models").json()
+    assert body["data"][0]["safe_prefix_chain"]["tokens"] == 8192
+
+
 def test_models_reports_whether_speculation_is_actually_running():
     """S1b: a user who sets DRAFTER_MODEL_PATH on a MoE target gets it refused
     at load, and before this had no way to find out short of reading a startup

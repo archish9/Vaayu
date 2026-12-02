@@ -764,6 +764,10 @@ def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
             "status": "ready",
             "model": _served_name(app),
             "max_seq_len": e.max_seq_len,
+            # max_seq_len is what will be SERVED. safe_prefix_chain is what can
+            # be POOLED repeatedly across PREFIX_SESSIONS sessions. Its unit is
+            # a CHAIN, and the client applies its own trigger fraction.
+            "safe_prefix_chain": safe_prefix_chain_payload(e.model, e.max_seq_len),
             "queue_depth": e.queue_depth,
             # scheduler.depth, not e.depth: routes admit through the
             # dispatcher now (P10), so e.depth/_inflight never moves.
@@ -817,6 +821,8 @@ def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
         return {"object": "list",
                 "data": [{"id": _served_name(app), "object": "model",
                           "owned_by": "vaayu", "max_seq_len": e.max_seq_len,
+                          "safe_prefix_chain": safe_prefix_chain_payload(
+                              e.model, e.max_seq_len),
                           "speculative": spec,
                           # S56: the static model property (does an N>1 batch
                           # help) plus the recommended client concurrency. A
