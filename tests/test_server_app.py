@@ -721,6 +721,53 @@ def test_usage_is_included_when_stream_options_asks():
     assert events[-1]["usage"]["total_tokens"] == 5
 
 
+def test_the_non_streaming_response_reports_cached_tokens():
+    engine = FakeEngine(result=GenerationResult(
+        text="ok", prompt_tokens=7517, completion_tokens=2,
+        finish_reason="stop", cached_tokens=7516))
+    body = _client(engine).post("/v1/chat/completions", json=BODY).json()
+    assert body["usage"]["prompt_tokens_details"]["cached_tokens"] == 7516
+    # What Rudra actually computes off it.
+    assert body["usage"]["prompt_tokens"] - 7516 == 1
+
+
+def test_the_streamed_usage_chunk_reports_cached_tokens():
+    engine = FakeEngine(deltas=["hel", "lo"], result=GenerationResult(
+        text="hello", prompt_tokens=4839, completion_tokens=2,
+        finish_reason="stop", cached_tokens=4631))
+    body = dict(BODY, stream=True, stream_options={"include_usage": True})
+    events = _sse_events(_client(engine).post("/v1/chat/completions", json=body).text)
+    assert events[-1]["usage"]["prompt_tokens_details"]["cached_tokens"] == 4631
+
+
+def test_a_cold_miss_reports_zero_cached_tokens_not_an_absent_field():
+    # CACHED-TOKENS (D4), end to end: exclude_none must not eat a legitimate
+    # 0, so a miss is distinguishable from a server that does not send the field.
+    engine = FakeEngine(result=GenerationResult(
+        text="ok", prompt_tokens=11750, completion_tokens=2,
+        finish_reason="stop", cached_tokens=0))
+    body = _client(engine).post("/v1/chat/completions", json=BODY).json()
+    assert body["usage"]["prompt_tokens_details"] == {"cached_tokens": 0}
+
+
+def test_an_unattributable_count_omits_the_details_block():
+    # The N>1 case as a client sees it: absent, not zero, not null.
+    engine = FakeEngine(result=GenerationResult(
+        text="ok", prompt_tokens=10, completion_tokens=2, finish_reason="stop"))
+    body = _client(engine).post("/v1/chat/completions", json=BODY).json()
+    assert "prompt_tokens_details" not in body["usage"]
+
+
+def test_the_new_field_does_not_make_streamed_usage_unconditional():
+    # CACHED-TOKENS (D4): no stream_options -> no usage block at all, exactly
+    # as before. OpenAI-correct and pre-existing; the new field must not change it.
+    engine = FakeEngine(result=GenerationResult(
+        text="hello", prompt_tokens=10, completion_tokens=2,
+        finish_reason="stop", cached_tokens=9))
+    r = _client(engine).post("/v1/chat/completions", json=dict(BODY, stream=True))
+    assert all("usage" not in e for e in _sse_events(r.text))
+
+
 def test_a_streamed_tool_call_is_emitted_once_and_complete():
     # Buffered, never emitted as partial JSON -- partial tool-call JSON breaks
     # clients that try to parse each delta.
