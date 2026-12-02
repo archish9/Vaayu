@@ -1,116 +1,34 @@
-# Speculative Decoding — As Built (Phase H)
+# Speculative decoding
 
-> Implementation complete. Measured outcomes: **5.57x** with a drafter and **1.94x** with prompt
-> lookup on streamed dense (a large (70B) dense model).
->
-> **On MoE, updated 2026-09-06 — the flat "refused at load" is no longer true.** A *weighted
-> drafter* is still refused before it loads: it costs 3.09 GB of VRAM the expert cache needs. But
-> **prompt lookup is now decided at runtime**, per model, by an adaptive gate, because the static
-> refusal was wrong in both directions. The 53.4 GB / 26.4 GB figures below are a **zero-overlap
-> upper bound**: consecutive decode positions overlap 24-51 % (the second streamed MoE) and 14-35 % (a streamed MoE), so the
-> real verify-pass working set is 13.53 GB / 12.78 GB, and the bound was refusing a configuration
-> that fits.
->
-> Measured with prompt lookup, thinking suppressed, ids byte-identical to plain decode:
-> **A streamed MoE 1.307x** (the gate admits it), **A second streamed MoE 0.932x** (the gate latches off after
-> paying ~6.8 % to find out — The second streamed MoE opens its answers with prose, which PLD cannot draft from).
->
-> Enabling it, the three conditions that must hold together, and how to read the gate's decision:
-> [`server.md` § Turning it on](server.md). Bytes-fit alone is **not** sufficient — The second streamed MoE's
-> configuration fits the budget and is still slower, which is why the gate measures acceptance
-> rather than sizing alone.
+Normally each pass through the model yields one token, which is expensive when weights
+stream from disk. With speculative decoding a cheap proposer guesses several tokens, the
+model checks them in one pass, and the correct prefix is kept. The result is the same as
+normal greedy decoding.
 
-## Status: Implemented
+## Two proposers
 
-See `vaayu/speculative/` for the full source.
+| proposer | setting | cost | best for |
+|---|---|---|---|
+| small draft model | `DRAFTER_MODEL_PATH` | VRAM | general text and code |
+| prompt lookup | `USE_PROMPT_LOOKUP` | none | output that repeats the prompt, such as code edits |
 
-## How to Enable
+The draft model must have the same vocabulary size as the main model; use one from the same
+family. If both are set, the draft model is used.
 
-**For the server (MoE prompt lookup, the 1.307x above), see
-[`server.md` § Turning it on](server.md)** — `USE_PROMPT_LOOKUP = True` in
-`config_local.py`, with `ENABLE_THINKING` left at its `False` default.
+`DRAFT_TOKENS` (default `5`) is the number of guesses per step.
 
-For a direct library call, set one or both (note `test_quick.py` was deleted on
-2026-09-03; the same keyword arguments go to `AutoModel.from_pretrained`):
+## Dense and MoE
 
-```python
-# Option A: EAGLE-3 head (near-zero VRAM, highest quality)
-EAGLE_HEAD_PATH = "/path/to/yuhuili/EAGLE3-LLaMA3.3-Instruct-70B"
+On dense models prompt lookup is on by default. On MoE models it is off, because each
+checked position needs its own experts and it does not always pay. How to try it, and how to
+read the result, is in [server reference, turning it on](server.md#turning-it-on).
 
-# Option B: Standard HF drafter (any small model)
-DRAFTER_MODEL_PATH = "/path/to/small-drafter-model"
+## When it does not run
 
-DRAFT_TOKENS = 5
-```
+- the request uses sampling (`temperature` above 0) or `stop` strings;
+- the model has recurrent (linear-attention) layers;
+- the draft model's vocabulary differs, or it does not fit beside an MoE model.
 
-When both are set, EAGLE takes priority. Falls back to standard drafter if EAGLE checkpoint has no EAGLE markers or fails to load.
+The log lines starting `[Vaayu-Spec]` and `GET /v1/models` say what is happening.
 
-## Monitoring
-
-The generation loop logs one line per speculative step:
-```
-[Vaayu-Spec] drafted=5 accepted=4 total_new=4/20 accept_rate=80%
-```
-
-## Acceptance Rate Tuning
-
-| accept_rate | Action |
-|-------------|--------|
-| > 70% | Raise `DRAFT_TOKENS` to 7–10 |
-| 40–70% | Current setting is fine |
-| < 40% | Lower `DRAFT_TOKENS` to 3, or try a better-matched drafter |
-
-## Architecture
-
-See `documentation/architecture.md` Section 5 for the complete design.
-
----
-
-# Vaayu: Speculative Decoding (Implemented) & MoE Roadmap
-
----
-
-## Speculative Decoding — ✅ Implemented (Phase H)
-
-> See the "As Built" documentation at the top of this file and `documentation/architecture.md` Section 5 for the full design.
-> Source: `vaayu/speculative/`
-
-Speculative decoding is **live**. Vaayu acts as the Verifier. A resident drafter (EAGLE-3 head ~0.1 GB, or any small HuggingFace model) guesses K tokens; Vaayu verifies all K in one forward pass and accepts the correct prefix. Configure via `EAGLE_HEAD_PATH` / `DRAFTER_MODEL_PATH` in `test_quick.py`.
-
----
-
-## 2. Mixture-of-Experts (MoE) Expert-Aware Routing
-
-When targeting massive models like the **a ~480B-parameter MoE** (a 960 GB model), a standard streaming engine would collapse under the payload weight. However, Mixture-of-Experts (MoE) models introduce a structural feature that changes the physics entirely.
-
-* **Total Footprint**: 480B Parameters (960 GB uncompressed).
-* **Active Footprint (A35B)**: Out of the 480B parameters, the routing gate **only activates 35B parameters (2 experts)** to evaluate any single token.
-
-### The Expert-Aware MoE Pipeline
-
-To run this model at interactive speeds on a single GPU, Vaayu is implementing **Expert-Aware Routing** (Phase 3):
-
-```
-                        Expert-Aware MoE Streaming Flow
-                        
-Step 1: Parse Prompt     ──► Compute routing gate paths for the current token batch
-                                           │
-                                           ▼
-Step 2: Stream Shared    ──► Move static shared layers (embeddings, norms) from VRAM
-                                           │
-                                           ▼
-Step 3: Fetch Experts    ──► Perform O_DIRECT reads on ONLY the active expert byte-offsets
-                                           │
-                                           ▼
-Step 4: Execute & Free   ──► Run 35B active parameters and immediately reclaim VRAM
-```
-
-### The Math: Bridging to 4.3 Tokens/Second
-
-1. **EXL3 4-bit Quantization**: Compressing the 480B model to 4-bit shrinks the disk footprint to **~240 GB**. The active parameter footprint (35B) shrinks to just **~17.5 GB**.
-2. **Asymmetric VRAM Pinning**: Pinned shared layers (embeddings, norms, and shared experts) are permanently locked in 10 GB of VRAM.
-3. **Byte-Offset Expert Streaming**: Instead of reading the entire layer, the Python orchestrator reads the routing outputs *first*, and then **only streams the specific active expert byte-offsets** from the NVMe drive using block-aligned `io_uring` requests.
-4. **The Final Payload**: The remaining expert footprint to stream drops to **~8 GB per token pass**.
-5. **Interactive Latency**: Reading 8 GB at 7.4 GB/s takes **~1.1 seconds**. Combining this with speculative decoding (which may query multiple experts, increasing streaming to ~16 GB) yields a verifier pass of ~2.3 seconds. 
-
-If the speculative batch accepts 10 tokens, the effective generation speed jumps to **~4.3 Tokens/Second**—bringing trillion-parameter reasoning power to a single 16 GB consumer GPU at fast, human-typing speeds!
+Source: `vaayu/speculative/`.

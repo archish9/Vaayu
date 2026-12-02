@@ -1,5 +1,9 @@
 # The Vaayu Optimization Bible
 
+> **Historical record, not current documentation.** Figures, file names and features
+> described here are out of date. For how Vaayu works today, see the
+> [documentation index](../README.md).
+
 This document acts as the master chronological ledger and developer record of Vaayu's optimization journey. Every milestone is grounded in literal, physical benchmarks on our reference hardware stack (Intel i5-14600K · Z790 · RTX 5060 Ti 16GB · Samsung 990 PRO NVMe).
 
 ---

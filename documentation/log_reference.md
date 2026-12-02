@@ -1,0 +1,382 @@
+# Log field reference
+
+Detail for debugging, covering every field in a run directory. You do not need it to use
+Vaayu; start with [server.md, Logs and reporting problems](server.md#logs-and-reporting-problems).
+Some paragraphs describe how behaviour changed on a given date.
+
+---
+
+**`requests.jsonl`** is the per-request companion to `server.log`: one JSON
+object, appended when the request ends — whether it completed, was refused
+before generation, raised, or was abandoned mid-stream by the client. A
+request never ends without a row, which is the point of the file — a `server.log`
+traceback used to be the only trace of a failed request, with nothing that said
+which request it belonged to.
+
+Each row carries the prompt and completion token counts (`prompt_tokens` and
+`tokens`), wall time and tok/s, the prefix-cache outcome, the resolved `finish`
+value, and a `decode` object with the request's own disk traffic and cache
+telemetry. `finish` is one of:
+
+| `finish` | when |
+|---|---|
+| `stop` | EOS or a stop string |
+| `length` | the token cap was hit — **output is truncated** |
+| `tool_calls` | the model called a tool |
+| `cancelled` | the client disconnected before the stream finished |
+| `error` | the request raised |
+| `refused` | rejected before generation started — an oversized prompt, a missing `session_id`, a full queue, a request the model cannot render (no chat template, or `tools` it cannot take) |
+
+The dividing line between the last two is the **status code, not the moment**:
+`refused` is a 400 or 503 the client — or, for a missing chat template, the operator — can fix (the cases named above);
+anything that raised and answers 500 is `error`, including a failure inside the
+chat template, which is rejected before generation starts but is not the
+client's to fix. Both values are **path-independent** — the same failure gets
+the same word whether the request was streaming or not.
+
+`cancelled` is a `requests.jsonl`-only value: a client that has already
+disconnected never receives an OpenAI-vocabulary `finish_reason` for the
+request it abandoned, so this row is the only place the outcome is recorded.
+For a **non-streaming** cancellation the row and `server.log` deliberately
+disagree: the log's `DONE` line prints the wire `finish_reason`, which maps a
+cancellation to `length` because the OpenAI vocabulary has no other word for it,
+while the row says `cancelled`. The row is the richer record; when the two
+files differ on a cancelled request, this is why.
+
+An `error`/`refused` row also carries an `error` object (`type`, `message`,
+`traceback`). A `refused` row has the **same keys** as every other row — the
+fields that are unknowable before generation starts (`prompt_tokens`, `cap`,
+`prefix_hit`, `prefix_match_tokens`, `ttft_s`, `decode_tok_s`, `decode`, and
+`wire`, because a route-level refusal is answered before any stream exists) are
+`null` rather than absent, so a script can index any field on any row without
+checking which kind of row it is. `id` and `client` are **not** null on a
+refusal that came through the server: both are derived in the route, before the
+refusal is decided, which is what lets a reporter's quoted request id join to
+the row that rejected it. `cancel_reason` is null too, unless the refusal was a
+queued request whose client had already gone (`abandoned_queued`).
+
+Every row also carries `batch`: `null` for a request run on its own, or
+`{"n": <int>, "members": [<session_key>, ...]}` when the dispatcher
+ran it together with `n - 1` other requests as one batch.
+
+**`id`** is the `chatcmpl-...` string the client was given — on the row, and on
+this request's `REQ`/`TTFT`/`DONE` lines in `sessions/<id>.log`. That file also
+receives the stdout pump's lines (the `total=… io_wait=…` token summaries the
+incident below was diagnosed from), which carry no `id=` and join on
+`session=` plus the stamp as they always have. Rows otherwise key on
+`session` plus a second-resolution `ts`, which under fan-out joins concurrent
+requests to each other; `id` is what a reporter quoting their own client's id
+joins to. It is `null` only for a library caller, which has no route to mint
+one.
+
+**`wire` — what the SOCKET did, as distinct from what the engine did.** Every
+other number on the row describes generation. This one describes delivery, and
+it exists because the two can disagree completely: a stream once delivered
+about ten chunks and then nothing for 300 s while the engine healthily produced
+629 tokens at 1.911 tok/s with `io_wait 0.0 s` on every token summary. Every
+engine-side field on that row read healthy. Nothing recorded that the client
+had received nothing.
+
+`wire` is `null` when there was **no stream at all** — a non-streaming request,
+or a refusal answered before the SSE frame was entered. A zero-filled block
+would instead claim "the socket sent nothing", which is a different statement
+about a request that did have a frame.
+
+One streaming case lands there too, and the row says `stream: true`: a client
+that vanished while the frame was suspended on its **first** `yield`. The
+queue-position comment did go out, but the recording call after that `yield`
+never ran, so nothing was recorded. That row reads `{"stream": true, "finish":
+"cancelled", "cancel_reason": "abandoned_queued", "wire": null}` — read it as
+"the client was gone before the first byte was accounted for", not as "no
+stream at all".
+
+| key | what it is |
+|---|---|
+| `chunks_sent` | `data:` frames written, heartbeats included |
+| `comments_sent` | `: ...` comment lines written (the queue position, and a speculation warning if any) |
+| `heartbeats_sent` | the subset of `chunks_sent` that were empty-content keepalive chunks |
+| `bytes_sent` | characters written, chunks and comments together |
+| `first_byte_s` | the first byte of any kind — usually the queue-position comment |
+| `first_chunk_s` | the first **data chunk**: the first thing a chunk-counting client sees |
+| `last_chunk_s` | the last data chunk |
+| `max_silence_s` | **the headline number**: the longest run with no data chunk |
+| `max_silence_at_s` | when that span started |
+| `tokens_held_at_max_silence` | tokens generated while that span was open |
+| `buffering` | `null`, or `{opened_at_token, tokens_buffered, bytes_buffered}` for a buffered tool call |
+| `engine_started_s` | request arrival → the engine's own `started` |
+
+**Every count is as of ROW time, not end of response.** The engine writes the
+row from its own `finally`, when *generation* ends — while the SSE frame still
+has the final chunk, any `tool_calls` chunk and `data: [DONE]` to send. Those
+are milliseconds and they are not counted here, so `chunks_sent` is typically a
+few short of what the client received. The silence this block measures happens
+during generation, which is why the row is written where it is.
+
+**`max_silence_s` counts data CHUNKS, not bytes.** A comment line moves
+`bytes_sent`, `comments_sent` and `first_byte_s`, and deliberately does **not**
+end the span: a client's timeout counts chunks, so a stream carrying only
+comments still looks dead to it. That is why both heartbeats (during prefill or
+queueing, and inside a buffered tool call) are empty-content data chunks, not
+comments.
+
+**The wait before the first token counts as silence**, and that is not a defect:
+the span starts at request arrival, because the wait for the first chunk is
+client-visible silence exactly as a mid-answer stall is. With the heartbeat on,
+each heartbeat chunk ends a span, so `max_silence_s` stays near
+`SSE_KEEPALIVE_S`; with it off, a cold prefill can show tens of seconds or
+minutes. Tell the two cases apart by where the span started. `max_silence_at_s` at or near `0` with
+`tokens_held_at_max_silence: 0` is the prefill-or-queue case: the client was
+waiting for the answer to begin. A span that starts at `last_chunk_s` with
+tokens held is the mid-answer case: the client had begun receiving the answer
+and then stopped, which is the one worth chasing.
+
+**`max_silence_s` is `null`, never `0`, for a request whose socket never carried
+a data chunk** — the most stranded a chunk-counting client can be. A `0` there
+would be a measurement ("quiet for no time") and would read as a healthy wire on
+exactly the rows most likely to be broken; `tokens_held_at_max_silence` is
+`null` with it. The row still carries signal in that case: `first_byte_s` says
+whether anything at all reached the socket, and `comments_sent` says how many
+keepalives went out while the client got no chunk.
+
+**Time origins — read this before comparing two fields on one row.** Every `_s`
+inside `wire` is measured from request **arrival**. `ttft_s` and `wall_s` on the
+row are measured from the engine's own `started`, which is *after* admission.
+`wire.engine_started_s` is the offset between the two, and without adding it a
+reader comparing `wire.first_chunk_s` against `ttft_s` is wrong by however long
+the request sat in the queue.
+
+**`tokens_held_at_max_silence` vs `buffering.tokens_buffered` — which one
+answers "how many tokens sat in the buffer".** `buffering.tokens_buffered`
+does: it counts from the tool-call open marker to the end of generation, and for
+the incident above it is the field that reads 620. `tokens_held_at_max_silence`
+belongs to the longest *silence span*, and with the heartbeat on (the default)
+that span is broken every `SSE_KEEPALIVE_S` — so the field becomes the largest
+**inter-heartbeat** token count. A smaller number, and the right one for "how
+long was the client left with no chunk".
+
+**Both are approximate, in both directions.** The count is the engine's running
+token total as the SSE frame sees it, and generation, the streamer pump and the
+async frame are three separate threads: the streamer enqueues decoded text
+*before* the id sink is extended, so the total can lag the delta being written
+as easily as it can lead it. Read them as "about this many", not as exact
+boundaries.
+
+**`bytes_sent` and `buffering.bytes_buffered` count characters, not bytes** —
+`len()` on a `str` — so a non-ASCII answer under-reports.
+
+**`cancel_reason`** says which cancellation ended a request, in one word,
+alongside `cancel_detected_at_s` (arrival → the moment it was noticed) and
+`s_since_last_chunk` (how long the wire had been quiet at that moment: "it timed
+out" and "someone pressed stop" differ by exactly this). First write wins, so
+the teardown that a disconnect causes cannot relabel the real reason. All three
+are `null` on a request nothing cancelled.
+
+| `cancel_reason` | when |
+|---|---|
+| `client_disconnected` | the **non-streaming** disconnect watchdog saw the client go away |
+| `stream_closed` | the SSE frame was closed — a streaming client that disconnected or timed out |
+| `abandoned_queued` | a queued request was dropped because its client had already gone |
+| `shutdown` | SIGINT/SIGTERM cancelled a **live** generation |
+
+Two orderings surprise people. First, **a streaming client that times out
+mid-answer — the class this whole block was built for — reports
+`stream_closed`, not `client_disconnected`**: the disconnect watchdog is created
+only on the non-streaming route, after the streaming branch has already returned
+its response, so a streaming disconnect arrives as a closed generator instead.
+Second, on a **non-streaming** queued drop the watchdog has usually already
+written `client_disconnected` and first-write-wins keeps it — which makes
+`abandoned_queued` in practice the streaming/ASGI-cancel label. For the same
+reason a shutdown that cancels the ASGI task before the engine is reached reads
+`stream_closed` or `abandoned_queued`; only a request that was actually
+generating gets `shutdown`.
+
+**`s_since_last_chunk` falls back to the time since ARRIVAL** when no data chunk
+ever went out — the opposite of `max_silence_s`'s deliberate `null`, because the
+question it answers ("how long had this client been waiting") always has one.
+
+**`client` is a derived shape, never the client's own string:**
+`{"family": ..., "version": ..., "forwarded": true|false}`. `family` is one of
+`openai-python`, `openai-js`, `anthropic-sdk`, `curl`, `httpx`,
+`python-requests`, `aiohttp`, `node-fetch`, `undici`, `axios`,
+`go-http-client`, `browser` — or `unknown`, which is a normal value and not an
+error. `version` is the **major** number only. `forwarded` is the **presence**
+of a forwarding header (`x-forwarded-for`, `forwarded`, `x-real-ip`, `via`), so
+it says "a proxy hop sat in front of this request" and never says where: those
+header values are not read at all. **The raw user-agent is never stored**,
+because it can carry a machine name or a build string and a mailed folder must
+not. `client` is `null` only for a library caller.
+
+Two accepted quirks: a version of five or more digits reports `null` rather than
+a truncated number — that digit bound is the only channel through which
+client-controlled characters could reach a log file, so it is deliberately
+tight — and an `anthropic/v3`-style user-agent under-reports its version as
+`null`.
+
+**uvicorn's access log is scrubbed too, since 2026-11-09.** It used to record
+the connecting peer's address, and `CAPTURE_STDIO` tees it into `server.log` —
+over Tailscale that is a stable identifier for the sender's machine. The access
+log stays **on**, because it is the only record of a request that never reached
+a route; the address is replaced before the line is formatted, so it reaches no
+file, formatter or handler:
+
+```
+remote - "POST /v1/chat/completions HTTP/1.1" 200
+local - "GET /health HTTP/1.1" 200
+```
+
+`local` means loopback — which is what a request through a `tailscale serve`
+front-end looks like — `remote` means anything else, and `-` means uvicorn
+reported no peer at all. That distinction is the diagnostic part (front-end
+versus a direct tailnet bind); the address itself is not. It is one logging
+filter on `uvicorn.access` (`logs.ScrubPeerAddr`, wired through
+`logs.uvicorn_log_config()`), **no knob** — a folder you can mail should not
+depend on remembering to set one. Logs written before that date still contain
+the addresses.
+
+**A live warning in `server.log`, once per request.** While a stream is open the
+server also checks the span that is quiet *now*, and prints a **pair** of lines:
+
+```
+[Vaayu-Server] WARNING: a stream has sent no data chunk for longer than the 45 s
+threshold, max(3 × SSE_KEEPALIVE_S, 45 s). … Printed once per request; the line
+below names the request and its numbers.
+[Vaayu-Server] quiet stream chatcmpl-…: no data chunk for 47 s with 0 tokens
+generated and held meanwhile (threshold 45 s).
+```
+
+The threshold is `max(3 × SSE_KEEPALIVE_S, 45 s)` — derived, with no knob of its
+own. Only the **first** line is harvested into `env.json`'s `warnings` array, so
+it reaches you even from a pasted tail, and because that line is the same text
+every time it collapses to **one** entry however many requests stall. That is
+why it carries no id and no seconds: that buffer dedupes on the exact message
+and holds 200 entries, so a per-request warning would crowd out every other
+warning for the rest of the run. The second line is where the id and the numbers
+are, in `server.log`; the row carries them too, as `max_silence_s` and
+`tokens_held_at_max_silence`. It is **best-effort, not a watchdog**: it is
+evaluated only where the SSE frame happens to wake, which leaves two cases it
+can really fire in:
+
+- the **prefill/queue** window with keepalive on, but only if the server's own
+  loop was held up past the threshold (the heartbeat chunk is written after the
+  check);
+- the **buffered tool-call** window with keepalive **off**: each arriving token
+  wakes the check and nothing is writing chunks.
+
+With keepalive on (the default), heartbeat chunks reset the span every
+`SSE_KEEPALIVE_S` and the threshold is always above that, so in practice the
+warning does not appear. That is correct rather than broken: the client is
+getting a chunk that often. With `SSE_KEEPALIVE_S = 0` there is no wakeup at
+all outside the token path, so a quiet queue has nothing to print from.
+
+**No knob.** `id`, `wire`, `cancel_reason` and `client` are always on and free —
+integer counters plus one monotonic clock read per frame written. Nothing was
+added to `vaayu/server/config.py` for them, and the only setting they read is
+`SSE_KEEPALIVE_S`, which the warning threshold above is derived from.
+
+**Under a batch (`batch.n` > 1) `wire` is partial**, in the same way `decode` is.
+The row still carries `id`, `client` and the socket's own chunk and byte counts,
+but the batched path calls neither `note_engine_started` nor `note_tokens`, so
+four fields read `null`: `engine_started_s` (no engine-start origin was ever
+recorded) and the three derived from the per-stream token total —
+`tokens_held_at_max_silence`, `buffering.opened_at_token` and
+`buffering.tokens_buffered` — including on a stream that held tokens back. Those
+three used to read `0` there, which claimed "the wire was quiet and nothing was
+generated": the one false-healthy reading they exist to prevent.
+`buffering.bytes_buffered` is counted by the socket's own frame and stays real.
+N>1 accuracy was a stated
+non-goal for these fields, and the server runs one request at a time by default
+(`MAX_BATCH_SIZE = 1`), so this only appears once batching is turned on.
+
+Inside `decode`: `bytes_read_gb` and `gb_per_token` are this request's own NVMe
+traffic **when `batch` is `null`** — the difference between the persister's
+read-byte counter at the end of the request and at its start (see the
+`bytes=`/`gb_tok=` fields below for what that counter does and does not
+count). `mean_expert_stall_s` is the same kind of diff over the engine's
+expert-disk-stall total.
+
+**Under a batch (`batch.n` > 1), `decode` is the WHOLE BATCH's counters, not
+this row's own**, and is flagged `"shared": true` so nothing sums N rows into
+a traffic figure that never happened on the wire. `tokens` and `ttft_s` stay
+genuinely per-stream, but `wall_s` and `decode_tok_s` are also batch-wide: a
+stream that retires early is still charged the batch's full wall time and its
+own `decode_tok_s` understates. `prefix_hit` is batch-wide too — it reads
+`true` on every row in the batch if any one member hit the prefix cache.
+
+`prefix_match_tokens` is how many of the prompt's tokens the prefix cache already
+held — read it against `prompt_tokens`. `prefix_hit` alone is `true` for a
+one-token match, so a session whose reuse has collapsed (a changed system prompt,
+a re-ordered file) still reads as a hit; `prefix_match_tokens: 44` beside
+`prompt_tokens: 7517` is what shows it. It is `0` on a miss and on a model with no
+prefix cache, and batch-wide in the same way `prefix_hit` is. Under a batch (`batch.n` > 1) each row
+carries the SUM of every member's matched tokens, which can exceed that row's own
+`prompt_tokens`, so rows must not be summed (the reason `decode` is flagged
+`"shared": true`). The engine always
+re-runs at least the last prompt token, so a full match reads `prompt_tokens`
+while `prompt_tokens - 1` positions were actually reused. The same number is on
+the wire as `usage.prompt_tokens_details.cached_tokens`
+([server reference](server.md#62-resend-the-full-history-every-turn)), but clamped to
+`prompt_tokens - 1`: the wire value EQUALS `prefix_match_tokens` on a partial match and
+is exactly 1 lower on a full match, so `prompt_tokens - cached_tokens` is never 0.
+`prefix_match_tokens` itself stays the raw counter.
+
+`expert_misses`, `expert_ram_hit_rate` and `expert_vram_hit_rate` are **not**
+diffs — they are the engine's counters read once, at the end of the request.
+That is deliberate: the engine resets those specific counters at the
+prefill→decode boundary, inside each request, so a decode pass's hit rate is
+not polluted by prefill's near-100%-miss cost. The point-in-time reading is
+therefore the correct per-request figure, not a shortcut. When a request never
+reached a decode pass — it failed during prefill, or produced no tokens — that
+reset never fired, and these three fields come back `null` rather than the
+*previous* request's numbers dressed up as this one's.
+
+`peak_rss_gb` and `peak_vram_gb_process` are high-water marks, not this
+request's own peak. `peak_vram_gb_process` in particular is a **process**
+figure: CUDA's peak-memory counter is process-global, and Vaayu deliberately
+never resets it, because resetting it would corrupt the VRAM calibration
+measurements that read the same counter elsewhere. Expect it to only ever hold
+steady or climb across a run — a rising number here is not a leak, it is the
+model's true ceiling being reached once and remembered.
+
+**The `bytes=`/`gb_tok=` fields on `server.log`'s `[VAAYU-IO] token summary`
+line.** These count bytes **requested of the NVMe drive** for that one token —
+counted where the read is submitted, not where it completes, so the figure is
+what was asked of the device rather than a confirmed-delivered byte count. The
+length counted is whichever one the submitting call has to hand, and they are
+not uniform: the O_DIRECT paths count the sector-aligned length they actually
+ask the kernel for, the preadv fallback counts the unaligned request length, and
+the non-pinned `safetensors` load counts the materialised tensor bytes. Read it
+as an account of disk traffic, not a block-exact one. They are decimal GB (`gb_tok`), matching every
+other GB figure this engine prints.
+
+Anything a cache serves — the expert RAM cache, the expert VRAM cache, the
+non-expert tensor cache — contributes zero to this pair, because the counting
+happens inside the persister's own read functions, which a cache hit never
+reaches. Do not confuse `gb_tok` with `expert_disk` on the same line:
+`expert_disk` is a **stall duration** (seconds spent waiting on those reads),
+not a byte count.
+
+**The `rss=` field on the same line is sampled.** The engine reads the
+process's resident size on its first forward pass and then on every 32nd; the
+passes in between repeat the last value. A tool that needs the resident size
+per token must read `/proc/<pid>/status` itself.
+
+**Host-memory hygiene runs after the response, not between tokens.** Inside
+the server the engine no longer runs its garbage collection and `malloc_trim`
+every 32 forward passes in the middle of a request. It marks them due, and the
+server runs them once the body of a successful (200) response has been sent,
+holding the engine lock, and prints `[Vaayu-Server] deferred hygiene: <N> ms`
+to `server.log`. After a refused or failed request they stay due until the next
+successful one. A request that arrives during those N milliseconds waits for
+them: 75–99 ms on a hybrid (linear-attention) MoE with a warm expert cache, under 40 ms on the
+other checkpoints measured (2026-10-07). A library caller (`AutoModel` without
+the server) keeps the every-32-pass cadence.
+
+**`vaayu_telemetry.json` is no longer written.** The engine used to rewrite
+that file in the working directory at the end of every request, which on
+A hybrid (linear-attention) MoE cost about 0.29 ms per token held in its ring: about 1.2 s per
+request once the 4,096-token ring is full (extrapolated). The per-layer timing
+ring is still kept in memory, and a library caller can write it on demand with
+`model.telemetry.dump_json(path)`; the server exposes no endpoint for it. On a
+decode pass that is eligible for CUDA-graph replay (one token, one stream), a
+layer that is resident in VRAM records no per-layer entry, whether or not that
+layer was actually replayed; a streamed layer always does.

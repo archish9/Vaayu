@@ -39,8 +39,8 @@ REQUIRE_SESSION_ID = True
 # Refuse to start while another process holds GPU memory on DEVICE. Vaayu sizes
 # its pinning and cache budgets ONCE, from what is free at load, so a forgotten
 # container costs every token for the life of the run -- and the loss is
-# invisible in the output. See the REQUIREMENT section in the top-level
-# README.md. Set False for a box you deliberately share; it then only warns.
+# invisible in the output. See "Vaayu needs the machine to itself" in the
+# top-level README.md. Set False for a box you deliberately share; it then only warns.
 REQUIRE_EXCLUSIVE_GPU = True
 
 # How much VRAM another process must hold before it is worth refusing over.
@@ -101,8 +101,9 @@ DEFAULT_STREAM = True
 #    with prompt length). A reverse proxy or tunnel with an idle timeout (ngrok
 #    free, most load balancers: 30-60 s) drops the connection during that
 #    silence, so the client sees the stream die before any token -- the failure
-#    that motivated this knob. Heartbeat: a `: keepalive` COMMENT, legal SSE,
-#    ignored by every client, ~13 bytes.
+#    that motivated this knob. Heartbeat: an empty-content data CHUNK (since
+#    SSE-PREFILL-HEARTBEAT; it was a `: keepalive` comment before, which
+#    clients timing out on "no data chunk" ignored).
 #
 # 2. A BUFFERED TOOL CALL -- from the tool-call open marker to the end of the
 #    answer, `_sse` holds every delta back (partial tool-call JSON breaks
@@ -161,8 +162,9 @@ ENABLE_PREFIX_CACHE = True
 # REQUIRE_SESSION_ID's note above describes; until 2026-09-10 the server could
 # not turn it off. Leave it True unless you have measured a reason: with it
 # False an unnamed request gets NO reuse at all rather than approximate reuse,
-# which on this workload is the larger loss. It changes nothing for a request
-# that names its session -- that path keys exactly, matched or not.
+# which on this workload is the larger loss. A request that names a session
+# with an entry in the pool keys exactly; one whose session has NO entry yet
+# still falls back to this auto-match (prefix_cache.lookup()).
 AUTO_PREFIX_MATCH = True
 
 # Context to plan VRAM for. None DERIVES the largest context whose predicted
@@ -234,8 +236,8 @@ MAX_BATCH_SIZE = 1
 # do.
 BATCH_WAIT_MS = 50
 
-# Pack pooled KV at N bits (9 is the tested floor) so the same RAM budget holds
-# ~2x the sessions. Reuse collapses to ZERO, not proportionally, once the pool
+# Pack pooled KV at N bits (9 is the tested floor and the quantizer's ceiling)
+# so the same RAM budget holds ~1.6x the sessions (1.211 B/elem vs bf16's 2). Reuse collapses to ZERO, not proportionally, once the pool
 # is over capacity -- so this matters when serving several agent sessions.
 PREFIX_COMPRESS = None
 
