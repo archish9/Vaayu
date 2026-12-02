@@ -636,3 +636,49 @@ def test_non_recurrent_entries_are_unaffected():
     cache, m = store.lookup("sid", [1, 2, 9, 9])
     assert cache is not None and m == 2
     assert store.recurrent_partial_misses == 0
+
+
+# --- measured_bytes_per_token (D5 Task 3) -------------------------------------
+
+import pytest
+import torch
+
+from vaayu.kv_compress import packed_bytes_per_element
+from vaayu.prefix_cache import _Entry
+from vaayu.vaayu_base import FP8DynamicCache
+
+
+def _measured_bf16_cache(layers, kv_heads, head_dim, seq, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    c = FP8DynamicCache(quantize=False)
+    for L in range(layers):
+        k = torch.randn(1, kv_heads, seq, head_dim, generator=g).to(torch.bfloat16)
+        v = torch.randn(1, kv_heads, seq, head_dim, generator=g).to(torch.bfloat16)
+        c.update(k, v, L)
+    return c
+
+
+def test_measured_bytes_per_token_is_none_on_an_empty_pool():
+    store = PrefixCacheStore(budget_bytes=10 ** 9)
+    assert store.measured_bytes_per_token() is None
+
+
+def test_measured_bytes_per_token_pools_every_entry():
+    """Total bytes over total tokens -- not a mean of per-entry means."""
+    store = PrefixCacheStore(budget_bytes=10 ** 9)
+    store._pool["a"] = _Entry([1] * 100, object(), 1000)
+    store._pool["b"] = _Entry([1] * 300, object(), 6000)
+    store._current_bytes = 7000
+    assert store.measured_bytes_per_token() == pytest.approx(7000 / 400)
+
+
+def test_measured_tracks_analytic_at_two_entry_lengths():
+    """A short entry and a long one must not give materially different per-token
+    figures, or the advertised chain would swing between GETs."""
+    store = PrefixCacheStore(budget_bytes=10 ** 12, compress_bits=9)
+    for sid, seq in (("short", 32), ("long", 512)):
+        store.store(sid, list(range(seq)),
+                    _measured_bf16_cache(layers=2, kv_heads=4, head_dim=128, seq=seq))
+    analytic = packed_bytes_per_element(head_dim=128, bits_total=9) * 2 * 2 * 4 * 128
+    measured = store.measured_bytes_per_token()
+    assert measured == pytest.approx(analytic, rel=0.05)
