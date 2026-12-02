@@ -480,6 +480,29 @@ Evidence: `docs/superpowers/specs/2026-12-02-D1-task4-hit-restore-RESULTS.md` (g
 
 ## [ ] CACHED-TOKENS — put `usage.prompt_tokens_details.cached_tokens` on the wire, so Rudra can measure its own prefix reuse from its own logs
 
+**READ BEFORE STARTING — pre-gathered 2026-12-02 on D1's close, so this row starts cold without reading that
+session. Two pointers in the build doc are STALE; the rest is verified box state.**
+1. **The build doc's Task 8 says "a HANDOFF §17 line". WRONG SECTION — the file is at §20.**
+   `HANDOFF-RUDRA-CONTEXT-2026-11-24.md` has grown to §20 (D1's close, 2026-12-02). §17 has been superseded
+   twice (§19 released R1; §20 closed D1). Writing into §17 buries the note mid-document under two
+   supersessions. **Append a new section.** Same stale-pointer class as D1's own Task 7, which told whoever ran
+   it to write "R1 remains held on D2" — also false by then. Check the file's last section number first.
+2. **The MISS fixture needs a FRESH BOOT.** A named-session miss falls back to the best available prefix
+   (`cold-request-and-causal-leak-traps`), so two requests in a row are NOT two cold requests and
+   `cached_tokens ≈ 0` will not reproduce. Task 4's own block showed this: turn-1 rows read
+   `prefix_match_tokens` 39-40 (the shared chat-template header), not 0 — and twice read 0 only because pool
+   eviction had reached the header. So a "MISS" can legitimately carry a few dozen matched tokens; assert on
+   the engine's own `prefix_match_tokens`, not on an exact 0.
+3. **Suite floor, reconciled 2026-12-02: `4575 collected` = 4483 passed + 92 skipped.** No engine code has
+   changed since, so Task 1 re-establishes rather than re-discovers it.
+4. **Box state, verified 2026-12-02.** `vaayu/server/config_local.py` md5 `caae6ccf7fd13745458e96b3e3909b79`
+   (`MAX_SEQ_LEN=32768`, `PREFIX_COMPRESS=9`) — treat it as sacred, back it up and restore byte-identically if
+   you touch it. On disk: MiniMax-M2.7 EXL3 135 G, Llama-3.3-70B EXL3 39 G, Llama-3.2-1B 12 G,
+   Qwen3.6-35B-A3B EXL3 52 G. **Task 6's dense check is cheap** — Llama-3.2-1B runs in seconds.
+5. **Not a regression, do not chase it:** since D1 closed, a prefix-HIT turn's WALL time is ~0.80 s longer than
+   the pre-unpin figures (pageable park D2H; HIT TTFT is unaffected at +1.00 %). The user ACCEPTED that cost
+   2026-12-02. If a D4 fixture's HIT turn looks slow against an older number, this is why.
+
 **BUILD DOC (self-contained, build it cold):** `docs/superpowers/specs/2026-11-25-D4-cached-tokens-usage-design.md` — **D4 of 8.** Filed 2026-11-25 from `HANDOFF-RUDRA-CONTEXT-2026-11-24.md` §8/Q8-3 (Rudra's ask) → §11.4 (Vaayu's acceptance and the key choice) → §11.6 (promoted above the elastic tier) → §11.9/Q13 (Rudra verified it) → §12.4.
 
 **Why.** **42 % of every prompt position Rudra sent was a re-prefill** — 113,911 of 269,083 in the 78-min run.
