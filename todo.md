@@ -408,16 +408,76 @@ speculative path is the one every dense load takes. Nothing here is banked.
       length where the compacted park charges USED length. Still live as a rival explanation: the pre-fix code
       did compact, so a transient double-allocation (`contiguous()` copy + `pin_memory()` copy) caught by the
       1 Hz sampler fits the same numbers. Do not close the open item on this.
-- [ ] **Task 4 — UNBLOCKED 2026-11-29: its blocker `PREFIX-HIT-RESTORE-OOM` is CLOSED (HIT serves, ttft 82.333 -> 7.016 s); re-run the ABBA block.** Original note: RAN 2026-11-27 and was blocked on that bug. The full mirrored ABBA block
-      executed at `MAX_SEQ_LEN=16384` / `PREFIX_COMPRESS=None` on MiniMax (4 boots, `pin, nopin, nopin, pin`,
-      3 two-turn sessions each) and **every one of the 12 prefix-HIT restores FAILED** — see `PREFIX-HIT-RESTORE-OOM` (now CLOSED; its full text is in `todo-backlog.md`, "ARCHIVE — rows closed 2026-11-29").
-      [SUPERSEDED 2026-11-29: the "STILL BLOCKED / do NOT bank" note that stood here described the refuted first fix; the blocker is closed and the old note is in that archive. Standing facts: HIT ttft is now a real served number (7.016 s); cold turn 1 must be re-measured, not inherited; mirrored ABBA is mandatory for a 5 % effect (box drift ~82 -> 87 s across positions).]
-      Original text: 16 k is the window Rudra actually runs, the one the ~13,926-
-      token chain and the ~3.3 GiB-per-entry figures above are quoted for, and the handoff's own advice is
-      "stay at the 16 k window — we have not reproduced any of this at that size". Every failure that
-      blocks Task 4 was measured at 32,768 with 21.5k-token requests. Prefix-HIT restore pricing is the
-      engine's largest lever (136-377x TTFT), so parking it behind D2 at the 32 k shape is the expensive
-      choice: re-run Task 4's ABBA block at 16 k before accepting the block.
+      **MECHANISM MEASURED 2026-12-02 by Task 4, and it is a THIRD explanation — item KEPT OPEN at the user's
+      call, ready to close on their word.** The pinned host allocator rounds every allocation up to the NEXT
+      POWER OF TWO: an isolated probe (no checkpoint) shows a pinned `torch.empty` of 28,497,920 B consuming
+      **33,554,432 B** of `RssShmem`, reproducible at 1/2/3/4 allocations, with a pageable control at 0; and
+      `124 tensors x 33,554,432 = 4,160,749,568` is the per-entry `d_shmem` Task 4's pinned arm shows, to the
+      byte, on 7 of 8 parks (124 = 62 MiniMax layers x `key_cache`/`value_cache`, derived from `config.json`;
+      2,048 B per token per layer-tensor = 8 kv-heads x 128 x 2 B bf16).
+      **Both named rivals are now refuted.** (a) "transient double allocation": the delta is persistent,
+      byte-exact and read from per-request `memory.stat` AFTER the request completed, not from a 1 Hz sample.
+      (b) "capacity length": refuted by a SHORT entry. `next_pow2(used)` only coincides with capacity-length
+      while `capacity/2 < used < capacity` — so the warm 1,500-token park separates them 8x, and it lands on
+      pow2: `pin` pos 1 steps `shmem` by **520,093,696 B = 124 x next_pow2(1,515 x 2,048)** at t+55 s (pos 4
+      shows the same total split across two samples) against the 4,160,749,568 B capacity predicts for ANY
+      entry. **No non-power-of-2 `MAX_SEQ_LEN` arm is needed** — an earlier note of mine said one was; wrong.
+      **Two consequences that make this row WORSE, not just explained:** (1) at `used == capacity` the roundup
+      goes to the next bucket, so a FULL-WINDOW pinned entry charges **2x capacity** — `124 x 2^26` = 7.750
+      GiB at `max_seq_len=16384`. (2) `pin` `shmem` is MONOTONE across all three sessions even though
+      `PREFIX_SESSIONS=3` forced an eviction: torch's caching host allocator never returns freed pinned
+      blocks, so the high-water mark is permanent for the process. Same class as repo memory
+      `misplaced_feature_audit` F0 (pow2 pinned-alloc waste), at a different site. The 32 k arithmetic
+      (`124 x next_pow2(42.09 MiB)` = 8.32 GB vs used-length 5.48 GB) closes the gap but is arithmetic on a
+      pre-fix run; both MEASURED confirmations are at 16 k.
+- [x] **Task 4 — DONE 2026-12-02. Mirrored ABBA block re-run after the blocker closed; 4 boots, 28/28 rows
+      served. THE 5 % TRIGGER DOES NOT FIRE ON THE BAR AS WRITTEN (HIT TTFT), BUT THE COST LANDED OUTSIDE
+      TTFT AND CLEARS 5 % ON HIT WALL TIME. The staging ring was NOT built and NOT designed — that call is
+      the user's.** Cell: MiniMax-M2.7 EXL3, `flash_attention_2`, `MAX_SEQ_LEN=16384`, `PREFIX_COMPRESS=None`,
+      `PREFIX_SESSIONS=3`, `systemd-run --user --scope -p MemoryMax=28G`, FOREGROUND, `pin, nopin, nopin, pin`,
+      1 warm 1.5k + 3 two-turn sessions per boot. Arms differ by ONE line — `pin_memory=True` on
+      `_compact_to_cpu`'s `out is None` allocation (`vaayu_base.py:2181`); both allocate zero device bytes, so
+      host pinning is the only variable. Premise proven per row: all 12 turn-2 rows `prefix_match_tokens`
+      13,915 of `prompt_tokens` 13,940, `tokens: 16`, `finish: "length"`, no error row.
+      **The numbers, all from `requests.jsonl`:** HIT `ttft_s` pin **6.9959** vs nopin **7.0658** = **+1.00 %**
+      (discard rule, n=4/arm), **+1.31 %** on all 12 rows — ARMS OVERLAP (pin's 7.159 exceeds every nopin
+      value). The honest unit is the boot (2 per arm), so carry **+1.3 % with 95 % CI [-1.60 %, +4.22 %]**, not
+      a bare point estimate; every defensible upper bound is under 5 %. Control, cold turn-1 `ttft_s` (the park
+      happens after, so pinning cannot touch it): +0.46 %. Box drift across positions was +5.63 % on that
+      control — LARGER than the bar — which is why mirroring was mandatory; `A,A,B,B` would have handed `pin`
+      a win by construction.
+      **WHERE THE COST ACTUALLY IS, and the reason this row does not simply close:** decomposed on the
+      server's own `wire.last_chunk_s`, the components summing back to `wall_s` exactly — `ttft_s` +1.31 %
+      (overlap), token streaming `-0.37 %` (overlap, decode counters identical to within 0.7 %: expert bytes
+      +0.016 %, misses +0.06 %, stall +0.69 %), and the **post-stream tail `wall_s - last_chunk_s` pin
+      0.1985 s vs nopin 1.0026 s = +405 %, FULLY SEPARATED 12/12 rows.** HIT `wall_s` is **+5.25 %** (kept) /
+      **+5.79 %** (all), also fully separated. That tail is the end-of-request **park**:
+      `_persist_and_store` -> `pc.store` -> `cache.to_cpu()` runs after `streamer.end()` and inside `wall`,
+      with `enable_kv_persist: false` so nothing else substantial is there. Implied D2H ~17.8 GB/s pinned vs
+      ~3.5 GB/s pageable on a 3.297 GiB entry. The pressure rival runs the WRONG WAY (`pin` peaked higher,
+      26.06 vs 24.85 GiB, and was the only arm to swap). **NOT instrumented: the inside of `pc.store`; the
+      residual ~0.20 s of the `pin` tail is unattributed.** The trigger was written from a hypothesis about
+      the RESTORE (H2D, inside TTFT); the restore H2D is near-free and the cost is on the PARK (D2H). So a
+      ring, if ever wanted, is a PARK-side staging buffer (chunked D2H, pool stays anon) — a different shape
+      from the restore-side ring the build doc describes — and it must fit inside the 1.94 GiB of cap margin
+      the pinned arm was already down to at three entries. The pin/pageable gap is an UPPER BOUND on what
+      such a ring recovers, not its figure.
+      **WHAT OPTION (i) BOUGHT, measured in the same boots:** `pin` drove `shmem` 11.56-11.61 -> 23.7 GiB with
+      `anon` flat ~2.1; `nopin` kept `shmem` FLAT at the expert arena (11.53-11.59) and put the pool in
+      swappable `anon` (-> 12.36 GiB). Peak `memory.current` `pin` 25.747 / 26.061 GiB vs `nopin` 24.854 /
+      24.823 against the 28.000 GiB cap: **the pinned arm sits 1.2 GiB closer to the cap at only THREE
+      entries**, and `pin`-1 swapped 0.476 GiB where both `nopin` boots swapped nothing. `psi_some_avg10` was
+      0.00 in all four boots, consistent with option B staying refuted. **CLAUDE.md §8:** no knob (stated, not
+      assumed — a knob to re-enable pinning would re-expose the SIGKILL this row exists to fix); nothing to
+      plumb (no code changed, `git status` clean); REACHABLE — every figure came through `vaayu/server` over
+      HTTP at N=1 with `stream: true`, on the default uncompressed park.
+      RESULTS: `docs/superpowers/specs/2026-12-02-D1-task4-hit-restore-RESULTS.md`; raw artifacts and review
+      in `.superpowers/sdd/2026-12-02-D1-task4-abba/`. Both gitignored — this row is the durable copy.
+- [ ] **[open, Task 4's successor] Decide the trigger's metric, then decide the park.** Task 4 measured
+      +1.00 % on TTFT (the bar) and +5.25 % on HIT wall time (not the bar), separated. Needs a user decision:
+      accept the park cost as the price of option (i), or design a park-side pinned staging buffer. Cheapest
+      thing that would sharpen it: a timer inside `pc.store` (ONE boot, not another ABBA block) to attribute
+      the residual ~0.20 s and confirm the 0.80 s is all D2H. Re-open condition: none — it is live.
 - [x] **`cbb1bf4` EXONERATED 2026-11-25 by an A/B at `e49081b`** (`run-2026-11-25T08-20-57Z`): VRAM is
       exhausted after the FIRST stored session at BOTH commits. Pre-fix fails EARLIER and worse — in the
       prefill at `model.layers.0` with `tokens: 0`, no answer at all — and with LESS free VRAM (18.12 vs
