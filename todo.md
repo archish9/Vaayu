@@ -418,8 +418,10 @@ the opposite direction). This row is about CONTEXT, not about the tier.
 idle: `run-2026-11-24T08-13-45Z` logged 27 POSTs against 26 completed rows, and its orphan request went
 quiet at 09:03:46 — so the process had been 77 minutes inside a request that had stopped producing
 tokens, burning 59 % CPU, when the signals were sent. **The hang and the ignored signal are ONE bug**:
-the Python-level handler cannot run because the engine is stuck in the native call. Tracked with
-[bug] HOST-RAM-CEILING, and it is the likely cause of Rudra's `StreamChunkTimeout` reports (721 s).
+the Python-level handler cannot run because the engine is stuck in the native call. **Tracked HERE, in
+this row** — it used to be tracked alongside `[bug] HOST-RAM-CEILING`, which closed 2026-12-02 (full text
+in `todo-backlog.md`, "ARCHIVE — rows closed 2026-12-02"); that closure explicitly does NOT cover the
+hang. Likely cause of Rudra's `StreamChunkTimeout` reports (721 s).
 
 **What happened.** Server loaded, 69 min idle (last token 09:03:46Z, no request in flight), pid 190431.
 `kill -INT` -> nothing: no log line, pid unchanged 180 s later. `kill -TERM` -> nothing: still alive 30 s
