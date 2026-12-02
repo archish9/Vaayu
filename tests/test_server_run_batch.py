@@ -127,6 +127,22 @@ def test_each_job_gets_a_final_result_with_its_own_counts():
     assert _final(b).completion_tokens == 1
 
 
+def test_no_job_in_a_batch_reports_a_cached_token_count():
+    # The count comes from PROCESS-WIDE counters (engine.py:500-508), so under
+    # N>1 it is batch-wide and belongs to no one stream. Absent is honest;
+    # a plausible-looking batch-wide number is WIRE-BATCHED-ZERO again.
+    script = [(0, ord("a")), (1, ord("z"))]
+    e = EngineHandle(BatchModel(script))
+    jobs = [_Job("s0", [1] * 10, 8), _Job("s1", [1] * 10, 8)]
+
+    async def go():
+        await e.run_batch(jobs)
+        return [await _drain(j) for j in jobs]
+
+    for seen in asyncio.run(go()):
+        assert _final(seen).cached_tokens is None
+
+
 def test_a_cancelled_job_is_retired_and_the_others_finish():
     script = [(0, ord("a")), (1, ord("x")), (0, ord("b")), (1, ord("y"))]
     model = BatchModel(script)

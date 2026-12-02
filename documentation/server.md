@@ -520,6 +520,12 @@ carries the SUM of every member's matched tokens, which can exceed that row's ow
 re-runs at least the last prompt token, so a full match reads `prompt_tokens`
 while `prompt_tokens - 1` positions were actually reused.
 
+The same number is on the wire as `usage.prompt_tokens_details.cached_tokens`
+(§6.2), clamped to `prompt_tokens - 1`: it EQUALS `prefix_match_tokens` on a
+partial match and is exactly 1 lower on a full match, so
+`prompt_tokens - cached_tokens` is never 0. `prefix_match_tokens` itself stays the
+raw counter.
+
 `expert_misses`, `expert_ram_hit_rate` and `expert_vram_hit_rate` are **not**
 diffs — they are the engine's counters read once, at the end of the request.
 That is deliberate: the engine resets those specific counters at the
@@ -655,7 +661,7 @@ holds one model for its whole life and should fill the box.
 | `top_k` | int ≥ 0 | `0` | only applied when `temperature > 0` |
 | `stop` | string \| array | `[]` | a string is normalised to a one-element list |
 | `stream` | bool | *server default* (`DEFAULT_STREAM`, **`true`**) | SSE when true. Omitting it means "the server decides" — this server streams, unlike OpenAI's `false` default, because nothing is sent until the last token otherwise. An explicit `false` still wins |
-| `stream_options.include_usage` | bool | `false` | adds `usage` to the final chunk |
+| `stream_options.include_usage` | bool | `false` | adds `usage` to the final chunk. A streaming client must send it to receive `usage` at all, `prompt_tokens_details.cached_tokens` included |
 | `tools` | array | `null` | OpenAI function-tool definitions |
 | `tool_choice` | any | `null` | accepted and passed through the template |
 | `seed` | int | `null` | |
@@ -858,6 +864,21 @@ so **the default behaviour is the optimal one** and there is nothing to configur
 Do not try to "optimise" by trimming or summarising history mid-conversation — that
 breaks the prefix and forces a full prefill. If you must trim, trim from the **end**,
 never the beginning.
+
+You can see whether the prefix held without asking the server: every response that carries
+`usage` has `prompt_tokens_details.cached_tokens`, how many prompt positions
+the prefix cache served for THIS request. `prompt_tokens - cached_tokens` is what
+was actually prefilled. A turn that sends 7,517 tokens and reads `cached_tokens:
+44` has lost its prefix (a changed system prompt, a re-ordered file), whatever the
+latency looked like. It is a standard OpenAI field, always on, with no knob; on a
+streaming request it arrives in the final chunk only if you send
+`stream_options: {"include_usage": true}`. `langchain_openai` surfaces it as
+`usage_metadata.input_token_details.cache_read` on both paths. On a full match it
+reads `prompt_tokens - 1`, never `prompt_tokens`, because the engine always
+re-runs the last prompt token. A real cold turn reports `0` (or a few dozen: the
+shared chat-template header). When requests are batched (`MAX_BATCH_SIZE` > 1) the
+underlying counter belongs to no single stream, so the `prompt_tokens_details`
+block is absent rather than wrong.
 
 On a model whose cache cannot be cropped (hybrid / linear-attention models, a fixed-cache streamed MoE) the rule is stricter: only a request that contains the previous turn's **whole** prompt and reply is reused. Editing or dropping anything earlier in the history, or starting a new task under the same system prompt, prefills in full; `/health` counts each as `recurrent_partial`. On a fixed-cache streamed MoE, reuse needs thinking off (`ENABLE_THINKING = False`, the default, and no per-request `"enable_thinking": true`): with thinking on, the checkpoint's own prompt encoder re-renders the previous assistant turn without its reasoning, so the new prompt no longer contains the stored entry and every turn prefills in full; `ENABLE_PREFIX_CACHE = False` then avoids parking a session for nothing.
 

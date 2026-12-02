@@ -19,7 +19,8 @@ from .logs import capture_stdio, collected_warnings, new_run_dir
 from .scheduler import BatchScheduler, Job
 from .schemas import (ChatCompletionChunk, ChatCompletionRequest,
                       ChatCompletionResponse, Choice, ChunkChoice, Delta,
-                      ResponseMessage, Usage, make_completion_id)
+                      PromptTokensDetails, ResponseMessage, Usage,
+                      make_completion_id)
 from .stopping import ContextTooLong
 from .wire import WireMeter, cancel_fields, client_field, client_shape, FORWARDING_HEADERS
 from ..utils import freeze_after_load
@@ -446,6 +447,15 @@ def _refusal_row(engine, req, exc_type, message, *, stream: bool,
         })
     except Exception:                           # noqa: BLE001 -- never displaces
         pass
+
+
+def _prompt_tokens_details(cached_tokens):
+    """None is a real outcome, not an error: the batched producer cannot
+    attribute a cache hit to one request, and None makes exclude_none drop the
+    whole block, while a genuine 0 (a cold miss) is kept and reaches the client.
+    """
+    return (PromptTokensDetails(cached_tokens=cached_tokens)
+            if cached_tokens is not None else None)
 
 
 def _session_header(req) -> dict:
@@ -966,7 +976,9 @@ def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
                 finish_reason=result.finish_reason)],
             usage=Usage(prompt_tokens=result.prompt_tokens,
                         completion_tokens=result.completion_tokens,
-                        total_tokens=result.prompt_tokens + result.completion_tokens),
+                        total_tokens=result.prompt_tokens + result.completion_tokens,
+                        # CACHED-TOKENS (D4): standard OpenAI field.
+                        prompt_tokens_details=_prompt_tokens_details(result.cached_tokens)),
             session_id=req.session_key,
         ).model_dump(exclude_none=True)
         if warning:
@@ -1391,7 +1403,8 @@ async def _sse(engine, req, model_name, warning, cancel=None, session_id=None,
     if final is not None and req.stream_options and req.stream_options.include_usage:
         usage = Usage(prompt_tokens=final.prompt_tokens,
                       completion_tokens=final.completion_tokens,
-                      total_tokens=final.prompt_tokens + final.completion_tokens)
+                      total_tokens=final.prompt_tokens + final.completion_tokens,
+                      prompt_tokens_details=_prompt_tokens_details(final.cached_tokens))
     ev = _chunk(cid, created, model_name, session_id=session_id, delta={},
                 # No final event means the stream did not run to completion.
                 # "stop" there would tell the client its truncated answer is

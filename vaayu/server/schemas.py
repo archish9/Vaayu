@@ -177,11 +177,26 @@ class Choice(BaseModel):
     finish_reason: str
 
 
+class PromptTokensDetails(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    # Required, not optional: the outer Usage.prompt_tokens_details is the one
+    # that is suppressed (set to None and dropped by exclude_none). If this
+    # field were optional too, None could serialise as an empty {} -- a shape
+    # no client expects.
+    cached_tokens: int
+
+
 class Usage(BaseModel):
     model_config = ConfigDict(extra="ignore")
     prompt_tokens: int
     completion_tokens: int
     total_tokens: int
+    # Optional on purpose (CACHED-TOKENS / D4): the count comes from process-wide
+    # prefix-cache counters, so it is attributable to one request only while the
+    # server runs one request at a time. A count that cannot be attributed is
+    # carried as None, and exclude_none then drops the whole block rather than
+    # sending a number that would be wrong.
+    prompt_tokens_details: PromptTokensDetails | None = None
 
 
 class ChatCompletionResponse(BaseModel):

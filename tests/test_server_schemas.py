@@ -3,7 +3,8 @@ import pytest
 from pydantic import ValidationError
 
 from vaayu.server.schemas import (ChatCompletionRequest, ChatCompletionResponse,
-                                  Choice, ResponseMessage, Usage, make_completion_id)
+                                  Choice, PromptTokensDetails, ResponseMessage, Usage,
+                                  make_completion_id)
 
 
 def _req(**over):
@@ -145,3 +146,46 @@ def test_non_text_content_part_is_refused_not_silently_dropped():
         _req(messages=[{"role": "user", "content": [
             {"type": "image_url", "image_url": {"url": "http://x/y.png"}},
         ]}])
+
+
+def test_usage_carries_cached_tokens_at_the_openai_path():
+    # The exact JSON path langchain_openai 1.4.2 maps to
+    # usage_metadata.input_token_details.cache_read (chat_models/base.py:4168
+    # non-streaming, :4222 streaming). A flat key would reach nothing.
+    u = Usage(prompt_tokens=7517, completion_tokens=555, total_tokens=8072,
+              prompt_tokens_details=PromptTokensDetails(cached_tokens=7516))
+    d = u.model_dump(exclude_none=True)
+    assert d["prompt_tokens_details"]["cached_tokens"] == 7516
+
+
+def test_a_zero_cached_count_survives_exclude_none():
+    # CACHED-TOKENS (D4): a real cold cache miss legitimately reports zero, so
+    # exclude_none must drop the block only when the whole nested model is None.
+    # A vanishing key on a miss is indistinguishable from a server that does
+    # not send the field at all.
+    d = Usage(prompt_tokens=11750, completion_tokens=1, total_tokens=11751,
+              prompt_tokens_details=PromptTokensDetails(cached_tokens=0)
+              ).model_dump(exclude_none=True)
+    assert d["prompt_tokens_details"] == {"cached_tokens": 0}
+
+
+def test_usage_omits_the_details_entirely_when_unknown():
+    # CACHED-TOKENS (D4): an unattributable count must be absent, not zero and
+    # not null, so a client cannot mistake "unknown" for "no cache hit".
+    d = Usage(prompt_tokens=3, completion_tokens=2, total_tokens=5
+              ).model_dump(exclude_none=True)
+    assert "prompt_tokens_details" not in d
+
+
+def test_a_response_with_cached_tokens_still_parses_under_extra_ignore():
+    # Usage keeps extra="ignore", so a strict-ish client round-tripping the
+    # response must not 422 on the new nested block.
+    resp = ChatCompletionResponse(
+        id="chatcmpl-x", created=1, model="vaayu",
+        choices=[Choice(index=0,
+                        message=ResponseMessage(role="assistant", content="hello"),
+                        finish_reason="stop")],
+        usage=Usage(prompt_tokens=3, completion_tokens=2, total_tokens=5,
+                    prompt_tokens_details=PromptTokensDetails(cached_tokens=2)))
+    again = ChatCompletionResponse(**resp.model_dump(exclude_none=True))
+    assert again.usage.prompt_tokens_details.cached_tokens == 2

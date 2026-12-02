@@ -266,3 +266,87 @@ def test_greedy_generation_is_reproducible(client):
 
     assert results[0] == results[1], (
         f"greedy generation is not reproducible: {results[0]!r} vs {results[1]!r}")
+
+
+def _chat_body(session, messages):
+    return {"model": "vaayu-dense-gate", "session_id": session, "stream": False,
+            "messages": messages, "max_tokens": GREEDY_TOKENS, "temperature": 0.0}
+
+
+def test_a_dense_prefix_hit_reports_cached_tokens(client):
+    """D4 (CACHED-TOKENS): `usage.prompt_tokens_details.cached_tokens` must be
+    real on DENSE.
+
+    Dense runs prompt lookup (`use_prompt_lookup=auto` -> True), so generate() is
+    never entered and the prefix MISS/HIT line was never printed here
+    (`prefix-cache-dense-reach`; two bugs fixed in `1454ac6`). A HIT that reports
+    0 cached tokens is that reach-bug class, not a cosmetic gap. The fixture's
+    auto_prefix_match=False is what makes turn 1 a true miss.
+    """
+    engine = client.app.state.engine
+    session = "dense-gate-cached-tokens"
+
+    r1 = client.post("/v1/chat/completions", json=_chat_body(
+        session, [{"role": "user", "content": PROMPT}]))
+    assert r1.status_code == 200, r1.text[:300]
+    u1 = r1.json()["usage"]
+    reply = r1.json()["choices"][0]["message"].get("content") or ""
+
+    # Turn 2 CONTAINS turn 1's prompt as a prefix, so the pool has something to
+    # match. Premise asserted below off the engine's own counter.
+    hits_before = engine._prefix_hits()
+    r2 = client.post("/v1/chat/completions", json=_chat_body(session, [
+        {"role": "user", "content": PROMPT},
+        {"role": "assistant", "content": reply},
+        {"role": "user", "content": "Now add a docstring."}]))
+    assert r2.status_code == 200, r2.text[:300]
+    u2 = r2.json()["usage"]
+    print(f"\n[dense-gate] cached_tokens: turn1={u1} turn2={u2}")
+
+    # Premise: turn 2 actually hit. Without this the assertion below is vacuous.
+    assert engine._prefix_hits() > hits_before, "turn 2 did not hit the prefix cache"
+
+    assert u2["prompt_tokens_details"]["cached_tokens"] > 0, (
+        "a dense prefix HIT reported no cached tokens -- the prompt-lookup "
+        "reach bug class (prefix-cache-dense-reach)")
+    # Never more cached positions than the prompt has, and at least one ran.
+    assert u2["prompt_tokens_details"]["cached_tokens"] <= u2["prompt_tokens"] - 1
+    # Cold turn: the pool holds nothing for this session and auto-borrow is off
+    # (the fixture), so the count is exactly 0 -- this asserts the true-miss
+    # premise of turn 1. The block must still be PRESENT: a zero is a real
+    # measurement (a cold miss) and must reach the client, not be dropped as if
+    # the server never sent it. A missing block raises KeyError here.
+    assert u1["prompt_tokens_details"]["cached_tokens"] == 0
+
+
+def test_an_exact_replay_reports_the_clamped_cached_tokens(client):
+    """D4 (CACHED-TOKENS): on a FULL match, cached_tokens is prompt_tokens - 1.
+
+    This is the only on-device proof that the reported count is the CLAMPED
+    adopted length rather than the raw `matched_tokens` counter. On an exact
+    replay the pool matches the whole stored entry, so the raw counter diff
+    equals the prompt length; `_adopt_prefix_hit` (vaayu_base.py:7505-7507)
+    always leaves one position to run, so the true number of cached positions is
+    one lower. Shipping the raw value would tell a client that zero prompt
+    positions were prefilled, which is never true. The partial-match test above
+    cannot see this: there the clamp never engages and raw == clamped.
+    """
+    engine = client.app.state.engine
+    session = "dense-gate-exact-replay"
+    body = _chat_body(session, [{"role": "user", "content": PROMPT}])
+
+    r1 = client.post("/v1/chat/completions", json=body)
+    assert r1.status_code == 200, r1.text[:300]
+
+    hits_before = engine._prefix_hits()
+    r2 = client.post("/v1/chat/completions", json=body)
+    assert r2.status_code == 200, r2.text[:300]
+    u2 = r2.json()["usage"]
+    print(f"\n[dense-gate] exact replay: turn1={r1.json()['usage']} turn2={u2}")
+
+    # Premise: the replay hit; otherwise the equality below could pass vacuously.
+    assert engine._prefix_hits() > hits_before, "the replay did not hit the prefix cache"
+
+    assert u2["prompt_tokens_details"]["cached_tokens"] == u2["prompt_tokens"] - 1, (
+        "a full-match replay must report prompt_tokens - 1 cached tokens (the "
+        "clamp), got the raw counter or an under-count")

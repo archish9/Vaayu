@@ -30,16 +30,16 @@ source on both sides. `subagents/build.py` and `loop/engine.py` line numbers in 
 | **D1** | HOST-RAM-CEILING — unpin the parked prefix pool, ship a safe default (+ drop the `DEFAULT_STREAM=False` override) | `2026-11-25-D1-host-ram-ceiling-design.md` | **row CLOSED and removed** — full text in `todo-backlog.md`, "ARCHIVE — rows closed 2026-12-02"; the one live survivor is `[ ] PINNED-PARK-BYTES` below | **DONE 2026-12-02, handoff §20.** Park unpinned (`cbb1bf4`); default measured safe (10/10 at 32 k, 28/28 rows at 16 k, `shmem` flat, zero kills). Cost PRICED and ACCEPTED by the user: HIT TTFT +1.00 %, HIT turn latency +5.25 % (~0.80 s, all in the park). 5 % trigger did not fire on TTFT — **staging ring NOT built, not wanted** |
 | **D2** | COLD-FIRST-LONG-PREFILL-OOM — a cold boot's first long request CUDA-OOMs | `2026-11-25-D2-cold-first-long-prefill-oom-design.md` | **row CLOSED and removed** — full text in `todo-backlog.md`, "ARCHIVE — rows closed 2026-11-27" | **DONE 2026-11-27 — R1 RELEASED, handoff §19.** Cold long first request serves up to 27,800 tok measured (not a ceiling); its open items went to the archive with the row |
 | **D3** | SIGNAL-STOP-IGNORED — the orphaned request and the signals it swallows | `2026-11-25-D3-signal-stop-and-orphan-hang-design.md` | `[bug] SIGNAL-STOP-IGNORED` | run AFTER D1 (memory confound) |
-| **D4** | `usage.prompt_tokens_details.cached_tokens` on both response paths | `2026-11-25-D4-cached-tokens-usage-design.md` | `[ ] CACHED-TOKENS` | none |
+| **D4** | `usage.prompt_tokens_details.cached_tokens` on both response paths | `2026-11-25-D4-cached-tokens-usage-design.md` | `[x] CACHED-TOKENS` (closed, row below is a one-line verdict) | none; **DONE 2026-12-02, handoff §21** |
 | **D5** | advertise the derived SAFE window, so Rudra clamps to a number that cannot go stale | `2026-11-25-D5-safe-window-advert-design.md` | `[ ] SAFE-WINDOW-ADVERT` | **needs D1 + D2's numbers** |
 | **D6** | `ttft_s: null` on non-streaming rows drops them out of every prefill fit | `2026-11-25-D6-ttft-nonstreaming-design.md` | `[bug] RUDRA-RUN-TELEMETRY` 1st bullet | must precede D7 |
 | **D7** | verify the raised ceiling on a real Rudra run — **MEASURE ONLY, no engine code** | `2026-11-25-D7-verify-ceiling-design.md` | `[~] RUDRA-CTX-COMPACTION` 3rd task | **BLOCKED until Rudra ships R1** |
 | **D8** | elastic expert tier on MiniMax — INVESTIGATION, real chance of refutation | `2026-11-25-D8-elastic-tier-minimax-design.md` | `[ ] ELASTIC-TIER-MINIMAX` | none; gates nothing |
 
-**WHERE THE THREAD IS, 2026-12-02: D1 and D2 are both CLOSED. The next feature is D4 (`CACHED-TOKENS`).**
+**WHERE THE THREAD IS, 2026-12-02: D1, D2 and D4 are CLOSED. The next feature is D5 (`SAFE-WINDOW-ADVERT`).**
 
 **Joint order agreed with Rudra** (handoff §11.7, amended by §16.3). **Vaayu:** ~~D1~~ → ~~D2~~ (which released
-R1) → **D4 (next)** → D5 → D7 → D8, with D3 and D6 slotted where they fit. **Rudra:** **R6** (`max_tokens` on every request) and
+R1) → ~~D4~~ → **D5 (next)** → D7 → D8, with D3 and D6 slotted where they fit. **Rudra:** **R6** (`max_tokens` on every request) and
 **R2** (cap the compaction summary at ~250 tokens) are clear to go now and depend on nothing of Vaayu's; **R1**
 (derive the compaction trigger from the advertised window instead of a hand-written `context_tokens`) is **HELD
 by agreement** until Vaayu reports that a cold long first request is safe; **R5** then **R3** come last, with
@@ -478,65 +478,7 @@ Nothing to build — this is a bookkeeping item. Re-open condition: n/a, it is l
 
 Evidence: `docs/superpowers/specs/2026-12-02-D1-task4-hit-restore-RESULTS.md` (gitignored; this row is the durable copy). Raw artifacts: `.superpowers/sdd/2026-12-02-D1-task4-abba/`.
 
-## [ ] CACHED-TOKENS — put `usage.prompt_tokens_details.cached_tokens` on the wire, so Rudra can measure its own prefix reuse from its own logs
-
-**READ BEFORE STARTING — pre-gathered 2026-12-02 on D1's close, so this row starts cold without reading that
-session. Two pointers in the build doc are STALE; the rest is verified box state.**
-1. **The build doc's Task 8 says "a HANDOFF §17 line". WRONG SECTION — the file is at §20.**
-   `HANDOFF-RUDRA-CONTEXT-2026-11-24.md` has grown to §20 (D1's close, 2026-12-02). §17 has been superseded
-   twice (§19 released R1; §20 closed D1). Writing into §17 buries the note mid-document under two
-   supersessions. **Append a new section.** Same stale-pointer class as D1's own Task 7, which told whoever ran
-   it to write "R1 remains held on D2" — also false by then. Check the file's last section number first.
-2. **The MISS fixture needs a FRESH BOOT.** A named-session miss falls back to the best available prefix
-   (`cold-request-and-causal-leak-traps`), so two requests in a row are NOT two cold requests and
-   `cached_tokens ≈ 0` will not reproduce. Task 4's own block showed this: turn-1 rows read
-   `prefix_match_tokens` 39-40 (the shared chat-template header), not 0 — and twice read 0 only because pool
-   eviction had reached the header. So a "MISS" can legitimately carry a few dozen matched tokens; assert on
-   the engine's own `prefix_match_tokens`, not on an exact 0.
-3. **Suite floor, reconciled 2026-12-02: `4575 collected` = 4483 passed + 92 skipped.** No engine code has
-   changed since, so Task 1 re-establishes rather than re-discovers it.
-4. **Box state, verified 2026-12-02.** `vaayu/server/config_local.py` md5 `caae6ccf7fd13745458e96b3e3909b79`
-   (`MAX_SEQ_LEN=32768`, `PREFIX_COMPRESS=9`) — treat it as sacred, back it up and restore byte-identically if
-   you touch it. On disk: MiniMax-M2.7 EXL3 135 G, Llama-3.3-70B EXL3 39 G, Llama-3.2-1B 12 G,
-   Qwen3.6-35B-A3B EXL3 52 G. **Task 6's dense check is cheap** — Llama-3.2-1B runs in seconds.
-5. **Not a regression, do not chase it:** since D1 closed, a prefix-HIT turn's WALL time is ~0.80 s longer than
-   the pre-unpin figures (pageable park D2H; HIT TTFT is unaffected at +1.00 %). The user ACCEPTED that cost
-   2026-12-02. If a D4 fixture's HIT turn looks slow against an older number, this is why.
-
-**BUILD DOC (self-contained, build it cold):** `docs/superpowers/specs/2026-11-25-D4-cached-tokens-usage-design.md` — **D4 of 8.** Filed 2026-11-25 from `HANDOFF-RUDRA-CONTEXT-2026-11-24.md` §8/Q8-3 (Rudra's ask) → §11.4 (Vaayu's acceptance and the key choice) → §11.6 (promoted above the elastic tier) → §11.9/Q13 (Rudra verified it) → §12.4.
-
-**Why.** **42 % of every prompt position Rudra sent was a re-prefill** — 113,911 of 269,083 in the 78-min run.
-Vaayu can see that; Rudra cannot, and Rudra's standing rule is that a diagnostic number living only on the other
-machine does not exist. Both sides spent two rounds arguing about prefix misses from one side's logs.
-
-**DECIDED: the STANDARD OpenAI key, not a custom pair.** `usage.prompt_tokens_details.cached_tokens`.
-`langchain_openai` **1.4.2** already maps it to `usage_metadata.input_token_details.cache_read` on BOTH paths
-(`chat_models/base.py:4168` non-streaming, `:4222` streaming, documented `:3442`) — Rudra verified it in their
-installed tree: **zero parsing on their side**. `new_positions = prompt_tokens − cached_tokens`, so no second
-field. **R3-compatible**: it measures prefill reuse regardless of who writes the compaction summary or whether
-one exists, so it is not wasted if Rudra stops asking Vaayu for summaries.
-
-**THE DESIGN RISK, in one line.** The value Vaayu already computes (`engine.py:458`,
-`self._prefix_matched() - matched_before`) comes from **process-wide counters** — correct per-request only
-because the server serves one request at a time (`slot()` under `self._lock`, `MAX_BATCH_SIZE=1`). Under N>1 it
-is a **batch-wide** number. Ship the field AND state that limit in a code comment, `vaayu/server/README.md` and
-this row — a plausible-looking wrong number at N>1 is exactly `WIRE-BATCHED-ZERO`'s false-healthy-zeros mistake.
-
-**Sites:** `GenerationResult` at `engine.py:98-105`; its three producers `engine.py:729`, `:940`, `:1212-1213`;
-`class Usage` at `server/schemas.py:180`; the two response builders `server/app.py:967` (non-streaming) and
-`:1392` (streaming, **guarded by `req.stream_options.include_usage` at `:1390`** — Rudra sets `stream_usage=True`
-so they get it; a client that does not ask gets no usage block, which is OpenAI-correct, do not "fix" it).
-
-**Verify on DENSE too**, not just MiniMax: the dense path goes through speculative decoding
-(`use_prompt_lookup=auto → True`), so `generate()` is never entered and prefix MISS/HIT was never printed there
-(`prefix-cache-dense-reach`; both found bugs fixed `1454ac6`). A dense HIT reporting 0 is that reach bug class.
-
-**§8:** no knob (standard wire field, always on). Must be plumbed through both builders — grep both.
-**Stop rules:** reporting only, output ids must not move (`tests/test_prefix_hit_bitwise_gate.py` is the bar); do
-NOT build a token-count endpoint (both sides declined it — a round trip is 16.4 s of fixed cost before a single
-position, so Rudra keeps the estimate local); do NOT add a custom `prefix_match`/`new_positions` pair.
-**Fixtures from the measured run:** the three compaction requests had `prefix_match_tokens = 7` against prompts
-of 11,750 / 10,123 / 7,465; the clean live run had 3,249/4,631 then 4,627/4,839 then 4,835/4,993.
+## [x] CACHED-TOKENS — Closed 2026-12-02. Standard OpenAI field `usage.prompt_tokens_details.cached_tokens` is on the wire on BOTH response paths: `cached_tokens = max(0, min(matched_after - matched_before, prompt_tokens - 1))` (`engine.py:162`, `cached_prompt_tokens`). The `- 1` is load-bearing (`_adopt_prefix_hit`, `vaayu_base.py:7505-7507` always re-runs the last prompt token), so the wire value EQUALS `requests.jsonl` `prefix_match_tokens` on a partial match and is exactly 1 LOWER on a full match. MiniMax-M2.7 EXL3 on device: non-streaming MISS 0/4001, HIT 3997/4034; streaming MISS 23/4001 (shared template header), HIT 3997/4034; `prefix_match_tokens` 0, 3997, 23, 3997 all EQUAL the wire value; `prompt_tokens - cached_tokens` = 4001, 37, 3978, 37 matches the engine's logged new-position counts; `test_prefix_hit_bitwise_gate.py` 3 passed (ids unmoved). DENSE (`test_dense_gate.py` 8 passed on Llama-3.2-1B 7.14 s and Llama-3.3-70B-exl3 170.58 s): exact replay = FULL match, prompt 50 / cached 49 on both (clamp proven on device), cold turn cached 0 with the block PRESENT, partial HIT 57/74 (1B) and 58/74 (70B); a dense HIT does not report 0, so no `prefix-cache-dense-reach` bug. **CLAUDE.md §8:** (1) NO KNOB, standard wire field, always on; (2) plumbed through both builders (`app.py:981` non-streaming, `:1407` streaming, which needs `stream_options.include_usage`, and Rudra sends `stream_usage=True`); (3) reachable at N=1, the server's only mode (`MAX_BATCH_SIZE=1`); (4) NOT reachable at N>1: the counter is process-wide, so the batched producer reports nothing and the block is ABSENT rather than wrong; unblock = per-stream prefix counters, which do not exist. A real cold `cached_tokens: 0` IS sent. Rudra: `new_positions = prompt_tokens - cached_tokens`, `langchain_openai` 1.4.2 maps it to `usage_metadata.input_token_details.cache_read` (zero parsing); handoff §21. Unblocks R5 then R3 evidence (42 % of prompt positions in the 78-min run were re-prefill, 113,911 of 269,083). No token-count endpoint, no `new_positions` field (both sides declined). Full text: `todo-backlog.md`, "ARCHIVE — rows closed 2026-12-02".
 
 ## [ ] SAFE-WINDOW-ADVERT — advertise the DERIVED safe window, so Rudra clamps to a number that cannot go stale
 
