@@ -199,6 +199,8 @@ width-2 reserve can be tighter.
 field**, derived per GET so it cannot go stale: `/v1/models` →
 `data[0].safe_prefix_chain.tokens`, `/health` → `safe_prefix_chain.tokens`.
 
+Illustrative sample (invented budget; not a measurement for any model):
+
 ```json
 {"tokens": 6071, "binding_constraint": "prefix_pool_capacity",
  "derived_from": {"max_seq_len": 8192, "prefix_sessions": 3,
@@ -209,7 +211,10 @@ field**, derived per GET so it cannot go stale: `/v1/models` →
 (Illustrative values, not a measurement.) **The unit is the length of ONE pooled chain,
 not a window**: the client applies its own trigger fraction. `tokens` = `pool budget
 (free RAM at load - host reserve) / PREFIX_SESSIONS / packed bytes per token`, capped at
-`max_seq_len`; the budget follows free RAM, so it moves per boot — read the field, do not
+`max_seq_len`; the packed bytes per token start analytic and switch to the pool's
+measured value once an entry exists, **only on a compressed pool** (`ratio_source`:
+`analytic` / `measured`, or `analytic_unpacked` when the packing ratio could not be
+computed and 1.0, the uncompressed worst case, is used); the budget follows free RAM, so it moves per boot — read the field, do not
 copy a number. **Nothing is refused above it**; it is advice, and `max_seq_len` is
 unchanged. No knob: derived, like `max_seq_len`'s own advertisement.
 

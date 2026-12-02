@@ -105,6 +105,8 @@ and ~98 s time-to-first-token:
 }
 ```
 
+**The JSON sample above is illustrative: its per-token cost and ratio are not a result for your model, and its budget is invented.**
+
 `safe_prefix_chain` (`/health` → `safe_prefix_chain.tokens`, `/v1/models` →
 `data[0].safe_prefix_chain.tokens`; the figures in the sample above are
 illustrative, not a measurement) answers a different question from `max_seq_len`.
@@ -119,7 +121,10 @@ capped at `max_seq_len`, where the pool budget is *free RAM at load − the host
 reserve*. **The budget follows free RAM, so the number moves from boot to boot**
 — read the advertised field, do not copy a figure from a document. The packed
 bytes per token start from an analytic estimate and switch to the pool's measured
-value once an entry exists (`ratio_source`: `analytic` → `measured`). It is
+value once an entry exists, **but only on a compressed pool** (`compress_bits` set;
+`ratio_source`: `analytic` → `measured`). If the packing ratio cannot be computed
+it falls back to 1.0 (uncompressed, the worst case) and `ratio_source` reads
+`analytic_unpacked`. It is
 recomputed on every GET, so it cannot go stale. **There is no knob**: it is derived,
 exactly like `max_seq_len`'s own advertisement.
 
@@ -1000,10 +1005,6 @@ non-recurrent checkpoints is a separate, unmeasured question.
 ### 6.4 Context is the binding constraint, not speed
 
 Check `/v1/models` at startup and budget against the real number:
-(for a context you will re-send turn after turn, budget against
-`data[0].safe_prefix_chain.tokens` instead — it is the length that can be served
-repeatedly with the prefix pool shared across sessions, and it can be below
-`max_seq_len`; see §2)
 
 | checkpoint | derived `max_seq_len` (sdpa) |
 |---|---|
@@ -1012,6 +1013,11 @@ repeatedly with the prefix pool shared across sessions, and it can be below
 | a large (70B) dense model | 8192 |
 | a small dense model | 90639 |
 | a hybrid (linear-attention) MoE | 65536 (flash) |
+
+(for a context you will re-send turn after turn, budget against
+`data[0].safe_prefix_chain.tokens` instead — it is the length that can be served
+repeatedly with the prefix pool shared across sessions, and it can be below
+`max_seq_len`; see §2)
 
 8192 is **tight** for a tool-using agent: system prompt plus a few MCP tool schemas can
 be 1.5–3k before any code is read. Keep tool schemas terse, and read files in slices.

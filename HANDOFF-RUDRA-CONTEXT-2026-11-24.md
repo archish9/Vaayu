@@ -2050,7 +2050,7 @@ MiniMax-M2.7 EXL3, one boot, 2026-12-02. **The derivation is the point, not the 
 field instead of copying a constant.
 
 Live inputs the server reported: `pool_budget_bytes` 11,286,630,400 (log: `cross-turn prefix cache ENABLED: 11.29 GB
-budget (free RAM 15.04 GB - 3.76 GB reserve)`), `pooled_kv_bytes_per_token` 253,952.0, `prefix_sessions` 3,
+budget (free RAM 15.04 GB - 3.76 GB reserve)` — the code constant is 3.5 GiB, which the log prints as 3.76 GB because it divides by 1e9), `pooled_kv_bytes_per_token` 253,952.0, `prefix_sessions` 3,
 `compress_bits` 9, `max_seq_len` 32,768. Result:
 
 | | pool empty | one entry pooled |
@@ -2058,7 +2058,7 @@ budget (free RAM 15.04 GB - 3.76 GB reserve)`), `pooled_kv_bytes_per_token` 253,
 | `tokens` | 24,468 | **24,476** |
 | `binding_constraint` | `prefix_pool_capacity` | `prefix_pool_capacity` |
 | `packing_ratio` | 0.60546875 | 0.6052707194333996 |
-| `ratio_source` | `analytic` | `measured` |
+| `ratio_source` | `analytic` | `measured` (only on a compressed pool; a third value, `analytic_unpacked`, means the ratio could not be computed and 1.0, the worst case, was used) |
 
 The analytic and measured ratios agree to 0.033 %; `tokens` moved by only 8 across the flip. No `prefix pool over
 capacity` warning, no `VramPlanError`. **One sample, one boot; the measured ratio comes from a single 3,002-token
@@ -2072,14 +2072,20 @@ does not mean your constant is badly wrong. **Recommendation:** read `safe_prefi
 own fraction to it, and keep the interim as a fallback for when `binding_constraint` is `pooled_kv_cost_unknown` or
 `underived`, or the field is absent (older server). Re-read it per boot (the budget moves), not once per deployment.
 
-### 22.5 The earlier ~27,800-token estimate did not hold
+### 22.5 The earlier ~27,800-token pool estimate did not hold, and it has nothing to do with §19.1's clamp
 
-An earlier estimate put the figure near 27,800 tokens (the number §19.7 clamps a cold first request to). The run never
-read the figure that estimate assumed, so we claim only consistency, not cause: 27,800 tokens implies a pool budget of
-~12.8 GB, and the live budget was 11.29 GB. **The estimate did not hold; the measurement wins.** Clamp to the advertised
-figure, not to prose in this file (as §20.4 already said).
+Two different quantities share the number 27,800. **§19.1's 27,800-token cold-first-request clamp** is a measured
+VRAM / cold-start limit from D2, and **it is unchanged and independent of this field: apply the LOWER of the two.** On
+this boot the pool (24,476) binds first, but with a larger pool budget (more free RAM at load) the advertised chain can
+exceed 27,800 — up to the 32,768 window — and then the cold clamp is the binding limit on a first request. Do not treat
+`safe_prefix_chain.tokens` above 27,800 as licence to send a longer cold first request.
 
-### 22.6 Consequence on your side: one number, four consumers (CHECK BEFORE RELYING)
+The other ~27,800 was an earlier **pool-capacity** estimate that coincidentally matched the clamp's number; nothing here
+bears on the clamp. We claim only consistency, not cause: 27,800 tokens would imply a pool budget of ~12.8 GB, the assumed
+budget was not read from the run, and the live budget was 11.29 GB. **That pool estimate did not hold; the measurement wins.**
+Clamp to the advertised figure and to §19.1's number, not to prose in this file (as §20.4 already said).
+
+### 22.6 Consequence on your side: one number, several consumers (CHECK BEFORE RELYING)
 
 As read in your tree at commit `cba6fff` on **2026-11-25 — NOT re-checked since, and your tree is not on this box**, so
 treat this as a dated verification, not a current fact: `cfg.model_for(role).context_tokens` (`context/budget.py:73`,
