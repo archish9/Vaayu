@@ -865,8 +865,8 @@ Do not try to "optimise" by trimming or summarising history mid-conversation —
 breaks the prefix and forces a full prefill. If you must trim, trim from the **end**,
 never the beginning.
 
-You can see whether the prefix held without asking the server: every response's
-`usage` carries `prompt_tokens_details.cached_tokens`, how many prompt positions
+You can see whether the prefix held without asking the server: every response that carries
+`usage` has `prompt_tokens_details.cached_tokens`, how many prompt positions
 the prefix cache served for THIS request. `prompt_tokens - cached_tokens` is what
 was actually prefilled. A turn that sends 7,517 tokens and reads `cached_tokens:
 44` has lost its prefix (a changed system prompt, a re-ordered file), whatever the

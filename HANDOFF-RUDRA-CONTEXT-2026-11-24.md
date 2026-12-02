@@ -1999,7 +1999,7 @@ partial match it EQUALS Vaayu's `requests.jsonl` `prefix_match_tokens`. A real c
 
 **Measured on device (MiniMax-M2.7 EXL3).** Non-streaming MISS 0 of 4001, HIT 3997 of 4034; streaming MISS 23 of
 4001, HIT 3997 of 4034. All four equal `prefix_match_tokens` in Vaayu's log. Dense (Llama-3.2-1B and
-Llama-3.3-70B-exl3): exact replay 49 of 50 (the full-match case), cold 0, partial HIT 57/74 and 58/74.
+Llama-3.3-70B-exl3): exact replay 49 of 50 (the full-match case), cold 0, partial HIT 57/74 and 58/74 (that one-token split is checkpoint-dependent, since the two models write different replies and so different turn-2 prompts; it carries no meaning, do not look for a cause).
 
 **N>1 caveat.** The counter underneath is process-wide, so under batching it belongs to no single stream. The
 `prompt_tokens_details` block is then ABSENT, not wrong; treat a missing block as "unknown", not 0. This server runs
