@@ -232,6 +232,16 @@ from (`max(3 × SSE_KEEPALIVE_S, 45 s)`). Full field list, time origins and the
 carries `prefix_match_tokens` beside `prompt_tokens` — a turn that matched 44 of
 7,517 tokens is paying nearly a full prefill and still logs `prefix_hit=True`.
 
+The client-side half of the same point is on the wire:
+`usage.prompt_tokens_details.cached_tokens` (non-streaming, and streaming when the
+request sends `stream_options.include_usage`). It is **always on, no knob**. It is
+`prefix_match_tokens` on a partial match and exactly 1 lower on a full match (the
+engine always re-runs the last prompt token, `vaayu_base.py:7507`), so
+`prompt_tokens - cached_tokens` is the number of positions actually prefilled.
+**Under N>1 batching it is absent** (the block is omitted, not zeroed): the
+prefix-cache counter is process-wide, so the figure belongs to no single stream.
+At `MAX_BATCH_SIZE=1` it is always present; a genuine cold turn sends `0`.
+
 At boot, `[Vaayu] WARNING: N persistent buffer(s) have no tensor in this checkpoint` means the
 checkpoint dropped part of the model — MiniMax-M2.7's EXL3 build ships no MoE routing bias, so it
 routes with zeros. There is no knob: fetch the missing tensors with

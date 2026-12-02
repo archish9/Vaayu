@@ -1981,3 +1981,30 @@ which superseded it. Ignore it.) Keep clamping to advertised figures (D5), not t
   A/B of `cbb1bf4` established it costs no VRAM either.
 
 **Nothing in §20 asks Rudra for a config change.**
+
+## 21. D4 is CLOSED (2026-12-02). `usage.prompt_tokens_details.cached_tokens` is LIVE on both response paths. This unblocks evidence for R5, then R3.
+
+**What you get.** `usage.prompt_tokens_details.cached_tokens` (an int) on every non-streaming response, and on the
+final chunk of a streaming one. `new_positions = prompt_tokens - cached_tokens`. There is no second field and no
+token-count endpoint (both sides declined it).
+
+**You parse nothing.** `langchain_openai` 1.4.2 maps it to `usage_metadata.input_token_details.cache_read` on both
+paths (`chat_models/base.py:4168` non-streaming, `:4222` streaming). Streaming needs `stream_options.include_usage`,
+which your `stream_usage=True` (`llm/providers.py:202`) already sends. No config change on your side.
+
+**The 1-token offset.** On a FULL prefix match the value is `prompt_tokens - 1`, never `prompt_tokens`: the engine
+always re-runs the last prompt token, so reporting the raw counter would claim zero positions were prefilled. On a
+partial match it EQUALS Vaayu's `requests.jsonl` `prefix_match_tokens`. A real cold turn sends `0`, or a few dozen
+(the shared chat-template header; a streaming MiniMax miss read 23).
+
+**Measured on device (MiniMax-M2.7 EXL3).** Non-streaming MISS 0 of 4001, HIT 3997 of 4034; streaming MISS 23 of
+4001, HIT 3997 of 4034. All four equal `prefix_match_tokens` in Vaayu's log. Dense (Llama-3.2-1B and
+Llama-3.3-70B-exl3): exact replay 49 of 50 (the full-match case), cold 0, partial HIT 57/74 and 58/74.
+
+**N>1 caveat.** The counter underneath is process-wide, so under batching it belongs to no single stream. The
+`prompt_tokens_details` block is then ABSENT, not wrong; treat a missing block as "unknown", not 0. This server runs
+`MAX_BATCH_SIZE=1`, where it is always present. Per-stream prefix counters would unblock N>1; they do not exist.
+
+**Why it matters.** 42 % of the prompt positions in the 78-minute run were a re-prefill (113,911 of 269,083). You can
+now see that from your own logs. This is the evidence R5 and then R3 were waiting on. **One change per measured run.**
+Nothing in §21 asks you for a config change.
