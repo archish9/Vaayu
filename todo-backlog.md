@@ -20,6 +20,489 @@ it to `todo.md`.
 
 ---
 
+## ARCHIVE — rows closed 2026-12-02 (moved from `todo.md`)
+
+### Done sub-items removed from live rows 2026-12-02 (at the USER's request)
+
+**The USER asked for the done tasks to be cleared out of `todo.md` on 2026-12-02. Completed sub-items of rows that are still IN PROGRESS were archived here rather than deleted, because `todo.md` and this file are the only durable record (CLAUDE.md §7 — `docs/` is gitignored). Two `[x]` items were NOT removed and are still in `todo.md`, rewritten as plain notes because they are not finished work: RUDRA-CTX-COMPACTION's `S_max` measurement, which that row's whole premise rests on, and SVC-REGRESSION's `OOMD-KILL`-unblocking note, which carries the live next action plus the USER's standing 2026-11-02 rejection of "serve a smaller model".**
+
+#### From `[~] SVC-REGRESSION` — Bug 1, and the two sub-fixes nested under it
+
+- [x] **Bug 1 — GPU-not-exclusive crash-restart LOOP — FIXED and VERIFIED ON-DEVICE 2026-11-02 (both arms).**
+  Results: `docs/2026-11-02-SVC-REGRESSION-bug1-exclusive-gpu-wait-RESULTS.md`.
+  **On-device (unit reinstalled clean, 41 lines, `systemd-analyze verify` silent):** **Arm A** — 1.5 GiB holder
+  (pid 304923), `systemctl start` ⇒ `the GPU is not exclusive yet -- waiting up to 120s`, held ~63 s, holder killed
+  ⇒ `the GPU is exclusive now -- loading` ⇒ `loaded in 17.6s`, Uvicorn on 9999. Pre-fix this exited instantly and
+  respawned forever. **Arm B** — holder left in place: started 14:07:52, refused 14:09:57 (**125 s** = 120 s wait +
+  ~5 s import), exit-3 count 2547 → **2548 exactly**, `Scheduled restart` count **0**, unit `failed` with
+  `NRestarts=0 ExecMainStatus=3`. The refusal named the holder + its `kill` line, and listed rustdesk (0.14 GiB) as
+  below-threshold NON-blocking ⇒ the B11 narrowing verified on device as well.
+  Root cause re-measured here, not inherited: **2547** `status=3` exits, max restart counter **1404**, only **8**
+  successful startups, Nov 01 11:56:50 → Nov 02 11:32:59 ⇒ ~6.5 h endpoint-down. `_check_gpu_is_exclusive`
+  (`app.py`) gave a *permanent* verdict to a *transient* condition (the holder was a prior Vaayu still releasing)
+  and `Restart=always`+`RestartSec=5` turned it into a ~9 s respawn loop. Explains report Surfaces B (0 bytes) +
+  C (instant 502) — Vaayu was simply DOWN. **Built:** (1a) `_wait_for_exclusive_gpu` polls `gpu_audit.audit()`
+  every 2 s, prints on entry + on clear, refuses only on expiry with a FRESH report; (1b) knob
+  `EXCLUSIVE_GPU_WAIT_S=120` in `config.py` + `ServerConfig.exclusive_gpu_wait_s` + `__main__.py` + `server/README.md`
+  (0 = old refuse-immediately contract; 120 < `TimeoutStartSec=600`); (1c) `RestartPreventExitStatus=3` in
+  `scripts/install-vaayu-service.sh` — **`Restart=always` KEPT**, only exit 3 carved out. 1d (guard above
+  `new_run_dir`) deliberately NOT bundled. **Evidence:** `tests/test_exclusive_gpu_wait.py` 7/7 (RED→GREEN, audit +
+  `time.sleep` monkeypatched) + `test_exclusive_gpu_wait_s_reaches_the_server_config` (§8 plumbing, real `main()`);
+  affected suites 152 passed; full suite **`1 failed, 4131 passed, 92 skipped`** (389 s, FOREGROUND) — the 1 failure
+  is the pre-existing `config_local MAX_BATCH_SIZE=3` artifact, PROVEN (`config.py:195`=1, `config_local.py:12`=3).
+  No Rust (§9: no PyPI). **KEEP the guard** — warn-and-load costs up to 13× token rate. **Left:**
+  `sudo bash scripts/install-vaayu-service.sh --headless` (rewrites unit, no start/enable), then the on-device
+  repro — hold VRAM with a hand-started Vaayu, `systemctl start vaayu` ⇒ expect ONE wait then at most ONE exit into
+  `failed`, never a loop. **COMMITTED `4ec9c01`** + ledger `ced6990` + installer fix `b1d9ef8`, all on `main`.
+  - [x] **the installer executed its own unit comments — FIXED `b1d9ef8`, same day.** The unit is written by an
+    UNQUOTED heredoc (it must expand `$RUN_USER`/`$REPO_DIR`/`$HIGH_GB`), so backticks in `4ec9c01`'s
+    `RestartPreventExitStatus` comment RAN: `line 72: failed: command not found`, and `systemctl status`'s output —
+    260 lines of the box's process tree — was written into the unit (34 → **296 lines**). It failed QUIETLY: systemd
+    logs `Missing '=', ignoring line` and all 20 real directives still took effect. Fix = double quotes, plus
+    `test_the_installed_unit_body_has_no_shell_substitutions` (no backtick, no `$(` in the heredoc body). Re-render:
+    41 lines, 20 directives. **Anyone who installed between `4ec9c01` and `b1d9ef8` must re-run the installer.**
+  - [x] **the wait message did not reach the operator LIVE — FIXED `a1fc96a`.** Root cause is NOT "a missing flush"
+    loosely: `capture_stdio` replaces **fd 1 with a pipe** (`logs.py:400-404` `dup2`), and Python **block-buffers**
+    stdout when it is not a tty — so the guard printed, slept 63 s, and the bytes left the process only once the
+    load's own output filled the 8 KB buffer. Hence two identical LATE timestamps and a silent `journalctl -f`
+    during the pause: the text was never late to be WRITTEN, only late to LEAVE. A milder form of the invisibility
+    Bug 1 was about. Fix = `flush=True` on the three time-sensitive prints (wait entry, wait cleared, refusal — the
+    last also for ordering, since uvicorn prints a traceback right behind it). **Evidence:**
+    `test_the_wait_message_is_flushed_before_the_wait_begins` records write/flush/sleep ORDER through a fake stdout
+    and asserts a flush precedes the first sleep — the operator-visible property, not a keyword; RED beforehand as
+    `[write, sleep, sleep, write]`, no flush at all. `test_exclusive_gpu_wait.py` + `test_gpu_audit.py` = **36
+    passed**; full suite then confirmed green — see the floor below. §8: no
+    knob, reaches the operator on every boot that waits. The service running on 2026-11-02 predates it — the fix
+    lands on its next restart.
+  - [ ] **NOT fixed, deliberately its own item: every OTHER print on the load path is still block-buffered** through
+    the same pipe, so a whole cold load arrives in one burst (observed 2026-11-02: every `[Vaayu-MoE] patched…` line
+    stamped 14:01:42). The class fix is one line in `capture_stdio` — make the captured stdout line-buffered
+    (`reconfigure(line_buffering=True)` after the `dup2`) — but it touches ALL output, so it was not folded into a
+    three-line guard change. Cost of leaving it: an operator watching a ~2 min cold load sees nothing, then a wall
+    of text, and any future boot-time pause is invisible again. Needs its own before/after check on a real load
+    (and a thought about `\r` progress frames, which line buffering does not flush).
+
+---
+
+
+**CLOSED 2026-12-02: `[bug]` HOST-RAM-CEILING, root-caused 2026-11-24, fixed by option (i) and priced by
+Task 4's mirrored ABBA block on 2026-12-02. The user ACCEPTED the park cost the same day, which is what let
+it close. The one-line verdict with every headline number is in `todo.md`; everything below is the row as it
+stood at closure — its 8 tasks, both A/Bs, every correction it issued to its own earlier text, and the five
+minor items parked here with it (Task 5's three test-coverage gaps, Task 8's M8, and Task 8's
+"swallow the store failure AND announce it"). Re-open any of them by moving it back to `todo.md`.**
+
+---
+
+## [bug] HOST-RAM-CEILING — **ROOT-CAUSED 2026-11-24 by a mirrored A/B: UNCOMPRESSED pooled prefix entries are PINNED (shmem), so the pool is unreclaimable and walks the cgroup into a SIGKILL. `PREFIX_COMPRESS=9` moves it to ANON and survives.** Fix shape is now a code decision, not an investigation
+
+**BUILD DOC (self-contained, build it cold):** `docs/superpowers/specs/2026-11-25-D1-host-ram-ceiling-design.md` — **D1 of 8, START HERE.** Fix shape **DECIDED 2026-11-25**: option (i), unpin the park (`vaayu_base.py:2043` + `:2029`, the only two `pin_memory()` sites in the path), then MEASURE the prefix-HIT restore cost; the bounded pinned staging ring is a contingency with a >5 % trigger, not pre-built work. Option (iii) (budget the pool against the cap) rides along as a lower-priority second belt. Honest correction to this row's own text: (i) costs no OUTPUT BITS, but it does trade pinned H2D for pageable H2D on every HIT restore (~3.3 GiB at a 13,926-token chain) — unmeasured, hence measure-then-decide.
+
+**THE A/B (both arms: flash, `MAX_SEQ_LEN=32768`, `prefix_sessions=3`, GPU free 12.47 GiB at load,
+reserve 8.56 / pinning 4.22 / tier 3.28 — identical plans; same 4-request warm-up, then the same
+21,551-token distinct sessions; cgroup sampled at 1 Hz):**
+
+| arm | sessions served | peak `memory.current` | `shmem` | `anon` | PSI some avg10 | outcome |
+|---|---|---|---|---|---|---|
+| `PREFIX_COMPRESS=9` | **6** | 27.54 GB | **11.94 FLAT** | 3.39 -> 15.43 | **0.72** | survived, 2.5 GB margin, 1.42 GB swapped |
+| `PREFIX_COMPRESS=None` | **2** | **30.06 GB = `memory.max` exactly** | 11.94 -> **29.90** | 2.26 -> **0.02** | 0.00 until ~5 s before death, max 2.31 | **OOM-KILLED mid-request** (`Failed with result 'oom-kill'`); the client got `RemoteDisconnected` after 254 s |
+
+**The mechanism, read straight off the trajectory.** Uncompressed, the pool parks the live cache's
+PINNED host tensors, so `shmem` climbs 22.34 -> 23.22 -> 25.30 -> 26.95 -> 27.92 -> 28.60 -> 29.13 ->
+29.87 GB while **`anon` collapses 2.31 -> 1.96 -> 1.43 -> 0.89 -> 0.05 -> 0.02** — the kernel reclaims
+the process's OWN working memory because pinned pages cannot be reclaimed — then `memory.current` pins
+at the cap and the cgroup kills it. Compressed, the packed container is an ordinary anon tensor:
+`shmem` never moves, the pool is swappable, and the failure mode becomes slowdown instead of death.
+
+**This is the root cause of the two OOM kills Rudra hit on 2026-11-24** (06:39:43 and 08:13:35 UTC,
+matched to their 502s within 3-4 s): every Rudra run that day ran with `PREFIX_COMPRESS` OFF, since
+it was first set at 12:02 UTC.
+
+**CORRECTION to this row's earlier text:** it said "88 % of the cgroup is pinned — the expert arena
+PLUS the prefix pool". Half wrong. The arena is the 11.94 GB of `shmem`; the pool is pinned ONLY when
+uncompressed. Under 9-bit packing the pool is anon, and the measured entry is 2.94 GB per 21,551
+tokens = 136 KB/token = **0.55x** raw (the code's remedy text says ~0.61x, so slightly better).
+
+**OPTION B IS REFUTED, twice.** systemd's `MEMORY_PRESSURE_WATCH` cannot drive a shed: PSI stayed
+**0.00** through the entire compressed climb 15.4 -> 24.2 GB, and in the killed arm it first exceeded
+1.0 **two seconds** before the peak and never passed 2.31. There is no usable warning window for
+unreclaimable memory. Do not build a pressure-triggered cache shed.
+
+
+
+**Evidence (journal, this box).** `Nov 24 12:09:43 IST` and `13:43:35 IST`: `Main process exited,
+code=killed, status=9/KILL` + `Failed with result 'oom-kill'`, `28.0G memory peak, 2.5G swap peak`
+against `MemoryMax=28G` (`memory.max` = 30,064,771,072 B). Each kill is the birth of the next run
+folder: 06:39:43 UTC -> `run-2026-11-24T06-39-53Z`, 08:13:35 UTC -> `run-2026-11-24T08-13-45Z`.
+A deliberate SIGKILL reports `result 'signal'`, so the journal separates Vaayu-side maintenance
+from these.
+
+**Every run ends with one request that started and never completed** (POSTs in `server.log` vs rows
+in `requests.jsonl`): 03-22 **45/44**, 06-39 **29/28**, 08-13 **27/26**. 03-22's orphan
+(`ff20cbb4bfa5-clarify`) was still printing token summaries at 06:37:29 and was killed at 06:39:43.
+**So `requests.jsonl` cannot evidence stability: it records only COMPLETED requests.** The
+"42/42, zero errors, no crash" claim in the Rudra handoff was survivorship bias, now corrected there.
+
+**What fills the cap (measured warm, `memory.stat`):** `anon` 2.73 GB, **`shmem` 21.30 GB**
+(`file_mapped` 21.35, the same pages), `slab` 0.05, `memory.current` 24.21 GB of 30.06 GB.
+**88 % is pinned, unreclaimable** — the expert RAM arena plus the prefix pool. Steady-state promise
+on the run that died: arena 9.1 + pool 12.9 + anon 2.7 + the flat 3.5 GiB
+`_PREFIX_CACHE_RAM_RESERVE` = **28.5 GB against 30.06 GB**, i.e. ~1.5 GB for everything unbudgeted
+(CUDA host allocs, io_uring buffer pool, request staging, tokenizer, logging).
+
+**THE TOTAL IS INVARIANT TO EVERY KNOB.** Five boots, 2026-11-24: sdpa@8192 16.16+6.21=**22.37**;
+flash@8192 16.23+6.19=**22.42**; sdpa@16384 9.92+12.47=**22.39**; flash@16384 9.99+12.21=**22.20**;
+flash@32768 9.12+13.09=**22.21** (expert arena GB + prefix pool GB). `max_seq_len` and
+`PREFIX_SESSIONS` only move the SPLIT — config.py says it outright ("only the product
+`sessions x max_seq_len` is visible downstream"). **So no config change can fix this; only code can.**
+
+**Two defects behind it:**
+- `vaayu_base.py:3667` — `prefix_budget = effective_available_bytes() - 3.5 GiB`, i.e. the cgroup-aware
+  basis minus a flat constant. **CORRECTED 2026-11-25:** this bullet used to say the budget "never got"
+  `safetensor_model_persister.py:303`'s treatment of subtracting the expert arena explicitly. **It must not
+  get it** — that site runs at load START, before the arena is pinned, while this one runs at load END,
+  after (`vaayu_base.py:383`, `:759`), so the arena is already charged in `memory.current` and already out
+  of `effective_available_bytes()`. Subtracting it twice double-counts ~12 GB: the §2.3 pinned-arena trap
+  the shipped 2026-11-22 cgroup-budgeter design prices at ~9 GB. The genuine hole is the flat 3.5 GiB
+  reserve against ~1.5 GB of real margin, and the keep-one-entry floor below, which ignores the budget
+  outright. D1's Task 5 is re-scoped accordingly (warn when budget < one full-length entry).
+- **No feedback anywhere.** All four `effective_available_bytes()` call sites run at LOAD time
+  (`vaayu_base.py:2996,3065,3196,3667`, `safetensor_model_persister.py:303`); nothing re-reads memory
+  during a run. systemd hands the process `MEMORY_PRESSURE_WATCH` + `MEMORY_PRESSURE_WRITE` (PSI) and
+  **Vaayu opens neither**. `memory.high` is `max` (dropped 2026-11-19: throttling starved the event
+  loop), so there is nothing between "fine" and SIGKILL.
+
+**Coupling that gates Rudra (in the handoff as §11.3).** The pool keeps one entry regardless of budget
+(`while current_bytes > budget and len(pool) > 1`), so its floor is ONE full-length entry: 3.3 GiB at a
+13,926-token chain (Rudra's 16 k window x 0.85) but **6.6 GiB at 27,853** (after Rudra reads the new
+32,768 ceiling). That doubles the floor into the 1.5 GB margin. **The live flash+32768 pin is safe only
+while Rudra's own window stays 16 k** — Vaayu's ceiling does not lengthen chains, Rudra's trigger does.
+
+**§8 (CLAUDE.md, stated explicitly — the row shipped without it until 2026-11-25): NO KNOB.** Where the
+pool parks (anon vs pinned), whether a failed store 500s an answered request, and whether the park stages
+on the GPU are all **correctness, not policy** — nobody should be able to configure the fatal shape back
+on. `PREFIX_COMPRESS` stays the capacity lever and is unchanged by this row. **Plumbed and reachable
+today at N=1:** every store goes through `_persist_and_store`, reached from all three generate paths
+(`vaayu_base.py:6790`, `:7104`, `:7257`) under `engine.py`'s one-request-at-a-time `slot()`, on every
+turn that stores a prefix — dense included, where `use_prompt_lookup="auto"` resolves True so the
+speculative path is the one every dense load takes. Nothing here is banked.
+
+**Tasks**
+- [x] **Step 0 DONE 2026-11-24** — the A/B above. Driver and 1 Hz cgroup samples in the session
+      scratchpad (`v0_repro.py`, `v0_mem.csv`, `v0_mem_uncomp2.csv`). No engine code was touched.
+- [x] **Option B refuted** by the PSI columns (see above). Option C turns out to be what
+      `PREFIX_COMPRESS=9` already does, by accident rather than by design.
+- [x] **Task 1 (suite floor) DONE 2026-11-25:** `4292 passed, 92 skipped, 0 failed`, 426.13 s, 4384 collected
+      — see the floor paragraph at the top of this file. Also corrected in the D1 doc: its §0 floor was the
+      2026-11-09 one (25 tests stale), §3 claimed "no swap configured" against an 8 GiB `/swap.img` that its
+      own A/B table shows swapping 1.42 GB, and §4 said "7 call sites, all at load time" for
+      `effective_available_bytes()` when there are 6, one of them telemetry (`server/envinfo.py:278`) — this
+      row's own "all four" also lists five.
+- [x] **FIXED 2026-11-25 by `cbb1bf4` (Task 2a, same commit as the unpin) — found while checking D1's
+      Task 2 premise: `_move_recurrent_state` (`vaayu_base.py:2017-2029`) parked recurrent state with an
+      ASYNC D2H.** The CPU direction is now `non_blocking=False`; re-verified on device 2026-11-25 by
+      `tests/test_fused_exl3_gate.py` on Qwen3.6-35B-A3B EXL3 (`FUSED_EXL3_CKPT=`, 3/3, ppl 5.98, 28.2 s),
+      the only checkpoint on disk that reaches it. Original text: It passes
+      `non_blocking=True` for both directions, so the park is a CUDA→pageable-host async copy and the
+      following `.pin_memory()` is a CPU→CPU copy that does not synchronize the stream. The KV path beside
+      it is already blocking. Today's pin narrows the window; D1's unpin removes it, so the CPU direction
+      must become `non_blocking=False` **in the same commit** (D1 doc Task 2a). Unreachable on MiniMax (no
+      recurrent layers) — reachable on **Qwen3.6-35B-A3B EXL3** (on disk, gated-delta). The existing
+      round-trip test `test_hybrid_attention_cache.py:505` is CPU-only and cannot catch it; the guard needs
+      CUDA tensors with queued GPU work. Same class as DeepSeek's documented 220M/220M-wrong measurement
+      (`model_code/deepseek_v4/modeling_deepseek_v4.py:952`).
+- [x] **DECIDED + BUILT 2026-11-25 — option (i).** The park is unpinned (`cbb1bf4`), PROVED on device:
+      `prefix_compress=null`, `shmem` FLAT at 11.94 GB (min == max after load), the one parked entry
+      landed in `anon` (2.96 -> 9.28 GB, one step then flat), peak `memory.current` 22.11 GB against the
+      30.06 GB cap, swap 0, PSI some avg10 max 0.00, no kill of any kind. Option (iii) survives as Task 5's
+      second belt. Original argument kept below for the record.
+- [x] ~~**DECIDE THE FIX SHAPE — this is the open question now.**~~ `PREFIX_COMPRESS=9` is today holding
+      the box up from a MACHINE-LOCAL config line (`config_local.py`, gitignored), which is exactly
+      CLAUDE.md section 8's "banked, not shipped": any other user on 32 GB of RAM hits the same SIGKILL with
+      Vaayu's defaults, because `config.py` ships `PREFIX_COMPRESS = None`. Candidate shapes:
+      (i) make the pool's container anon REGARDLESS of compression — the real defect is that pooling
+      pins, and packing only hides it; (ii) derive a default `prefix_compress` when the pool budget
+      exceeds what the cgroup cap can hold pinned; (iii) budget the pool against the CAP minus the
+      arena minus a derived reserve (the old option A), which is still right as a second belt.
+      **(i) is the honest fix and does not cost the 0.7 s/hit or any output bits; (ii) is the cheap
+      one.** Not model-specific: derive it (section 5).
+- [x] **Task 2 DONE 2026-11-25 (`cbb1bf4`)** — park unpinned. Both `pin_memory()` sites gone plus a THIRD
+      the brief's grep missed: `windowed_kv.py:315` allocated with `pin_memory=pin`, so `pin_memory()` with
+      parens never matched it (**line corrected 2026-11-27: this row said `:186`, which is not the site;
+      `git show cbb1bf4^:vaayu/windowed_kv.py | grep -n pin` puts it at 315**). Task 2a landed in the same commit and is load-bearing, not hygiene: verified
+      on this box (torch 2.11.0+cu130) that `.to('cpu', non_blocking=True).is_pinned()` is **True** — an
+      async D2H ALLOCATES A PINNED DESTINATION, so dropping `.pin_memory()` alone would have left recurrent
+      state pinned anyway. Suite `4294 passed, 92 skipped, 0 failed`, 4386 collected.
+- [x] **Task 6 DONE 2026-11-25** — `DEFAULT_STREAM = False` removed from the gitignored `config_local.py`;
+      a request that OMITS `stream` now returns `text/event-stream`, with `ttft_s` populated (11.47) and a
+      `wire` block. `ttft_s` is recorded only on the streaming path (`server/engine.py:757-978`), so this
+      unblocks every later TTFT measurement on this row.
+- [x] **Task 3 ATTEMPT 2 ACCEPTED 2026-11-27 — 10 of 10 sessions served at `PREFIX_COMPRESS=None`** (bar was
+      >= 6; unblocked by D2's closure the same day). Run folder `logs/run-2026-11-27T11-32-46Z`; artifacts
+      (`d1-a.csv`, `d1-a.json`, `preflight.json`, `driver.log`, and `task3-attempt2-RESULTS.md`) in
+      `docs/superpowers/specs/2026-11-25-D1-artifacts/` (`prompts-a.json`, 555 KB of filler, deliberately
+      not kept). Cell: `flash_attention_2`, `MAX_SEQ_LEN=32768`, `PREFIX_COMPRESS=None`, `PREFIX_SESSIONS=3`,
+      MiniMax-M2.7 EXL3, under `systemd-run --user --scope -p MemoryMax=28G` (`memory.max` 30,064,771,072).
+      4 warm-ups + 10 x 21,550-token distinct sessions, all status 200, `finish: length`, no error.
+      **Measured:** `shmem` 6.46 GB at t+19 s, then FLAT from t+20 s — spread 4,096 B (one page), never drops,
+      minimum 11,941,183,488 B (the expert arena alone). Peak `memory.current` **25,846,784,000 B (25.85 GB)**
+      at t+406 s against the 30.06 GB cap = **4.2 GB of margin**. Swap peak 0.87 GB; PSI some avg10 max 0.36.
+      **Zero** cgroup `oom-kill` and zero `oomd` in BOTH the user and system journals; zero `OutOfMemory`,
+      `VramPlan` or `Traceback` in `server.log`. Parked entry measures **+5.515 GB** of `anon` at `d1-a-0`
+      (per-request `memory.stat`), agreeing with the planner's **5.48 GB** entry figure; `anon` then settles
+      6.96-7.05 GB through session 9. This boot's plan: reserve 8.56 GiB, pinning 4.01, expert ceiling 5.95,
+      prefix budget 10.80 GB, elastic tier OFF (decode graphs installed); the page cache could not be evicted
+      (no root), so the budget is this boot's, not a constant. One `[Vaayu-Prefix] WARNING: prefix pool over
+      capacity`, at `d1-a-1`'s store. Reference for comparison (NOT arms this supersedes; different budgets and plans), the 2026-11-24 arms: `PREFIX_COMPRESS=9`
+      served 6, peak 27.54 GB, survived; `PREFIX_COMPRESS=None` pinned served **2**, peak 30.06 GB = the cap
+      exactly, `shmem` -> 29.90, `anon` -> 0.02, OOM-KILLED. Approach B (16 k fallback) was SKIPPED by its own
+      gate: it fires only on a VRAM stop and there was none.
+      **What this does NOT prove (carry these forward):** (1) the `prefix_hit: true` rows do NOT void the arm —
+      the match is 39-41 tokens of 21,550 (0.19 %), the shared chat-template header, not reuse; the server
+      prefilled 21,509 new positions and the +5.515 GB step proves a full-length entry was parked.
+      (2) **Growth past ONE resident entry is NOT proved.** Budget 10.80 GB against a 5.48 GB entry means the
+      pool holds one, and the over-capacity WARNING fired at `d1-a-1`; what IS demonstrated is ten
+      single-entry store -> evict -> store cycles at 32 k with `shmem` flat. This arm is NOT a like-for-like
+      improvement on the packed arm — budgets and plans differ. (3) **The per-entry byte question is widened,
+      not closed:** +8.32 GB pinned, +6.32 unpinned at 1 Hz, +5.51 unpinned per-request. The per-request /
+      planner agreement is consistent with the 1 Hz figures having been sampling artefacts but does not
+      establish it; the ~2.8 GB gap stays unexplained. **Task 5 must size its floor warning off the planner's
+      entry figure, not off a cgroup delta.** (4) **HIT-restore cost is UNMEASURED** — all ten sessions were
+      cold stores; that is Task 4, still open.
+      Earlier, attempt 1: the host-RAM claim was PROVED but the `>= 6` bar was not reachable (1 of 10 served;
+      a reproduction served 0 of 3) because VRAM, not host RAM, stopped it — see `[bug]` PREFIX-PARK-DEVICE-ALLOC
+      and the D2 row. Plan: `docs/superpowers/plans/2026-11-27-D1-task3-attempt2-host-ram-ab.md`.
+      **§8 (shipped vs banked): SHIPPED, not banked.** The unpin (`cbb1bf4`) is on `main`, so `config.py`'s default
+      `PREFIX_COMPRESS = None` is now safe at the measured shape. This box's gitignored `config_local.py` still sets
+      `PREFIX_COMPRESS = 9`, now a CAPACITY choice the box keeps by choice, no longer needed to survive; left unchanged.
+      **This row stays OPEN:** Task 4 (prefix-HIT restore pricing, ABBA) and Task 5 (the load-time budget
+      warning) remain, plus the open bullets below.
+- [x] **Task 5 — load-time prefix-budget floor WARNING — DONE 2026-11-27 (`82eabf2`, branch
+      `d1-task5-floor-warning`). FIRED ON DEVICE on the dense 70B load**, which is the first time the engine
+      says this at load instead of after a request: `prefix cache budget 1.76 GB is below ONE full-length
+      entry (2.68 GB)` (free RAM 5.52 - 3.76 reserve; the 70B's own pinned arena is why only 5.52 GB is left).
+      Entry derived, never hardcoded: `pooled_kv_bytes_per_token() * max_seq_len` = 80 x 2 x 8 x 128 x 2 =
+      327,680 B/token x 8192 = 2.684 GB. Silent on dense 1B (entry 2.15 GB vs a 21.80 GB budget), correctly.
+      `prefix_floor_warning()` in `vaayu_base.py`, called in the `else` of the existing `budget == 0` check so
+      the two can never both fire; WARNS, never refuses (CLAUDE.md §5 — since the park was unpinned an
+      over-floor pool swaps instead of dying). 9 new tests over two SYNTHETIC geometries
+      (`tests/test_prefix_floor_warning.py`); suite **4403 passed, 92 skipped, 0 failed** (4495 collected =
+      4486 + 9). Gates at this commit: dense 1B 6/6 (5.87 s), dense 70B 6/6 (90.66 s), fused-EXL3 3/3
+      (24.67 s) — the prefix pool is shared infra, so all three were required.
+      **§8: NO KNOB** — visibility, not policy; reachable through the server's only load path, PROVED on
+      device by both gate loads printing the line. NOT banked.
+      **The ~12 GB arena double-count was NOT built** (the re-scope's whole point): `compute_prefix_cache_budget`
+      and its call site are untouched, and the 1B load shows the budget is still exactly free − reserve
+      (25.55 − 3.76 = 21.80). Reviewed: spec PASS, quality APPROVED, 0 Critical, 0 Important, 3 Minor.
+      - [ ] **[minor] The arena regression guard does not cover the CALL SITE** (`tests/test_prefix_floor_warning.py`
+            pins `compute_prefix_cache_budget(free) == free − reserve`, which catches a subtraction INSIDE that
+            function but not one added at `vaayu_base.py:3841`, where the original plan put the risk). Mitigated
+            by on-device evidence, not by a test. Fix when something next touches that site.
+      - [ ] **[minor] The `__init__` call site has no unit test** — not cheaply testable (it needs a loaded
+            model, and a fake would only test the fake; extracting the block is a refactor this task must not
+            do). Closed in practice by the two gate loads above, which exercised both the firing and the
+            silent path on real models.
+      - [ ] **[minor] The entry size omits recurrent-state bytes on hybrid models, and an unset `max_seq_len`
+            yields entry 0 so nothing warns.** Both UNDERSTATE the entry, so the warning can never fire
+            spuriously — it can only stay silent when it should speak.
+      **Deviation from the brief, reviewed and ruled MORE CORRECT:** the entry is sized with
+      `pooled_kv_bytes_per_token()` rather than `geo_from_model`, because `geo_from_model` nets out the
+      windowed-layer discount and so leaves windowed layers uncharged, while a POOLED entry is stored at full
+      length (`vaayu_base.py:3381` already relies on this helper). Identical on non-windowed models; the
+      brief's path would have understated the entry on a windowed model like gpt-oss.
+      **Lead on the row's open ~2.8 GB gap, NOT a closure:** the derived full-length entry at
+      `max_seq_len=32768` is **8.32 GB**, exactly Attempt 1's "unexplained" PINNED delta, and 5.48 GB is the
+      SAME formula at 21,550 tokens (the compacted length). So the pinned park may have charged CAPACITY
+      length where the compacted park charges USED length. Still live as a rival explanation: the pre-fix code
+      did compact, so a transient double-allocation (`contiguous()` copy + `pin_memory()` copy) caught by the
+      1 Hz sampler fits the same numbers. Do not close the open item on this.
+      **MECHANISM MEASURED 2026-12-02 by Task 4, and it is a THIRD explanation — item KEPT OPEN at the user's
+      call, ready to close on their word.** The pinned host allocator rounds every allocation up to the NEXT
+      POWER OF TWO: an isolated probe (no checkpoint) shows a pinned `torch.empty` of 28,497,920 B consuming
+      **33,554,432 B** of `RssShmem`, reproducible at 1/2/3/4 allocations, with a pageable control at 0; and
+      `124 tensors x 33,554,432 = 4,160,749,568` is the per-entry `d_shmem` Task 4's pinned arm shows, to the
+      byte, on 7 of 8 parks (124 = 62 MiniMax layers x `key_cache`/`value_cache`, derived from `config.json`;
+      2,048 B per token per layer-tensor = 8 kv-heads x 128 x 2 B bf16).
+      **Both named rivals are now refuted.** (a) "transient double allocation": the delta is persistent,
+      byte-exact and read from per-request `memory.stat` AFTER the request completed, not from a 1 Hz sample.
+      (b) "capacity length": refuted by a SHORT entry. `next_pow2(used)` only coincides with capacity-length
+      while `capacity/2 < used < capacity` — so the warm 1,500-token park separates them 8x, and it lands on
+      pow2: `pin` pos 1 steps `shmem` by **520,093,696 B = 124 x next_pow2(1,515 x 2,048)** at t+55 s (pos 4
+      shows the same total split across two samples) against the 4,160,749,568 B capacity predicts for ANY
+      entry. **No non-power-of-2 `MAX_SEQ_LEN` arm is needed** — an earlier note of mine said one was; wrong.
+      **Two consequences that make this row WORSE, not just explained:** (1) at `used == capacity` the roundup
+      goes to the next bucket, so a FULL-WINDOW pinned entry charges **2x capacity** — `124 x 2^26` = 7.750
+      GiB at `max_seq_len=16384`. (2) `pin` `shmem` is MONOTONE across all three sessions even though
+      `PREFIX_SESSIONS=3` forced an eviction: torch's caching host allocator never returns freed pinned
+      blocks, so the high-water mark is permanent for the process. Same class as repo memory
+      `misplaced_feature_audit` F0 (pow2 pinned-alloc waste), at a different site. The 32 k arithmetic
+      (`124 x next_pow2(42.09 MiB)` = 8.32 GB vs used-length 5.48 GB) closes the gap but is arithmetic on a
+      pre-fix run; both MEASURED confirmations are at 16 k.
+- [x] **Task 4 — DONE 2026-12-02. Mirrored ABBA block re-run after the blocker closed; 4 boots, 28/28 rows
+      served. THE 5 % TRIGGER DOES NOT FIRE ON THE BAR AS WRITTEN (HIT TTFT), BUT THE COST LANDED OUTSIDE
+      TTFT AND CLEARS 5 % ON HIT WALL TIME. The staging ring was NOT built and NOT designed — that call is
+      the user's.** Cell: MiniMax-M2.7 EXL3, `flash_attention_2`, `MAX_SEQ_LEN=16384`, `PREFIX_COMPRESS=None`,
+      `PREFIX_SESSIONS=3`, `systemd-run --user --scope -p MemoryMax=28G`, FOREGROUND, `pin, nopin, nopin, pin`,
+      1 warm 1.5k + 3 two-turn sessions per boot. Arms differ by ONE line — `pin_memory=True` on
+      `_compact_to_cpu`'s `out is None` allocation (`vaayu_base.py:2181`); both allocate zero device bytes, so
+      host pinning is the only variable. Premise proven per row: all 12 turn-2 rows `prefix_match_tokens`
+      13,915 of `prompt_tokens` 13,940, `tokens: 16`, `finish: "length"`, no error row.
+      **The numbers, all from `requests.jsonl`:** HIT `ttft_s` pin **6.9959** vs nopin **7.0658** = **+1.00 %**
+      (discard rule, n=4/arm), **+1.31 %** on all 12 rows — ARMS OVERLAP (pin's 7.159 exceeds every nopin
+      value). The honest unit is the boot (2 per arm), so carry **+1.3 % with 95 % CI [-1.60 %, +4.22 %]**, not
+      a bare point estimate; every defensible upper bound is under 5 %. Control, cold turn-1 `ttft_s` (the park
+      happens after, so pinning cannot touch it): +0.46 %. Box drift across positions was +5.63 % on that
+      control — LARGER than the bar — which is why mirroring was mandatory; `A,A,B,B` would have handed `pin`
+      a win by construction.
+      **WHERE THE COST ACTUALLY IS, and the reason this row does not simply close:** decomposed on the
+      server's own `wire.last_chunk_s`, the components summing back to `wall_s` exactly — `ttft_s` +1.31 %
+      (overlap), token streaming `-0.37 %` (overlap, decode counters identical to within 0.7 %: expert bytes
+      +0.016 %, misses +0.06 %, stall +0.69 %), and the **post-stream tail `wall_s - last_chunk_s` pin
+      0.1985 s vs nopin 1.0026 s = +405 %, FULLY SEPARATED 12/12 rows.** HIT `wall_s` is **+5.25 %** (kept) /
+      **+5.79 %** (all), also fully separated. That tail is the end-of-request **park**:
+      `_persist_and_store` -> `pc.store` -> `cache.to_cpu()` runs after `streamer.end()` and inside `wall`,
+      with `enable_kv_persist: false` so nothing else substantial is there. Implied D2H ~17.8 GB/s pinned vs
+      ~3.5 GB/s pageable on a 3.297 GiB entry. The pressure rival runs the WRONG WAY (`pin` peaked higher,
+      26.06 vs 24.85 GiB, and was the only arm to swap). **NOT instrumented: the inside of `pc.store`; the
+      residual ~0.20 s of the `pin` tail is unattributed.** The trigger was written from a hypothesis about
+      the RESTORE (H2D, inside TTFT); the restore H2D is near-free and the cost is on the PARK (D2H). So a
+      ring, if ever wanted, is a PARK-side staging buffer (chunked D2H, pool stays anon) — a different shape
+      from the restore-side ring the build doc describes — and it must fit inside the 1.94 GiB of cap margin
+      the pinned arm was already down to at three entries. The pin/pageable gap is an UPPER BOUND on what
+      such a ring recovers, not its figure.
+      **WHAT OPTION (i) BOUGHT, measured in the same boots:** `pin` drove `shmem` 11.56-11.61 -> 23.7 GiB with
+      `anon` flat ~2.1; `nopin` kept `shmem` FLAT at the expert arena (11.53-11.59) and put the pool in
+      swappable `anon` (-> 12.36 GiB). Peak `memory.current` `pin` 25.747 / 26.061 GiB vs `nopin` 24.854 /
+      24.823 against the 28.000 GiB cap: **the pinned arm sits 1.2 GiB closer to the cap at only THREE
+      entries**, and `pin`-1 swapped 0.476 GiB where both `nopin` boots swapped nothing. `psi_some_avg10` was
+      0.00 in all four boots, consistent with option B staying refuted. **CLAUDE.md §8:** no knob (stated, not
+      assumed — a knob to re-enable pinning would re-expose the SIGKILL this row exists to fix); nothing to
+      plumb (no code changed, `git status` clean); REACHABLE — every figure came through `vaayu/server` over
+      HTTP at N=1 with `stream: true`, on the default uncompressed park.
+      RESULTS: `docs/superpowers/specs/2026-12-02-D1-task4-hit-restore-RESULTS.md`; raw artifacts and review
+      in `.superpowers/sdd/2026-12-02-D1-task4-abba/`. Both gitignored — this row is the durable copy.
+- [ ] **[open, Task 4's successor] Decide the trigger's metric, then decide the park.** Task 4 measured
+      +1.00 % on TTFT (the bar) and +5.25 % on HIT wall time (not the bar), separated. Needs a user decision:
+      accept the park cost as the price of option (i), or design a park-side pinned staging buffer. Cheapest
+      thing that would sharpen it: a timer inside `pc.store` (ONE boot, not another ABBA block) to attribute
+      the residual ~0.20 s and confirm the 0.80 s is all D2H. Re-open condition: none — it is live.
+- [x] **`cbb1bf4` EXONERATED 2026-11-25 by an A/B at `e49081b`** (`run-2026-11-25T08-20-57Z`): VRAM is
+      exhausted after the FIRST stored session at BOTH commits. Pre-fix fails EARLIER and worse — in the
+      prefill at `model.layers.0` with `tokens: 0`, no answer at all — and with LESS free VRAM (18.12 vs
+      42.12 MiB; "non-PyTorch memory" 0.39 vs 0.38 GiB, about the device-side cost of the pinned host
+      pages). So the unpin does not COST VRAM, and the 0.01 GiB is consistent with the device-side cost of
+      the pinned host pages (n=1, and the two arms failed at different sites — not a measurement of a VRAM
+      saving; do not quote it as one).
+- [x] **PREFIX-PARK-DEVICE-ALLOC — found 2026-11-25 on device; FIXED by `be2aa25` + `4044eb1`, review
+      closed clean 2026-11-25** (the park now stages nothing on the device; `_compact_to_cpu` validates
+      `out=` and announces its non-contiguous fallback). The
+      uncompressed park allocated on the GPU in order to compact:
+      `lst[i][..., :used, :].contiguous().to("cpu")` (`vaayu_base.py:2039`) materialized the compacted
+      layer ON THE DEVICE before the D2H, and those bytes are in nobody's budget — the same class as row
+      12a, where the drafter's VRAM was in nobody's budget. It raised
+      `OutOfMemoryError: Tried to allocate 44.00 MiB ... 42.12 MiB is free` from `prefix_cache.py:200
+      store()` AFTER a 21,551-token request had already streamed its answer (`ttft_s` 133.16, `finish`
+      error). **Not fragmentation:** 14.74 GiB allocated by PyTorch against only 92.56 MiB
+      reserved-but-unallocated, and the caching allocator frees cached blocks and retries before raising —
+      so `expandable_segments:True` and `empty_cache()` are both dead ends. Fix: park via contiguous
+      per-block D2H into a preallocated CPU tensor (a contiguous `[B,H,S_cap,D]` buffer's `[..., :used, :]`
+      is a set of contiguous `[used, D]` blocks), zero device bytes, exactly `used` bytes over PCIe.
+      Evidence `logs/run-2026-11-25T07-45-35Z/requests.jsonl`.
+- [x] **STORE-FAILURE-500s-A-SERVED-ANSWER — found 2026-11-25; FIXED by `70b11b0`, review closed clean
+      2026-11-25.**
+      `_persist_and_store` is called OUTSIDE the `try/except BaseException` that guards
+      `super().generate(...)` (`vaayu_base.py:6780-6791`) and `store()` has no handler of its own, so a
+      pool-housekeeping failure turns an already-streamed reply into a 500 AND skips `restore_on_abort`,
+      draining the pooled entry. Three call sites: `:6790`, `:7104`, `:7257`, which is why the handler goes
+      inside `_persist_and_store`. Measured aggravator: `server/engine.py:731-732` does
+      `except BaseException as ex: row["error"] = ex` — retaining the exception OBJECT keeps its traceback,
+      whose frames reference the live cache, so ~7.75 GiB of device KV could not be collected. That is why
+      the tip's cascade (`VramPlanError`, 0.04 GiB free) was worse than `e49081b`'s.
+      **REFUTED, so do not re-propose it:** the retained traceback is NOT what explains the persistent
+      exhaustion — at `e49081b` store #1 succeeded cleanly and VRAM was still exhausted for the next
+      request. It makes the aftermath worse, not the defect.
+- [ ] **OPEN, unexplained — pinned parks step +8.32 GB per 21,551-token entry** (matching the plan's KV
+      7.75 GiB exactly) while the unpinned arm stepped `anon` only +6.32 GB (2.96 -> 9.28) for the same
+      compacted entry. ~2 GB apart, same bytes. Candidates: malloc trim / `release_freed_host_pages()`, or
+      the 1 Hz sampler missing the true peak. Matters because Task 5's load-time warning sizes an entry, so
+      a 2 GB error in entry size is a 2 GB error in the threshold.
+- [ ] **M8 (minor, from Task 8's review; worth knowing on a branch named for the host-RAM ceiling):
+      `to_cpu()` is no longer a no-op on an ALREADY-PARKED CPU cache, so a double park's transient host
+      peak grows by one cache.** Cannot occur on the server path — the request's `kv` is on CUDA — but it
+      is real: `WindowedKVCache.to_cpu`'s "already pooled" `continue` (`windowed_kv.py:305-307`) skips the
+      ring/log rebuild and no longer protects the parent's pass, because `super().to_cpu()` (`:331`) then
+      runs `_compact_to_cpu` over every layer, and that now ALLOCATES a fresh CPU tensor and copies. So a
+      double park re-copies each windowed layer's full-length CPU tensor, where pre-fix `.contiguous()`
+      (already contiguous, `used == shape[-2]`) and `.pin_memory()` (already pinned) were both no-ops
+      there. A cheap guard would be an early return when every buffer is already CPU and compact.
+- [ ] **Better behaviour than the shipped fix, found in Task 8's review — swallow the store failure AND
+      attempt the cropped re-park.** Fix B (`70b11b0`) returns normally instead of raising, which is right
+      for the user, but it also stops the speculative path's existing recovery: at `vaayu_base.py:7329`
+      `_persist_and_store` sits inside a `try/except BaseException: restore_on_abort(*_checked_out); raise`,
+      and pre-fix a store failure DID fire `restore_on_abort`, cropping to `prefix_len` and re-storing a
+      SMALLER entry that might have fit (`prefix_cache.py:396-397`). Ruling 2026-11-25: Fix B stands — the
+      user keeps a 133 s answer and pays one cold prefill next turn — but the handler could do both if the
+      caller hands it the checked-out tuple. Reachable on **every dense load** (`use_prompt_lookup="auto"`
+      resolves True for dense, so `choose_speculative_target` never returns `generate` there).
+      **CORRECTION to `70b11b0`'s commit message** (repointed 2026-11-25: this correction named `be2aa25`,
+      but the claim is in `70b11b0`'s message — and no commit was amended or rebased to fix that, by the
+      user's explicit ruling, because `be2aa25`'s SHA is cited across this ledger and the handoff): its
+      claim that the raise "skipped `restore_on_abort` so the popped entry was lost" is true only of the
+      `generate()` path (`:6826-6834`); on the speculative path it did NOT skip it — and that is the path
+      `vaayu_base.py:7374`'s own comment calls "the path EVERY DENSE LOAD takes".
+- [x] **Task 8 re-open condition — REWRITTEN 2026-11-25 in the final fix wave, because its premise was
+      FALSE.** It used to say `PrefixCacheStore.drop()` "is unreachable today … so it can only no-op. It is
+      deliberate defence." It was reachable and destructive, so **its only caller is now removed**
+      (`_persist_and_store`'s store-failure handler, which was `vaayu_base.py:6949`; the deletion is this
+      wave's only engine change).
+      Why: `lookup()` does NOT pop on a BORROWED hit — `borrowed = (key != session_id and m <
+      len(entry.token_ids))` takes `move_to_end(key)` and returns a copy, leaving the entry in the pool —
+      and a recurrent one-length refusal returns `None, 0` without popping either. With no `session_id`
+      (the server's default: `schemas.py` leaves `session_key` None unless `session_id`/`user` is sent)
+      `resolved_sid` is `_auto_session_id(ids_list)`, a hash of the prompt's first 64 tokens — the very key
+      that surviving entry sits under. So the drop deleted a VALID entry this store never inserted, and the
+      next turn prefilled in full. It protected nothing: `store()` raises inside
+      `to_cpu()`/`compress_cache()`, both before the lock and before any insertion, so no partial entry can
+      exist. `drop()` itself stays in `prefix_cache.py`, now with NO caller and **no direct test of its
+      own** — nothing in `tests/` calls it; do not record it as covered. Guarded by
+      `tests/test_prefix_cache.py::test_store_failure_keeps_the_entry_already_under_that_id`, verified both
+      ways 2026-11-25 (call restored → 1 failed/45 passed; removed again → 46 passed).
+      **Re-open if any failure point moves inside `store()`'s locked block** — a cleanup would then be
+      warranted, but it must distinguish a partial entry from a valid one, which keying off `resolved_sid`
+      alone cannot do.
+- [x] **DONE 2026-11-25 in `4044eb1` — the FALSE perf claim in `vaayu_base.py`'s `_compact_to_cpu`
+      docstring is corrected** (it now states the PCIe bytes are unchanged and the win is one fewer device
+      allocation and one fewer device-side copy). This was a merge gate by its own wording, so it closes
+      before the merge, not after. Original text: It says the
+      block copy "moves exactly `used` positions across PCIe, fewer than the capacity-sized read it
+      replaces". The replaced code already moved exactly `used` positions; its `.contiguous()` was a
+      DEVICE-to-device copy, so **PCIe bytes are unchanged**. The real win is one fewer device allocation
+      and one fewer device-side copy. Same wording is in `be2aa25`'s message and was in the task brief
+      (corrected there 2026-11-25). Flagged because §0 exists to un-rot exactly this kind of claim.
+- [x] **Final review wave DONE 2026-11-25 — this is the merge-ready state.** ONE engine change: the
+      `pc.drop(resolved_sid)` call in `_persist_and_store`'s store-failure handler is REMOVED (it was the
+      only caller of `PrefixCacheStore.drop()`; why it was destructive rather than defensive is the
+      rewritten re-open condition above), with a guard test that fails if the call returns. Everything
+      else in the wave was the RECORD: the three `[bug]` rows above closed, the M7 premise rewritten, the
+      `be2aa25` -> `70b11b0` misattribution repointed, M8 and the Task-4-at-16k note added, the §8 line
+      added, the suite floor re-measured, and the Rudra handoff's §17 downgraded to what the evidence
+      supports. Evidence: suite `4304 passed, 92 skipped, 0 failed` (4396 collected, 361.36 s) and all
+      three on-device gates green — both in the floor paragraph at the top of this file. **No commit was
+      amended or rebased** (user ruling: `be2aa25`'s SHA is cited across this ledger and the handoff, so a
+      rewrite would invalidate every recorded pointer).
+- [ ] The hang travels with this row — see [bug] SIGNAL-STOP-IGNORED, which is the SAME bug seen from
+      the shutdown end. NOTE the killed arm also shows why a stuck request looks like a hang: with
+      `anon` reclaimed to 0.02 GB the process thrashes before it dies.
+
+**Stop rules.** `PREFIX_SESSIONS 3 -> 2` is REFUTED as a stopgap: zero saving (table above) and it moves
+the pool toward the measured over-capacity cliff where reuse collapses to ZERO rather than degrading —
+at 7.4 k a turn-2 match fell 7422/7517 -> 44/7517, TTFT 25.0 -> 51.3 s (row 31). Raising `MemoryMax` is
+unavailable: 28 GiB of 31 GB total already leaves ~1 GB for the desktop.
+
+
+---
+
+
 ## ARCHIVE — rows closed 2026-11-29 (moved from `todo.md`)
 
 **CLOSED 2026-11-29 by the KV capacity ceiling — see the one-line verdict in `todo.md`. Everything below is the verbatim pre-close text; its "STAYS OPEN" / "blocked" statements are history.**
