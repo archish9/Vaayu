@@ -1114,3 +1114,40 @@ def test_fd_level_capture_survives_a_stolen_inode(tmp_path):
     assert out.returncode == 0, out.stderr
     assert "line-" in log.read_text()
     assert "recoveries=1" in out.stdout
+
+
+def test_a_closed_and_reused_fd_is_noticed_by_the_live_fstat(tmp_path):
+    # Reviewer's probe: dup2 another file onto the sink's fd. The path still
+    # names the original inode, but the fd no longer does, and nothing raises.
+    import os
+    from vaayu.server import logs
+    log = tmp_path / "server.log"
+    other = tmp_path / "other.log"
+    sink = logs._ServerLogSink(log, limit=10 ** 9)
+    before = logs.sink_recoveries()
+    sink.write(b"first\n")
+    other_fd = os.open(other, os.O_WRONLY | os.O_CREAT)
+    os.dup2(other_fd, sink.handle.fileno())
+    os.close(other_fd)
+    for i in range(logs.LIVENESS_EVERY * 2):
+        sink.write(f"line-{i}\n".encode())
+    sink.close()
+    assert "line-" in log.read_text()
+    assert logs.sink_recoveries() == before + 1
+
+
+def test_a_recovery_does_not_raise_when_stdout_is_closed(tmp_path, monkeypatch):
+    # The one-time warning print must not kill the pump thread.
+    import io
+    from vaayu.server import logs
+    log = tmp_path / "server.log"
+    sink = logs._ServerLogSink(log, limit=10 ** 9)
+    dead = io.StringIO()
+    dead.close()
+    monkeypatch.setattr(sys, "stdout", dead)
+    monkeypatch.setattr(logs, "_recovery_announced", False)
+    sink.handle.close()
+    sink.write(b"lost\n")
+    sink.write(b"after\n")                  # reopen -> _recovered -> print raises
+    sink.close()
+    assert "after" in log.read_text()

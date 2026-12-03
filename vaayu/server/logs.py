@@ -503,15 +503,13 @@ class _ServerLogSink:
         self.limit = limit
         self.handle = None
         self.size = 0
-        self.ident = None
         self.lines = 0
         self.failures = 0
         self._open()                      # raises OSError: caller declines to capture
 
     def _open(self) -> None:
         handle = open(self.path, "ab", buffering=0)
-        st = os.fstat(handle.fileno())
-        self.handle, self.size, self.ident = handle, st.st_size, (st.st_dev, st.st_ino)
+        self.handle, self.size = handle, os.fstat(handle.fileno()).st_size
 
     def _break(self) -> None:
         try:
@@ -527,19 +525,29 @@ class _ServerLogSink:
         _sink_recoveries += 1
         if not _recovery_announced:
             _recovery_announced = True
-            # Once per process; reaches the console, the session log and (now
-            # that the sink is back) server.log itself. env.json is written once
-            # at boot, so a mid-run warning could never reach it.
-            print(f"[vaayu logs] WARNING: server.log sink was lost and reopened "
-                  f"(logs.sink_recoveries()={_sink_recoveries}); lines between "
-                  f"the loss and this one may be missing from server.log")
+            # Once per process, to the console only (measured: print is
+            # block-buffered on a pipe, so it does not reliably reach server.log,
+            # and the session copy needs an active session marker). The durable
+            # record is the counter, logs.sink_recoveries(). env.json is written
+            # once at boot, so a mid-run warning could never reach it. A closed
+            # or detached sys.stdout must not raise out of the pump.
+            try:
+                print(f"[vaayu logs] WARNING: server.log sink was lost and "
+                      f"reopened (logs.sink_recoveries()={_sink_recoveries}); "
+                      f"lines between the loss and this one may be missing "
+                      f"from server.log")
+            except (OSError, ValueError):
+                pass                            # already closed or detached
 
     def _stolen(self) -> bool:
+        # The LIVE fd against the path: a closed-and-reused fd names another
+        # inode and raises nothing, so a pair cached at open time cannot see it.
         try:
-            st = os.stat(self.path)
-            return self.handle is None or (st.st_dev, st.st_ino) != self.ident
-        except OSError:
-            return True                   # path gone: nothing there to match
+            live = os.fstat(self.handle.fileno())
+            now = os.stat(self.path)
+            return (live.st_dev, live.st_ino) != (now.st_dev, now.st_ino)
+        except (OSError, ValueError):
+            return True                   # path gone or handle dead
 
     def write(self, data: bytes) -> None:
         self.lines += 1
@@ -561,8 +569,8 @@ class _ServerLogSink:
             if self.size + len(data) > self.limit:
                 self.handle.close()
                 os.replace(self.path, self.path.with_suffix(".log.1"))
-                self._open()              # re-baselines ident: our own rotation
-                self.size = 0             # replaces the inode and is not theft
+                self._open()              # rotation replaces the inode; the live-fd
+                self.size = 0             # check compares fresh, so it is not theft
             self.handle.write(data)
             self.size += len(data)
             self.failures = 0
