@@ -61,14 +61,17 @@ ran it together with `n - 1` other requests as one batch.
 
 **`arrivals.jsonl`** is the file for the one state `requests.jsonl` cannot show. A
 `requests.jsonl` row is written when a request **ends** — completed, refused,
-raised or abandoned (the route-level refusals are written by `_refusal_row`,
-`app.py`) — so a request that never ends, because it hung or because the process was
-SIGKILLed mid-flight, leaves no row at all. `arrivals.jsonl` gets one line the moment
-the chat-completions route mints the request's id, before any refusal check, so a
-refused request appears in both files. The join key is `id` (the `chatcmpl-...` the
-client was given): **an `id` in `arrivals.jsonl` with no `requests.jsonl` row is a
-request that never ended.** A request still running when you look is in the same
-state, so read it after the server has stopped or been idle. Each line carries `ts`, `id`, `session`,
+raised (including an exception raised between the arrival and generation, which
+answers a bare 500 but still gets an `error` row) or abandoned — so a request that
+never ends, because it hung or because the process was SIGKILLed mid-flight, leaves
+no row at all. `arrivals.jsonl` gets one line the moment the chat-completions route
+mints the request's id, before any refusal check, so a refused request appears in
+both files. The join key is `id` (the `chatcmpl-...` the client was given): **an
+`id` in `arrivals.jsonl` with no `requests.jsonl` row is a request that never
+ended.** A request still running when you look is in the same state, so read it
+after the server has stopped or been idle. It is not the complete picture of
+unfinished work: a request whose body fails validation (a 422) is answered before
+the route body runs and appears in **neither** file. Each line carries `ts`, `id`, `session`,
 `stream` (resolved), `prompt_tokens` (always `null` — the prompt is not rendered yet
 when the arrival is written; the row has it) and `sink_recoveries` (how many times
 `server.log`'s sink has been reopened in this process). Ids, counts, times and

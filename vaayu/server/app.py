@@ -3,6 +3,7 @@
 Everything decidable without a GPU lives in stopping.py / tools.py / schemas.py.
 """
 import asyncio
+import contextlib
 import json
 import time
 from contextlib import asynccontextmanager
@@ -449,6 +450,26 @@ def _refusal_row(engine, req, exc_type, message, *, stream: bool,
         pass
 
 
+@contextlib.contextmanager
+def _row_if_raised(engine, req, meter, stream):
+    """Write an `error` row when the guarded statements raise, then re-raise.
+
+    The route's statements between minting the id (where the arrival is
+    written) and its protected `try` blocks are covered by no row writer, so an
+    exception there answered a bare 500 with an arrival and NO row -- which
+    `arrivals.jsonl` would read as a request that never ended, when it ended.
+    `finish="error"`, not `refused`: this raised and answers 500
+    (documentation/server.md keeps `refused` for client-fixable 400/503s). The
+    500 is still correct, so the exception propagates untouched.
+    """
+    try:
+        yield
+    except Exception as ex:                       # noqa: BLE001 -- re-raised
+        _refusal_row(engine, req, type(ex).__name__, str(ex), stream=stream,
+                     finish="error", meter=meter)
+        raise
+
+
 def _prompt_tokens_details(cached_tokens):
     """None is a real outcome, not an error: the batched producer cannot
     attribute a cache hit to one request, and None makes exclude_none drop the
@@ -861,11 +882,12 @@ def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
         # line) carries it. Ids, counts, times and booleans only: no prompt, no
         # completion, no raw user-agent or IP. Guarded on its own so building
         # the record can never turn a request into a 500.
+        streaming = resolve_stream(req, getattr(app.state, "config", None))
         try:
             reqlog.write_arrival(getattr(e, "log_dir", None), {
                 "id": meter.id,
                 "session": getattr(req, "session_key", None),
-                "stream": resolve_stream(req, getattr(app.state, "config", None)),
+                "stream": streaming,
                 "prompt_tokens": None,
                 "sink_recoveries": sink_recoveries(),
             })
@@ -877,7 +899,8 @@ def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
         # `with`) never gets that call, so this is what gives it a live
         # dispatcher on its first request instead of every submit() raising
         # QueueFull with "the dispatcher is not running".
-        await app.state.scheduler.start()
+        with _row_if_raised(e, req, meter, streaming):
+            await app.state.scheduler.start()
         cfg = getattr(app.state, "config", None)
         if cfg is not None and cfg.require_session_id and not req.session_key:
             _refusal_row(e, req, "MissingSessionId",
@@ -895,7 +918,8 @@ def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
         # `warning` is the WIRE's word for it (SSE `: warning`, and the
         # non-streaming body's `warnings` array) -- kept, though nothing is
         # wrong here: the request gets exactly what it asked for.
-        warning = e.notice_if_speculation_skipped(req)
+        with _row_if_raised(e, req, meter, streaming):
+            warning = e.notice_if_speculation_skipped(req)
         if warning:
             print(f"[Vaayu-Server] {warning}")
 
@@ -906,7 +930,9 @@ def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
             # and leave the model unprotected for the whole stream. The eager
             # depth check keeps a full queue an honest 503 rather than an SSE
             # error event.
-            if app.state.scheduler.depth >= e.queue_depth:
+            with _row_if_raised(e, req, meter, True):
+                full = app.state.scheduler.depth >= e.queue_depth
+            if full:
                 _refusal_row(e, req, "QueueFull",
                              f"{app.state.scheduler.depth} queued, depth "
                              f"{e.queue_depth}", stream=True, meter=meter)
@@ -943,19 +969,21 @@ def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
                 _refusal_row(e, req, type(ex).__name__, str(ex), stream=True,
                              finish="error", meter=meter)
                 raise
-            return StreamingResponse(
-                _sse(e, req, _served_name(app), warning, CancelToken(meter),
-                     session_id=req.session_key, prepared=prepared,
-                     scheduler=app.state.scheduler,
-                     keepalive_s=getattr(cfg, "sse_keepalive_s", 0.0),
-                     meter=meter),
-                media_type="text/event-stream",
-                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no",
-                         **_session_header(req)},
-                background=_after_response(e))
+            with _row_if_raised(e, req, meter, True):
+                return StreamingResponse(
+                    _sse(e, req, _served_name(app), warning, CancelToken(meter),
+                         session_id=req.session_key, prepared=prepared,
+                         scheduler=app.state.scheduler,
+                         keepalive_s=getattr(cfg, "sse_keepalive_s", 0.0),
+                         meter=meter),
+                    media_type="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no",
+                             **_session_header(req)},
+                    background=_after_response(e))
 
-        cancel = CancelToken(meter)
-        watchdog = asyncio.create_task(_watch_disconnect(request, cancel))
+        with _row_if_raised(e, req, meter, False):
+            cancel = CancelToken(meter)
+            watchdog = asyncio.create_task(_watch_disconnect(request, cancel))
         result, error = None, None
         # Set once a real ENGINE item arrives. prepare() now runs directly
         # here rather than inside generate()'s own try (B8's reason: an

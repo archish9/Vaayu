@@ -792,3 +792,36 @@ def test_a_refused_request_appears_in_both_files(tmp_path, monkeypatch):
         c.__exit__(None, None, None)
     assert [x["id"] for x in _lines(run / "arrivals.jsonl")] == ["chatcmpl-r"]
     assert [x["id"] for x in _lines(run / "requests.jsonl")] == ["chatcmpl-r"]
+
+
+@pytest.mark.parametrize("seam", ["start", "notice"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_an_exception_between_the_arrival_and_the_try_blocks_still_writes_a_row(
+        tmp_path, monkeypatch, seam, stream):
+    # The statements between the arrival write and the route's protected `try`
+    # blocks are covered by no row writer. An exception there is a bare 500 --
+    # a request that ENDED -- and must not read as an orphan in arrivals.jsonl.
+    import vaayu.server.app as app_mod
+    monkeypatch.setattr(app_mod, "make_completion_id", lambda: "chatcmpl-w")
+    c, run = _arrival_client(tmp_path, monkeypatch, M())
+    app = c.app
+    if seam == "start":
+        async def boom():
+            raise RuntimeError("scheduler start blew up")
+        monkeypatch.setattr(app.state.scheduler, "start", boom)
+    else:
+        def boom(req):
+            raise RuntimeError("notice blew up")
+        monkeypatch.setattr(app.state.engine, "notice_if_speculation_skipped", boom)
+    try:
+        with pytest.raises(RuntimeError):
+            c.post("/v1/chat/completions", json={
+                "model": "m", "session_id": "s", "stream": stream,
+                "messages": [{"role": "user", "content": "hi"}]})
+    finally:
+        c.__exit__(None, None, None)
+    assert [x["id"] for x in _lines(run / "arrivals.jsonl")] == ["chatcmpl-w"]
+    rs = _lines(run / "requests.jsonl")
+    assert [x["id"] for x in rs] == ["chatcmpl-w"]
+    assert rs[0]["finish"] == "error"
+    assert rs[0]["error"]["type"] == "RuntimeError"
