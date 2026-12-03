@@ -146,7 +146,11 @@ reader comparing `wire.first_chunk_s` against `ttft_s` is wrong by however long
 the request sat in the queue.
 
 `ttft_s` is the time from the engine's own `started` to the **first generated
-token**, on streaming and non-streaming rows alike. It is `null` only when the
+token**, on streaming and non-streaming rows alike, though the two stamp it at
+different points: a non-streaming row inside the generation thread at the token
+itself, a streaming row when the first chunk reaches the consumer loop (after
+detokenization and a queue hop), so a streaming `ttft_s` runs slightly later.
+It is `null` only when the
 request never produced a token: a raise or refusal, or a dense speculative
 request whose whole completion is one token (or whose first token is EOS),
 where the generation loop that reports it is never entered. No prompt or
