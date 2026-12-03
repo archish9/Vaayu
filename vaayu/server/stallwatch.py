@@ -1,17 +1,31 @@
 """Stall detector: a request that stops producing tokens leaves a traceback behind.
 
-Two arms, deliberately asymmetric:
+Two arms, deliberately asymmetric. Both are PROGRESS-GAP detectors: the limit is
+the longest the request may go without a new token (prefill gap before the first
+token, decode gap after it), never a whole-request budget.
 
-* PRIMARY -- ``faulthandler.dump_traceback_later(timeout, repeat=True)``. faulthandler
-  runs its timer in a C thread that does not need the GIL, so it still fires while a
-  native call holds the GIL. It is also why a profiler is not used here: ptrace
-  profilers corrupt the native io_uring ring. Its dumps open with faulthandler's own
-  "Timeout (...)!" line.
-* SECONDARY -- a Python daemon thread polling at ~1 Hz. It can be starved by exactly
-  the native call the primary arm survives. Its dumps open with a
-  "stallwatch python-arm" line, which is how the two are told apart.
+* PRIMARY -- ``faulthandler.dump_traceback_later(gap, repeat=True)``, re-armed on
+  every token. faulthandler runs its timer in a C thread that does not need the
+  GIL, so it still fires while a native call holds the GIL (measured by the
+  reviewer: a 7.71 s GIL-holding re.match, C arm fired 15/15, the Python poll
+  thread got 1 of ~39 polls). It is also why no profiler is used: ptrace profilers
+  corrupt the native io_uring ring.
+* SECONDARY -- a Python daemon thread polling at ~1 Hz, at most one dump per
+  request. It can be starved by exactly the native call the primary arm survives.
 
-Nothing here may raise: it is driven from the generation path.
+Telling the dumps apart in stalls.log (verified by the reviewer): the C arm's dump
+is ``Timeout (H:MM:SS)!`` followed by ``Thread 0x...`` blocks and NO ``Current
+thread`` line; the Python arm's dump comes from a live thread and contains
+``Current thread 0x...``. The Python arm also writes a ``stallwatch python-arm``
+header line first.
+
+SINGLE-REQUEST instrument: one _request_id, one _fired flag, and faulthandler's
+timer is process-global. That is correct today only because MAX_BATCH_SIZE
+defaults to 1; arm() for a second concurrent request would replace the first's timer.
+
+arm / note_token / disarm are called from the generation thread; only _check runs
+on the poll thread (under self._lock). Methods of StallWatch do not raise; a
+failure to arm is written to stderr so it is visible.
 """
 import faulthandler
 import sys
@@ -19,11 +33,23 @@ import threading
 import time
 from pathlib import Path
 
-# Weight of the newest sample. 0.3 moves clearly toward a new measurement (the
-# estimate follows a changed workload within a few requests) while one outlier
+# Weight of the newest sample. 0.3 is a JUDGEMENT, not a measurement: chosen so the
+# estimate follows a changed workload within a few requests while one outlier
 # request cannot dominate it.
 _EMA_ALPHA = 0.3
 _POLL_S = 1.0  # python-arm poll period
+
+# Why s_per_position needs a filter (measured over all 308 usable rows of
+# logs/run-*/requests.jsonl, new = prompt_tokens - prefix_match_tokens): the raw
+# ttft_s/new spans 0.000195-0.365 s/position, a 1870x spread, because a near-full
+# prefix HIT charges its fixed KV-restore cost to the few positions actually new
+# (matched>=0.5: n=53, median 0.277; matched<0.5: n=255, median 0.00610; worst row
+# 13940 prompt, 13915 matched, ttft 9.135 s -> 0.365). Keeping only samples with
+# matched_fraction < 0.5 and new_positions >= min_positions leaves 235 rows
+# (min_positions in 64..256) with a 5.5x spread, median 0.00611. An EMA of that is
+# median-like: margin 3 x 30000 positions x 0.00611 = ~549 s, under the 369-602 s
+# symptom under investigation; a max-based estimator would give ~2800 s.
+_MATCHED_FRACTION_MAX = 0.5
 
 
 def _ema(old, sample):
@@ -31,23 +57,26 @@ def _ema(old, sample):
 
 
 class ProgressEstimate:
-    """EMAs over COMPLETED requests, fed from the requests.jsonl row's numbers."""
+    """EMAs over COMPLETED requests, fed from the requests.jsonl row's numbers.
+
+    Pure arithmetic: callers pass numbers (None only where the row can hold null).
+    Nothing is swallowed here -- a swallow would hide a missing guard.
+    """
 
     def __init__(self):
         self._spp = None
         self._spt = None
 
-    def note_request(self, ttft_s, new_positions, tokens, wall_s):
-        try:
-            # A null ttft_s is a request that never reached a token: no information.
-            if ttft_s is None:
-                return
-            if new_positions and new_positions > 0:
-                self._spp = _ema(self._spp, ttft_s / new_positions)
-            if tokens and tokens > 1:
-                self._spt = _ema(self._spt, (wall_s - ttft_s) / (tokens - 1))
-        except Exception:
-            pass
+    def note_request(self, ttft_s, new_positions, tokens, wall_s, *,
+                     matched_fraction, min_positions):
+        # A null ttft_s is a request that never reached a token: no information.
+        if ttft_s is None:
+            return
+        if new_positions > 0 and new_positions >= min_positions \
+                and matched_fraction < _MATCHED_FRACTION_MAX:
+            self._spp = _ema(self._spp, ttft_s / new_positions)
+        if tokens > 1:
+            self._spt = _ema(self._spt, (wall_s - ttft_s) / (tokens - 1))
 
     def s_per_position(self):
         return self._spp
@@ -56,28 +85,38 @@ class ProgressEstimate:
         return self._spt
 
 
-def derive_timeout(est, new_positions, cap, *, margin, bootstrap_s):
-    """margin * (prefill + decode to the cap), floored at bootstrap_s.
+def derive_gap(est, new_positions, *, phase, margin, prefill_floor_s, decode_floor_s):
+    """Longest tolerated gap without a token, in seconds.
 
-    bootstrap_s is an operator/hardware-scale constant (how long the operator is
-    willing to wait with nothing measured), never a model number.
+    prefill: margin * new_positions * s_per_position, floored at prefill_floor_s.
+    decode:  margin * s_per_token, floored at decode_floor_s.
+    Nothing measured -> the floor. The floors are operator/hardware-scale constants
+    (how long the operator will wait with nothing measured), never model numbers.
     """
+    if phase == "prefill":
+        spp = est.s_per_position()
+        return prefill_floor_s if spp is None else max(prefill_floor_s, margin * new_positions * spp)
+    if phase == "decode":
+        spt = est.s_per_token()
+        return decode_floor_s if spt is None else max(decode_floor_s, margin * spt)
+    raise ValueError(f"unknown phase {phase!r}")
+
+
+def _warn(msg):
     try:
-        spp, spt = est.s_per_position(), est.s_per_token()
-        if spp is None or spt is None:
-            return bootstrap_s
-        return max(bootstrap_s, margin * (new_positions * spp + cap * spt))
+        print(f"stallwatch: {msg}", file=sys.stderr, flush=True)
     except Exception:
-        return bootstrap_s
+        pass
 
 
 class StallWatch:
-    def __init__(self, run_dir, est, margin, bootstrap_s, enabled=True,
-                 dumper=faulthandler, clock=time.monotonic):
+    def __init__(self, run_dir, est, margin, prefill_floor_s, decode_floor_s,
+                 enabled=True, dumper=faulthandler, clock=time.monotonic):
         self.est = est
         self.dumps_written = 0  # python-arm dumps only; the C arm cannot be counted
         self._margin = margin
-        self._bootstrap_s = bootstrap_s
+        self._prefill_floor_s = prefill_floor_s
+        self._decode_floor_s = decode_floor_s
         self._enabled = enabled
         self._dumper = dumper
         self._clock = clock
@@ -90,57 +129,77 @@ class StallWatch:
         self._request_id = None
         self._last_progress = 0.0
         self._seen_token = False
-        self._prefill_limit = bootstrap_s
-        self._decode_limit = bootstrap_s
+        self._prefill_gap = prefill_floor_s
+        self._decode_gap = decode_floor_s
 
     def _out(self):
         if self._file is None and self._path is not None:
-            self._file = open(self._path, "a", buffering=1)  # open for the process's life
+            try:
+                self._file = open(self._path, "a", buffering=1)  # open for the process's life
+            except Exception as e:
+                _warn(f"cannot open {self._path}: {e!r}; dumping to stderr")
+                self._path = None
         return self._file if self._file is not None else sys.stderr
 
-    def arm(self, request_id, new_positions, cap):
+    def _schedule_c(self, gap):
+        # A second dump_traceback_later call replaces the previous timer.
+        try:
+            self._dumper.dump_traceback_later(gap, repeat=True, file=self._out(), exit=False)
+        except Exception as e:
+            _warn(f"C arm not armed for {self._request_id}: {e!r}")
+
+    def arm(self, request_id, new_positions):
         if not self._enabled:
             return
+        self.disarm()
         try:
-            self.disarm()
-            spp, spt = self.est.s_per_position(), self.est.s_per_token()
-            # Python-arm gaps are floored at bootstrap_s so a legitimate prefill
-            # (no tokens by construction) can never trip it.
-            self._prefill_limit = self._bootstrap_s if spp is None else max(
-                self._bootstrap_s, self._margin * new_positions * spp)
-            self._decode_limit = self._bootstrap_s if spt is None else max(
-                self._bootstrap_s, self._margin * spt)
-            timeout = derive_timeout(self.est, new_positions, cap, margin=self._margin,
-                                     bootstrap_s=self._bootstrap_s)
-            out = self._out()
-            out.write(f"stallwatch armed request_id={request_id} c_arm_timeout_s={timeout}\n")
+            self._prefill_gap = derive_gap(
+                self.est, new_positions, phase="prefill", margin=self._margin,
+                prefill_floor_s=self._prefill_floor_s, decode_floor_s=self._decode_floor_s)
+            self._decode_gap = derive_gap(
+                self.est, new_positions, phase="decode", margin=self._margin,
+                prefill_floor_s=self._prefill_floor_s, decode_floor_s=self._decode_floor_s)
             self._request_id = request_id
             self._last_progress = self._clock()
             self._seen_token = False
             self._fired = False
-            self._dumper.dump_traceback_later(timeout, repeat=True, file=out, exit=False)
+            self._armed = True  # before scheduling, so a raise below is still cancelled by disarm
+            try:
+                self._out().write(f"stallwatch armed request_id={request_id} "
+                                  f"prefill_gap_s={self._prefill_gap} decode_gap_s={self._decode_gap}\n")
+            except Exception as e:
+                _warn(f"cannot write arm line: {e!r}")
+            self._schedule_c(self._prefill_gap)
             stop = threading.Event()
             self._stop = stop
-            self._armed = True
             threading.Thread(target=self._loop, args=(stop,), daemon=True,
                              name="stallwatch").start()
-        except Exception:
-            pass
+        except Exception as e:
+            _warn(f"python arm not armed for {request_id}: {e!r}")
 
     def note_token(self):
-        self._last_progress = self._clock()
-        self._seen_token = True
+        """Per-token hot path: progress happened, restart the gap."""
+        if not self._armed:
+            return
+        try:
+            self._last_progress = self._clock()
+            self._seen_token = True
+            self._schedule_c(self._decode_gap)
+        except Exception:
+            pass
 
     def disarm(self):
         try:
-            if self._stop is not None:
-                self._stop.set()
-            if self._armed:
+            with self._lock:
+                was_armed = self._armed
+                self._armed = False
+                stop, self._stop = self._stop, None
+            if stop is not None:
+                stop.set()
+            if was_armed:
                 self._dumper.cancel_dump_traceback_later()
-            self._armed = False
-            self._stop = None
-        except Exception:
-            pass
+        except Exception as e:
+            _warn(f"disarm failed: {e!r}")
 
     def _loop(self, stop):
         while not stop.wait(_POLL_S):
@@ -152,7 +211,7 @@ class StallWatch:
             with self._lock:
                 if not self._armed or self._fired:
                     return
-                limit = self._decode_limit if self._seen_token else self._prefill_limit
+                limit = self._decode_gap if self._seen_token else self._prefill_gap
                 gap = self._clock() - self._last_progress
                 if gap <= limit:
                     return
@@ -162,5 +221,5 @@ class StallWatch:
                           f"no token for {gap:.1f}s (limit {limit:.1f}s)\n")
                 self._dumper.dump_traceback(file=out, all_threads=True)
                 self.dumps_written += 1
-        except Exception:
-            pass
+        except Exception as e:
+            _warn(f"python arm check failed: {e!r}")
