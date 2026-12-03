@@ -15,7 +15,7 @@ from starlette.background import BackgroundTask
 from .chat import NoChatTemplate, TemplateLacksToolSupport
 from . import envinfo, reqlog
 from .engine import CancelToken, EngineHandle, QueueFull
-from .logs import capture_stdio, collected_warnings, new_run_dir
+from .logs import capture_stdio, collected_warnings, new_run_dir, sink_recoveries
 from .scheduler import BatchScheduler, Job
 from .schemas import (ChatCompletionChunk, ChatCompletionRequest,
                       ChatCompletionResponse, Choice, ChunkChoice, Delta,
@@ -850,6 +850,27 @@ def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
             request.headers.get("user-agent"),
             forwarded=any(h in request.headers for h in FORWARDING_HEADERS))
         meter = WireMeter(make_completion_id(), client=shape)
+        # The ONE arrival record, written before any refusal branch below so
+        # a refusal appears in both files and the invariant stays "an arrival
+        # with no requests.jsonl row is a request that never ended" (rows are
+        # written when a request ENDS; a hang or a SIGKILL writes none). Do not
+        # add a second write site "where more is known": two writers is how a
+        # field ends up null because one of them forgot an argument.
+        # `prompt_tokens` is null by design -- the prompt is not rendered yet at
+        # mint time, and the row that lands later (and the session log's REQ
+        # line) carries it. Ids, counts, times and booleans only: no prompt, no
+        # completion, no raw user-agent or IP. Guarded on its own so building
+        # the record can never turn a request into a 500.
+        try:
+            reqlog.write_arrival(getattr(e, "log_dir", None), {
+                "id": meter.id,
+                "session": getattr(req, "session_key", None),
+                "stream": resolve_stream(req, getattr(app.state, "config", None)),
+                "prompt_tokens": None,
+                "sink_recoveries": sink_recoveries(),
+            })
+        except Exception:                       # noqa: BLE001 -- never on this path
+            pass
         # Idempotent (BatchScheduler.start() no-ops once a dispatch task
         # exists): the lifespan already started it in real use. An engine
         # injected without ever running lifespan (TestClient used without

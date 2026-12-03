@@ -208,3 +208,30 @@ def test_diff_refuses_a_non_monotonic_key():
         reqlog.diff(snap, snap, "expert_ram_hits")
     with pytest.raises(AssertionError):
         reqlog.diff(snap, snap, "peak_vram_gb_process")
+
+
+def test_write_arrival_appends_one_line_per_request(tmp_path):
+    reqlog.write_arrival(tmp_path, {"id": "chatcmpl-a", "session": "s1", "stream": True})
+    reqlog.write_arrival(tmp_path, {"id": "chatcmpl-b", "session": "s1", "stream": False})
+    lines = (tmp_path / "arrivals.jsonl").read_text().splitlines()
+    assert [json.loads(x)["id"] for x in lines] == ["chatcmpl-a", "chatcmpl-b"]
+    # `ts` is stamped by the writer when the caller did not.
+    assert all("ts" in json.loads(x) for x in lines)
+
+
+def test_write_arrival_keeps_a_caller_supplied_ts(tmp_path):
+    reqlog.write_arrival(tmp_path, {"id": "chatcmpl-a", "ts": "T"})
+    assert json.loads((tmp_path / "arrivals.jsonl").read_text())["ts"] == "T"
+
+
+def test_write_arrival_is_a_no_op_without_a_log_dir(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    reqlog.write_arrival(None, {"id": "chatcmpl-a"})
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_write_arrival_never_raises(tmp_path):
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    # a log_dir that is a regular file: mkdir/open must fail, quietly
+    reqlog.write_arrival(blocker, {"id": "chatcmpl-a"})

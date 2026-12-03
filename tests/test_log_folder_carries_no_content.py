@@ -161,6 +161,9 @@ def test_the_run_directory_holds_the_whole_support_artifact(run_dir):
     assert "env.json" in names
     assert "server.log" in names
     assert "requests.jsonl" in names
+    # arrivals.jsonl is scanned by the canary test below like every other file;
+    # naming it here keeps that scan from passing by the file going missing.
+    assert "arrivals.jsonl" in names
     assert any(n.startswith("sessions/") for n in names), names
     assert all(p.stat().st_size > 0 for p in _files(run_dir)), names
 

@@ -211,3 +211,32 @@ def write_row(log_dir, row: dict) -> None:
             f.write(json.dumps(row, default=str) + "\n")
     except Exception:                           # noqa: BLE001 -- never on this path
         pass
+
+
+def write_arrival(log_dir, row: dict) -> None:
+    """Append one line to `<log_dir>/arrivals.jsonl` when a request ARRIVES.
+
+    `write_row` fires when a request ENDS, so a request that never ends -- hung
+    in a kernel, or SIGKILLed mid-flight -- leaves no trace in requests.jsonl.
+    This is the other half: every arrival id should eventually appear as a
+    requests.jsonl row, and one that does not is the orphan.
+
+    Same contract as `write_row`, for the same reasons: never raises (it runs
+    on the request's entry path, where a full disk must not become a 500), and
+    `log_dir` of None is a no-op so a library caller gets no files in its
+    working directory. `ts` is stamped here when the caller did not, so the
+    timestamp cannot be forgotten by a caller.
+    """
+    if log_dir is None:
+        return
+    try:
+        if "ts" not in row:
+            from datetime import datetime, timezone
+            row = {"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                   **row}
+        path = Path(log_dir) / "arrivals.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a") as f:
+            f.write(json.dumps(row, default=str) + "\n")
+    except Exception:                           # noqa: BLE001 -- never on this path
+        pass

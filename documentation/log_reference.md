@@ -59,6 +59,21 @@ Every row also carries `batch`: `null` for a request run on its own, or
 `{"n": <int>, "members": [<session_key>, ...]}` when the dispatcher
 ran it together with `n - 1` other requests as one batch.
 
+**`arrivals.jsonl`** is the file for the one state `requests.jsonl` cannot show. A
+`requests.jsonl` row is written when a request **ends** — completed, refused,
+raised or abandoned (the route-level refusals are written by `_refusal_row`,
+`app.py`) — so a request that never ends, because it hung or because the process was
+SIGKILLed mid-flight, leaves no row at all. `arrivals.jsonl` gets one line the moment
+the chat-completions route mints the request's id, before any refusal check, so a
+refused request appears in both files. The join key is `id` (the `chatcmpl-...` the
+client was given): **an `id` in `arrivals.jsonl` with no `requests.jsonl` row is a
+request that never ended.** A request still running when you look is in the same
+state, so read it after the server has stopped or been idle. Each line carries `ts`, `id`, `session`,
+`stream` (resolved), `prompt_tokens` (always `null` — the prompt is not rendered yet
+when the arrival is written; the row has it) and `sink_recoveries` (how many times
+`server.log`'s sink has been reopened in this process). Ids, counts, times and
+booleans only: no prompt, completion, user-agent or IP.
+
 **`id`** is the `chatcmpl-...` string the client was given — on the row, and on
 this request's `REQ`/`TTFT`/`DONE` lines in `sessions/<id>.log`. That file also
 receives the stdout pump's lines (the `total=… io_wait=…` token summaries the

@@ -702,3 +702,93 @@ def test_a_cancelled_nonstreaming_request_still_records_ttft(tmp_path):
     r = rows(tmp_path)
     assert r[0]["finish"] == "cancelled"
     assert r[0]["ttft_s"] is not None and r[0]["ttft_s"] <= r[0]["wall_s"]
+
+
+class _BlockingM(M):
+    """generate() parks until the test releases it -- a request that has not
+    ended, which is what a hang or a SIGKILL looks like from the log folder."""
+    def __init__(self):
+        super().__init__()
+        import threading
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def generate(self, **kw):
+        self.entered.set()
+        assert self.release.wait(timeout=60), "the test never released generate"
+        return super().generate(**kw)
+
+
+def _arrival_client(tmp_path, monkeypatch, model, **cfg_over):
+    import vaayu.auto_model as am
+    import vaayu.gpu_audit as ga
+    from fastapi.testclient import TestClient
+    from vaayu.server.app import ServerConfig, create_app
+
+    class FakeAutoModel:
+        @staticmethod
+        def from_pretrained(path, **kwargs):
+            return model
+
+    # The established pattern (tests/test_reqlog_refusals.py `no_real_load`).
+    monkeypatch.setattr(am, "AutoModel", FakeAutoModel)
+    monkeypatch.setattr(ga, "audit", lambda **kw: [])
+    run = tmp_path / "run-test"
+    (run / "sessions").mkdir(parents=True)
+    cfg = ServerConfig(model_path="/ckpt", log_dir=str(tmp_path),
+                       capture_stdio=False, default_stream=False, **cfg_over)
+    app = create_app(cfg)
+    c = TestClient(app)
+    c.__enter__()
+    app.state.engine = EngineHandle(model, log_dir=run)
+    app.state.scheduler.engine = app.state.engine
+    return c, run
+
+
+def _lines(path):
+    return [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
+
+
+def test_a_request_that_never_ends_leaves_an_arrival_with_no_row(tmp_path, monkeypatch):
+    # A hung or SIGKILLed request writes no requests.jsonl row by contract
+    # (rows are written when a request ENDS). The arrival is what names it.
+    import threading
+    import vaayu.server.app as app_mod
+    monkeypatch.setattr(app_mod, "make_completion_id", lambda: "chatcmpl-x")
+    model = _BlockingM()
+    c, run = _arrival_client(tmp_path, monkeypatch, model)
+    body = {"model": "m", "session_id": "s-hang", "stream": False,
+            "messages": [{"role": "user", "content": "hi"}]}
+    t = threading.Thread(
+        target=lambda: c.post("/v1/chat/completions", json=body), daemon=True)
+    t.start()
+    try:
+        assert model.entered.wait(timeout=30), "generate was never reached"
+        arrivals = [r["id"] for r in _lines(run / "arrivals.jsonl")]
+        rows_now = [r["id"] for r in _lines(run / "requests.jsonl")]
+        assert arrivals == ["chatcmpl-x"]
+        assert rows_now == []
+        a = _lines(run / "arrivals.jsonl")[0]
+        assert a["session"] == "s-hang" and a["stream"] is False
+        assert a["prompt_tokens"] is None, "unknown at mint time -- never guessed"
+        assert isinstance(a["sink_recoveries"], int)
+    finally:
+        model.release.set()
+        t.join(timeout=30)
+        c.__exit__(None, None, None)
+    # once the request ends, the arrival id is joined by a row: no orphan
+    assert [r["id"] for r in _lines(run / "requests.jsonl")] == ["chatcmpl-x"]
+
+
+def test_a_refused_request_appears_in_both_files(tmp_path, monkeypatch):
+    import vaayu.server.app as app_mod
+    monkeypatch.setattr(app_mod, "make_completion_id", lambda: "chatcmpl-r")
+    c, run = _arrival_client(tmp_path, monkeypatch, M(), require_session_id=True)
+    try:
+        r = c.post("/v1/chat/completions", json={
+            "model": "m", "messages": [{"role": "user", "content": "hi"}]})
+        assert r.status_code == 400
+    finally:
+        c.__exit__(None, None, None)
+    assert [x["id"] for x in _lines(run / "arrivals.jsonl")] == ["chatcmpl-r"]
+    assert [x["id"] for x in _lines(run / "requests.jsonl")] == ["chatcmpl-r"]
