@@ -376,17 +376,23 @@ def test_the_decode_gap_is_governed_by_the_decode_floor_not_the_prefill_one(tmp_
         w.disarm()
 
 
-def test_the_shipped_decode_floor_sits_between_its_two_measured_bounds():
-    """60 s is not a round number, it is bracketed by two measurements:
-    3.4x above Vaayu's worst measured wire silence (17.66 s -- from this row's
-    design doc, `docs/superpowers/specs/2026-11-25-D3-signal-stop-and-orphan-hang-design.md:72`,
-    NOT re-measured in this work), so a legitimately slow turn does not trip it,
-    and 5x under Rudra's 300 s default inter-chunk timeout
+def test_the_shipped_decode_floor_is_pinned_between_its_two_bounds():
+    """60 s is pinned against two numbers, and NEITHER is a measured worst-case
+    token: the worst single-token decode gap is UNMEASURED (settling it needs
+    per-token gap instrumentation that does not exist).
+    Lower bound: 17.66 s is a WIRE silence (SSE inter-chunk, keepalive-bounded,
+    spanning prefill-to-first-chunk), NOT a decode token gap. It comes from this
+    row's design doc, `docs/superpowers/specs/2026-11-25-D3-signal-stop-and-orphan-hang-design.md:72`,
+    and was NOT re-measured; its run folder is gone, so where in a request it
+    fell is not re-checkable (the worst across the 304 surviving rows carrying
+    `wire.max_silence_s` is 13.80 s). The floor is ~113x the measured MEAN token
+    (0.5297 s/token cold).
+    Upper bound: 5x under Rudra's 300 s default inter-chunk timeout
     (`src/rudra/config/schema.py:345`, the separate RudraAnvil repo), so the
     dump exists BEFORE the client disconnects."""
     assert config.STALL_DUMP_DECODE_FLOOR_S > 17.66, (
-        "below Vaayu's worst measured wire silence a slow turn costs a "
-        "spurious traceback")
+        "at or below the largest wire silence a client has seen (17.66 s, a "
+        "wire silence, not a token gap) a slow turn risks a spurious traceback")
     assert config.STALL_DUMP_DECODE_FLOOR_S < 300.0, (
         "at or above Rudra's default inter-chunk timeout the evidence arrives "
         "after the client has already given up")

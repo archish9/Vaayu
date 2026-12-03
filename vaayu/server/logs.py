@@ -678,8 +678,8 @@ def capture_stdio(log_path, rotate_mb: int = 50):
                         f"server cannot hang on it, but lines may be missing from "
                         f"server.log and sessions/*.log. This warning prints once.\n"
                     ).encode("utf-8", "replace"))
-                except OSError:
-                    pass                     # console already gone
+                except Exception:
+                    pass                     # console gone, or e's __repr__ raised
 
     drain_bytes = _DRAIN_TOKEN.encode()
 

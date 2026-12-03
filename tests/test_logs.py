@@ -1208,3 +1208,31 @@ def test_a_raising_emit_cannot_kill_the_pump_or_block_the_writer(tmp_path):
     assert text.count("x" * 1023) == 1300
     # Reported once, on the console fd, not through the pipe the pump drains.
     assert out.stdout.count("could not be emitted") == 1
+
+
+# Hardening of the once-only failure report: it formats `{e!r}`, and an exception
+# whose __repr__ raises must not escape _emit_guarded and kill the pump. Same
+# script as above, raising such an exception from inside _emit.
+_REPR_RAISES_SCRIPT = PUMP_SURVIVES_SCRIPT.replace(
+    'raise ValueError("emit exploded")',
+    'raise _BadRepr("emit exploded")').replace(
+    "seen = {{", """class _BadRepr(Exception):
+    def __repr__(self):
+        raise RuntimeError("repr exploded")
+
+
+seen = {{""", 1)
+
+
+def test_an_exception_whose_repr_raises_cannot_kill_the_pump(tmp_path):
+    assert "_BadRepr" in _REPR_RAISES_SCRIPT
+    log = tmp_path / "server.log"
+    out = subprocess.run(
+        [sys.executable, "-c", _REPR_RAISES_SCRIPT.format(
+            repo=str(Path(__file__).resolve().parents[1]), path=str(log))],
+        capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr
+    assert "WRITER-DONE emit_failures=1" in out.stderr
+    text = log.read_text()
+    assert "LAST-LINE" in text
+    assert text.count("x" * 1023) == 1300
