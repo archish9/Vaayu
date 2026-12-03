@@ -20,6 +20,165 @@ it to `todo.md`.
 
 ---
 
+## ARCHIVE — closed parts of `[bug] SIGNAL-STOP-IGNORED`, 2026-12-03 (**the row itself STAYS OPEN in `todo.md`**)
+
+**D3 ran instrument-first on 2026-12-03: 13 commits `fa71d87..30b4fb2` on branch `d3-signal-stop-instrument`
+(UNMERGED). The instrument shipped and is reachable; the HANG DID NOT REPRODUCE, so no fix was built and the
+row stays OPEN in `todo.md` with its verdict, its numbers, its re-open condition and its stop rule — read it
+there first.** Archived here is what CLOSED: the `server.log` silent-death sub-bug (fixed), the orphan record
+(shipped), both dump arms behind a knob (shipped), the signal-path guard test (pinned), and the 2026-12-03
+fact re-audit (spent). The text below is the row's own wording as it stood at `30b4fb2`, kept verbatim because
+it is the only record of the field evidence — several of its `file:line` anchors have ALREADY drifted
+(`_install_signal_cancel` went 275 -> 276 -> `app.py:323` inside one day), and `requests.jsonl`'s own framing
+has moved on: the sub-bug below is FIXED and the orphan is now self-reporting via `arrivals.jsonl`.
+**Re-open any part by moving it back to `todo.md`.**
+
+### The row's pre-close text, verbatim at `30b4fb2` (a SNAPSHOT — the live row is in `todo.md`)
+
+#### [bug] SIGNAL-STOP-IGNORED — a server survived both SIGINT and SIGTERM; found 2026-11-24 while cycling boots for RUDRA-CTX-COMPACTION. **PREMISE CORRECTED: it was NOT idle**
+
+**BUILD DOC (self-contained, build it cold):** `docs/superpowers/specs/2026-11-25-D3-signal-stop-and-orphan-hang-design.md` — **D3 of 8.** Run it AFTER D1: in the killed arm `anon` was reclaimed to 0.02 GB, so memory thrash is half the symptom. `py-spy` and every ptrace profiler are FORBIDDEN here — use `faulthandler.dump_traceback_later` or an in-process watchdog.
+
+**2026-12-03 — FACT RE-AUDIT DONE AND APPROACH CHOSEN BY THE USER: INSTRUMENT FIRST.** Five of the build doc's Vaayu-side facts were STALE and are corrected in the doc in place: `config_local.py` md5 (`bbabfcc…` -> **`caae6ccf7fd13745458e96b3e3909b79`**, and `DEFAULT_STREAM` is GONE since D1, so this box defaults to `stream=true`); all four `app.py` anchors (`_install_signal_cancel` 275 -> **276**, installed 588 -> **687**, ordering comment 611 -> **706-719**, `_teardown` 318 -> **319**); the suite floor (`4242/92/1` of 2026-11-09 -> D6's **4535 passed, 94 skipped, 0 failed**, dense gate 8 tests); and the row pairing (it no longer travels with `HOST-RAM-CEILING`, which closed 2026-12-02). **§4's PRIMARY EVIDENCE IS DELETED FROM DISK** — `run-2026-11-24T03-22-54Z`, `…T06-39-*Z` and `…T08-13-45Z` are all gone (earliest surviving 11-24 folder is `10-45-20Z`), so the 45/44, 29/28 and 27/26 POST-vs-row counts are handoff testimony, not re-countable files.
+
+**[bug] NEW, found 2026-12-03 while re-checking that instrument, and IN SCOPE for D3 (the user's call — it is the instrument D3 depends on): `server.log` can stop mid-run SILENTLY.** Measured on the one surviving neighbour run `logs/run-2026-11-24T10-45-20Z`: `server.log` holds **5** POST access lines, last line of any kind **11:00:50.857Z**, 441,617 B, no `server.log.1` (limit 50 MB) and no error line — while `requests.jsonl` holds **21** completed rows to **11:32:02Z** and `sessions/98118f019029-architect.log` takes **2,090 further pump-routed `[VAAYU-IO] token summary` lines after 11:01Z**, last 11:32:02.293Z. So the pump thread and `_emit` ran for 31 more minutes and ONLY the server.log sink died. Cause in code: `_emit`'s sink write is `except OSError: pass` and **never reopens** (`vaayu/server/logs.py:516-525`, write at `:522`), while `_session_write` self-heals by dropping its handle (`:331-332`). **NARROWED by the builder check, same day:** `_emit` keeps the SAME handle, so a TRANSIENT error recovers by itself on the next line — 31 min of silence needs either (i) a PERSISTENT fd-specific failure raising on all ~2,090 later writes (reopening cures it; a fresh open in that directory succeeded at 11:06, so the dir was writable), or (ii) a write that **stopped raising at all** because the fd was closed and reused elsewhere (`vaayu_rust` opens/closes O_DIRECT fds), bytes landing in another inode — reopening changes NOTHING there and the defect is process-wide fd safety. No errno was ever observed; the fix must cover both (self-heal + an amortised `st_dev`/`st_ino` liveness check). Consequence: with `requests.jsonl` a survivorship filter (completed requests only) and `server.log` able to die quietly, **an orphan can be invisible in BOTH** — and REQ/DONE in `sessions/<id>.log` (written direct, 15/15 in that run) is the only surviving trace, needing a session key and a two-file diff. Doc task order is now: floor -> sink self-heal (test must fail pre-fix) -> arrival record in the run folder keyed on the request `id`, NOT a start row in `requests.jsonl` (D4/D6 consumers depend on one-row-per-completed-request) -> both dump arms behind a knob (`faulthandler.dump_traceback_later` is the load-bearing one: its timer is a C thread that does not need the GIL, so it is the only arm that fires if the GIL hypothesis holds) -> reproduce -> fix -> guard -> ledger. Accept is SPLIT: the instrument closes on its own tests even if the hang never reproduces. **FOUR USER DECISIONS, 2026-12-03:** (1) memory-induced starvation under the 28 GiB cap is **IN SCOPE and fixed in D3** (D1 closed the OOM, not liveness under pressure; precedent `docs/2026-11-19-rudra-health-hang-memoryhigh-throttle.md`), so the reproduction also drives the cgroup toward its cap; (2) the `faulthandler` arm ships **ON by default with a DERIVED threshold** (`max_seq_len` x measured per-position prefill cost — a flat low value would flood the folder, since legitimate prefill silence reaches ~220 s at 32768); (3) **the USER runs the `systemctl` verification** — Claude does not enable/start the unit (today `disabled`/`inactive`, hand-edited away from `scripts/install-vaayu-service.sh:101`, boot-loop risk on record) and does not re-run the installer; (4) if the frame lands in a `vaayu_rust` io_uring wait -> build a **Rust-side completion watchdog** (private repo, wheel rebuild, PyPI wheel-only release); the deferred `7.0.0-28` boot **stays deferred**. **Also corrected:** this row's "completed requests only" was too narrow — `requests.jsonl` holds a row whenever a request ENDS (refused rows exist, `_refusal_row` `app.py:361`); the gap is a request that NEVER ends. And `env.json` cannot carry a mid-run warning (`envinfo.write` has one caller, `app.py:684`, boot-only), so the sink's death is reported to the session log + task 3's file. The existing silence check (`app.py:1173`, `max(3 x keepalive, 45 s)`) is **dead code in practice** by its own comment at `:1166-1169` (heartbeat chunks reset the span) and has no non-streaming arm, which is why the orphans warned nothing — the new watchdog keys on TOKENS PRODUCED and covers both paths.
+
+**CORRECTION 2026-11-24, same day.** This row was filed as "an IDLE server ignored signals". It was not
+idle: `run-2026-11-24T08-13-45Z` logged 27 POSTs against 26 completed rows, and its orphan request went
+quiet at 09:03:46 — so the process had been 77 minutes inside a request that had stopped producing
+tokens, burning 59 % CPU, when the signals were sent. **The hang and the ignored signal are ONE bug**:
+the Python-level handler cannot run because the engine is stuck in the native call. **Tracked HERE, in
+this row** — it used to be tracked alongside `[bug] HOST-RAM-CEILING`, which closed 2026-12-02 (full text
+in `todo-backlog.md`, "ARCHIVE — rows closed 2026-12-02"); that closure explicitly does NOT cover the
+hang. Likely cause of Rudra's `StreamChunkTimeout` reports (721 s).
+
+**What happened.** Server loaded, 69 min idle (last token 09:03:46Z, no request in flight), pid 190431.
+`kill -INT` -> nothing: no log line, pid unchanged 180 s later. `kill -TERM` -> nothing: still alive 30 s
+later, no `Shutting down` from uvicorn, nothing new in `server.log` or the journal. `SIGKILL` was the only
+thing that worked. Main thread was `R` at 59 % CPU the whole time (the 17 other threads `S`).
+
+**Why it matters.** `vaayu.service` sets `KillSignal=SIGINT` and `TimeoutStopSec=120`, so a `systemctl
+stop` or `restart` on this box waits the full 120 s and then SIGKILLs — the graceful path
+(`_install_signal_cancel` -> uvicorn's handler -> lifespan `_teardown`, `server/app.py:274`) does not run,
+so the last KV appends are never flushed and `engine.cancel_all()` never fires.
+
+**Hypothesis, NOT yet proved:** a Python-level signal handler only runs between bytecodes, so a native
+call that holds the GIL (the main thread was burning CPU with nothing to serve) defers it indefinitely.
+Same family as the GIL floor already recorded on `/health` (SSE-PREFILL-HEARTBEAT 2a, deferred).
+
+**Next step:** reproduce on an idle load (any model), then `py-spy dump` is NOT available here
+(`io_uring_cqe_overflow_bug`: ptrace profilers corrupt the ring) — use `faulthandler.dump_traceback_later`
+or a SIGQUIT-free in-process watchdog thread to name the native call that is spinning.
+
+### What the closed parts delivered (the detail behind `todo.md`'s one-line verdicts)
+
+- **The sink (`2e133fc`, `67a7995`; 7 review findings, 1 fix round).** The silent-death mechanism was
+  `_emit`'s `except OSError: pass` with no reopen, while the sibling `_session_write` self-heals by dropping
+  its handle. Two candidate field mechanisms were kept apart rather than guessed between, because no errno was
+  ever observed: **(i)** a PERSISTENT fd-specific failure raising on all ~2,090 later writes (reopening cures
+  it; a fresh open in that directory succeeded at 11:06, so the dir was writable), or **(ii)** a write that
+  **stopped raising at all** because the fd was closed and reused elsewhere (`vaayu_rust` opens and closes
+  O_DIRECT fds), bytes landing in another inode — reopening changes nothing there, and the defect is
+  process-wide fd safety. **The fix covers BOTH** (self-heal plus an amortised `st_dev`/`st_ino` liveness
+  check). The first attempt failed review for substituting a cached-at-open inode for the fd's LIVE inode,
+  which loses exactly case (ii); the shipped check does `os.fstat(handle.fileno())` vs `os.stat(path)` every
+  `LIVENESS_EVERY = 200` lines, which also makes rotation re-baselining moot by construction. A second
+  Critical: `_recovered()`'s warning sat OUTSIDE the try and could raise out of `_emit` and kill the pump —
+  the hang this row exists to end. Reopens are bounded; the degradation path was tested at 3 opens per 200
+  lines on a read-only dir.
+- **The orphan record (`02cfb56`, `723cc51`).** ONE write site, deliberately: the D6 two-writer bug class is
+  what made `ttft_s` null for a third of all rows. The arrival precedes all ten `_refusal_row` call sites, so
+  refusals appear in BOTH files and the orphan is the arrival ALONE. The Important found in review was the
+  reverse failure: the window between the arrival write and the route's protected try blocks had no row writer
+  (scheduler start, speculation notice, depth reads, `StreamingResponse` construction, `CancelToken`/
+  `create_task`), so a 500 there would have produced a FALSE orphan — a request that DID end, reported as one
+  that never did. Fixed by making the invariant TRUE (`_row_if_raised` writes `finish="error"` and re-raises)
+  rather than by hedging the documentation. Verified: no guarded statement can write a duplicate row, and a
+  `CancelledError` cannot land in that window because `BatchScheduler.start` only calls
+  `asyncio.ensure_future`, so its single `await` never suspends. A 422 appears in NEITHER file (it never
+  reaches the route body), and `documentation/log_reference.md` now says so.
+- **The dump arms (`12ac6e2`, `5ef4ce0`, `aefdd77`, `36a7967`, `94c5fb3`, `7b43b0c`, `94798bc`; 3 + 2 fix
+  rounds).** Two plan defects of the controller's own were killed by measurement and are recorded in the live
+  row (the 1870x per-position estimator, and a `cap`-scaled whole-request budget worth ~80 minutes). Three
+  more items were found by review and fixed in flight: a zero or tiny gap defeated the re-arm throttle
+  (`dump_traceback_later(0)` raises, 2,000 tokens produced 2,000 stderr lines and the fast path went
+  52.7 -> 882 ns, 17x) — so a non-positive gap is now REFUSED once at `arm`, the throttle has an absolute
+  0.05 s floor and warnings are rate-limited to one line per 5 s; the documented fire window was BACKWARDS
+  (measured with real `faulthandler` at gap 1.0 s: 0.765 s and 1.001 s, so it fires `0.75 x gap .. gap` after
+  the last token — never LATE, with a ~25 % EARLY risk after a token burst); and a late `note_token` could
+  schedule a repeating timer after `disarm` had cancelled one, closed with an EPOCH bumped under the lock by
+  both `arm` and `disarm` (disarm bumps BEFORE it cancels) and re-verified under the same lock in
+  `_schedule_c`. The threading contract `stallwatch.py` asserts was independently verified TRUE by measuring
+  thread idents at all three publish sites, and it NAMES the two things it depends on: `streaming.py:118`'s
+  join (which is not in a `finally`) and `scheduler.py:477`'s `engine._lock`. The per-token fast path measures
+  **65-71 ns** under both a fake and a real dumper.
+- **The signal guard (`8f2603e`, `30b4fb2`).** Purpose amended by the non-reproduction: it PINS today's
+  behaviour. The reviewer mutated `cancel_all()` to `pass` itself (3 of 8 tests failed), restored it and
+  re-confirmed green. The user's verification sheet was rejected on its FIRST pass as not runnable — its curl
+  sent no `session_id` against `REQUIRE_SESSION_ID=True`, so a human would have recorded a **false PASS** for
+  the exact case the sheet exists to test; `<PORT>` was unfilled; the expected journal wording was unobserved
+  and wrong in the dangerous direction (uvicorn 0.52.3 re-raises the captured SIGINT, so a NORMAL stop
+  probably logs `code=killed, status=2/INT`, which the sheet had listed as a FAIL cue); and it grepped for
+  "teardown", a word `_teardown` never prints. All four fixed, every journal line re-labelled UNOBSERVED, and
+  the verdict re-keyed on `Result=success` + elapsed + no orphan. The sheet lives in gitignored
+  `docs/2026-12-03-D3-systemd-verification.md`; its durable essentials are in the live row's open list.
+
+---
+
+## PARKED — D3 instrument minors (2026-12-03)
+
+**Thirteen review minors from D3, parked here rather than dropped (CLAUDE.md §6: backlog is not gone). None
+can cost a user a silent failure — the two that can are `[bug]` items in the live `[bug] SIGNAL-STOP-IGNORED`
+row (`_session_write`'s narrow `except`, and the recovery `print` on the pump thread). Each carries its
+re-open condition; re-open by moving it back to `todo.md`.**
+
+- [ ] **1. The reopen bound's RESET half is untested.** `tests/test_logs.py`'s degradation test stays inside
+  one liveness interval by construction, so "the failure count resets only at the next liveness interval" is
+  never exercised; it also asserts "no raise" only implicitly, and never checks that the session files keep
+  working. *Re-open: any change to `_MAX_REOPEN_FAILURES`, `LIVENESS_EVERY` or the reset point.*
+- [ ] **2. Dead `self.size = 0` after `_open()`** in `_ServerLogSink.write` (`vaayu/server/logs.py`, the line
+  after the rotation `_open()`): `_open` already sets `size` from an `fstat` of the file it just created.
+  Harmless, but it reads as live accounting. *Re-open: next edit to that method.*
+- [ ] **3. One new sink test carries no reason comment**, against that file's and that module's convention
+  (`test_rotation_rebaselines_identity_so_it_is_not_read_as_theft`). *Re-open: next edit to `tests/test_logs.py`.*
+- [ ] **4. The sink's `(OSError, ValueError)` catch is wider than its documented reason** — it spans
+  `os.replace` and `path.with_suffix(".log.1")` as well as the write, while the comment says only
+  "`ValueError`: write on a closed handle". Related and worth knowing for any consumer: `sink_recoveries`
+  counts every reopen, so a persistent WRITE failure with a writable directory (ENOSPC) inflates it by
+  `_MAX_REOPEN_FAILURES` per `LIVENESS_EVERY` lines — about **3 per 200 lines**. *Re-open: if anything ever
+  treats `sink_recoveries` as an exact count of distinct failures rather than a non-zero alarm.*
+- [ ] **5. `_arrival_client` duplicates `_route_client` and `_run_dir`** in `tests/test_reqlog_engine.py`
+  instead of parameterizing them, and hand-rolls `__enter__`/`__exit__` instead of that file's
+  `@contextmanager` pattern — so a raise in `__enter__` leaks the client. *Re-open: next edit to those
+  fixtures.*
+- [ ] **6. `vaayu/server/reqlog.py`'s module docstring still describes the module as `requests.jsonl` only.**
+  It owns `arrivals.jsonl` too now. *Re-open: next edit to that module's header.*
+- [ ] **7. The arrival hang test's `t.join(timeout=30)` is unasserted** and its `release.wait(60)` makes a
+  broken run cost a minute before it reports. *Re-open: if that test ever hangs or flakes.*
+- [ ] **8. `resolve_stream` sits outside the arrival's own try** (a trivial attribute read, so no arrival is
+  lost by it today). *Re-open: if `resolve_stream` ever gains a failure mode.*
+- [ ] **9. For a gap under 0.2 s the early-fire window exceeds 25 %** — the throttle's absolute floor is
+  0.05 s, and `0.05/gap > 25 % iff gap < 0.2 s`. Commented in `stallwatch.py` but untested, and unreachable
+  at the shipped `STALL_DUMP_DECODE_FLOOR_S = 60.0`. *Re-open: if a decode floor below 0.2 s is ever
+  configured.*
+- [ ] **10. The sizing comment in `stallwatch.py` writes `0.018865` as `0.01886`** (which rounds to 0.01887)
+  and omits the "above 369 s on 100.0 % of the trajectory" figure that sits beside the 86.4 % one. *Re-open:
+  next edit to that comment block.*
+- [ ] **11. The estimator's provenance comment (`vaayu/server/engine.py`, the `note_request` feed) names only
+  the non-positive `new_positions` hazard.** Under N>1 a member row's batch-wide `prefix_match_tokens` can
+  leave `new_positions` positive-but-too-small (inflating s/position) and batch-wide `wall_s` inflates
+  s/token N times per batch. **N>1-only, so worth zero today** per CLAUDE.md §8 — the server serves one
+  request at a time. *Re-open: if N>1 batching is ever wired into the server's live path.*
+- [ ] **12. The wiring's static guard is narrow** (`tests/test_stallwatch_wiring.py`): it detects only
+  `self._live_cancels = <non-empty>` ASSIGNMENTS, so a publish via `.append()` or an alias would pass while
+  leaving the new path unarmed, and it checks only that `.arm(`/`.disarm(` appear — not their order or
+  reachability. *Re-open: a fourth publish site, or any publish that is not a direct assignment.*
+- [ ] **13. `_warn_stall_dump_batching`'s `width > 1` would `TypeError` on a non-numeric
+  `max_batch_size`.** Load path only, and `ServerConfig` types the field. *Re-open: if that field ever
+  becomes untyped or operator-supplied as a string.*
+
+---
+
 ## ARCHIVE — rows closed 2026-12-02 (moved from `todo.md`)
 
 ### Done sub-items removed from live rows 2026-12-02 (at the USER's request)
