@@ -1015,3 +1015,102 @@ def test_a_session_log_uses_one_stamp_format_for_both_writers(tmp_path):
     assert re.match(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z ", pumped)
     first = (tmp_path / "sessions" / "s.log").read_text().split()[0]
     assert re.match(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$", first)
+
+
+# ── server.log sink must not die silently (D3 task 2) ────────────────────────
+# The sink's logic lives in logs._ServerLogSink so it is driven directly here:
+# capture_stdio dup2s fd 1/2, which would hijack pytest's own stdout, so the one
+# end-to-end fd test below runs in a subprocess like the other fd-level tests.
+
+def test_a_failing_server_log_write_recovers_on_the_next_line(tmp_path):
+    # The sink is reopened after a write raises OSError, so the NEXT line
+    # lands instead of the log dying for the life of the process.
+    from vaayu.server import logs
+    log = tmp_path / "server.log"
+    sink = logs._ServerLogSink(log, limit=10 ** 9)
+    before = logs.sink_recoveries()
+    sink.write(b"before-the-break\n")
+    sink.handle.close()                     # a closed handle raises on write
+    sink.write(b"lost-line\n")              # must not raise (ValueError, not OSError)
+    sink.write(b"after-the-break\n")
+    sink.close()
+    text = log.read_text()
+    assert "before-the-break" in text
+    assert "after-the-break" in text
+    assert logs.sink_recoveries() == before + 1
+
+
+def test_a_silently_replaced_server_log_inode_is_noticed(tmp_path):
+    # The field symptom: the sink's fd stops pointing at server.log with no
+    # error at all. Writes then vanish, so identity -- not errno -- is checked.
+    from vaayu.server import logs
+    log = tmp_path / "server.log"
+    sink = logs._ServerLogSink(log, limit=10 ** 9)
+    before = logs.sink_recoveries()
+    sink.write(b"first\n")
+    log.unlink()                            # the handle now names an unlinked inode
+    log.write_text("")                      # a DIFFERENT inode at the same path
+    for i in range(logs.LIVENESS_EVERY):    # amortised: not checked per line
+        sink.write(f"line-{i}\n".encode())
+    sink.close()
+    assert "line-" in log.read_text()
+    assert logs.sink_recoveries() == before + 1
+
+
+def test_rotation_rebaselines_identity_so_it_is_not_read_as_theft(tmp_path):
+    from vaayu.server import logs
+    log = tmp_path / "server.log"
+    sink = logs._ServerLogSink(log, limit=100)
+    before = logs.sink_recoveries()
+    for i in range(logs.LIVENESS_EVERY * 3):
+        sink.write(b"x" * 40 + b"\n")       # forces many rotations
+    sink.close()
+    assert (tmp_path / "server.log.1").exists()
+    assert logs.sink_recoveries() == before
+
+
+def test_a_permanently_unwritable_sink_degrades_to_silence(tmp_path, monkeypatch):
+    # Reopen-on-error must not become a retry storm on a read-only logs dir:
+    # the pump keeps draining, no raise, and opens stay bounded.
+    from vaayu.server import logs
+    log = tmp_path / "server.log"
+    sink = logs._ServerLogSink(log, limit=10 ** 9)
+    sink.handle.close()
+    attempts = []
+
+    def refuse(*a, **k):
+        attempts.append(a)
+        raise OSError("read-only file system")
+    monkeypatch.setattr(logs, "open", refuse, raising=False)
+    for _ in range(logs.LIVENESS_EVERY - 2):    # stay inside one interval
+        sink.write(b"x\n")                       # must never raise
+    assert len(attempts) <= logs._MAX_REOPEN_FAILURES
+
+
+STOLEN_INODE_SCRIPT = """
+import sys
+from pathlib import Path
+sys.path.insert(0, {repo!r})
+from vaayu.server import logs
+log = Path({path!r})
+restore = logs.capture_stdio(log)
+print("first")
+log.unlink()
+log.write_text("")
+for i in range(logs.LIVENESS_EVERY + 5):
+    print(f"line-{{i}}")
+sys.stdout.flush()
+restore()
+print("recoveries=%d" % logs.sink_recoveries())
+"""
+
+
+def test_fd_level_capture_survives_a_stolen_inode(tmp_path):
+    log = tmp_path / "server.log"
+    out = subprocess.run(
+        [sys.executable, "-c", STOLEN_INODE_SCRIPT.format(
+            repo=str(Path(__file__).resolve().parents[1]), path=str(log))],
+        capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr
+    assert "line-" in log.read_text()
+    assert "recoveries=1" in out.stdout

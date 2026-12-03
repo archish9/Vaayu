@@ -469,6 +469,114 @@ def uvicorn_log_config() -> dict:
     return cfg
 
 
+# The server.log sink. It was a bare handle behind `except OSError: pass`, so
+# one failed write (or an fd closed and reused elsewhere, which raises NOTHING)
+# left the log dead for the life of the process while every other sink kept
+# writing -- observed as server.log stopping 31 minutes before the run ended.
+
+# COST constant, not a model number: how many emitted lines pass between
+# identity checks (one `stat` + one `fstat`). Per-line would put two syscalls on
+# the pump that the generation thread feeds; this bounds a stolen-fd blackout to
+# this many lines.
+LIVENESS_EVERY = 200
+
+# Consecutive failures after which the sink stops reopening until the next
+# liveness interval: a read-only logs/ must degrade to silence, not a reopen
+# storm on every line.
+_MAX_REOPEN_FAILURES = 3
+
+_sink_recoveries = 0
+_recovery_announced = False
+
+
+def sink_recoveries() -> int:
+    """How many times server.log's sink has been reopened in this process."""
+    return _sink_recoveries
+
+
+class _ServerLogSink:
+    """Append-only handle on `log_path` that heals itself. Never raises from
+    `write` / `close`: logging must not become a request failure."""
+
+    def __init__(self, log_path, limit: int):
+        self.path = Path(log_path)
+        self.limit = limit
+        self.handle = None
+        self.size = 0
+        self.ident = None
+        self.lines = 0
+        self.failures = 0
+        self._open()                      # raises OSError: caller declines to capture
+
+    def _open(self) -> None:
+        handle = open(self.path, "ab", buffering=0)
+        st = os.fstat(handle.fileno())
+        self.handle, self.size, self.ident = handle, st.st_size, (st.st_dev, st.st_ino)
+
+    def _break(self) -> None:
+        try:
+            if self.handle is not None:
+                self.handle.close()
+        except (OSError, ValueError):
+            pass
+        self.handle = None
+        self.failures += 1
+
+    def _recovered(self) -> None:
+        global _sink_recoveries, _recovery_announced
+        _sink_recoveries += 1
+        if not _recovery_announced:
+            _recovery_announced = True
+            # Once per process; reaches the console, the session log and (now
+            # that the sink is back) server.log itself. env.json is written once
+            # at boot, so a mid-run warning could never reach it.
+            print(f"[vaayu logs] WARNING: server.log sink was lost and reopened "
+                  f"(logs.sink_recoveries()={_sink_recoveries}); lines between "
+                  f"the loss and this one may be missing from server.log")
+
+    def _stolen(self) -> bool:
+        try:
+            st = os.stat(self.path)
+            return self.handle is None or (st.st_dev, st.st_ino) != self.ident
+        except OSError:
+            return True                   # path gone: nothing there to match
+
+    def write(self, data: bytes) -> None:
+        self.lines += 1
+        if self.lines % LIVENESS_EVERY == 0:
+            self.failures = 0             # a bounded-out sink gets a fresh try
+            if self.handle is not None and self._stolen():
+                self._break()
+                self.failures = 0
+        if self.handle is None:
+            if self.failures >= _MAX_REOPEN_FAILURES:
+                return
+            try:
+                self._open()
+            except OSError:
+                self.failures += 1
+                return
+            self._recovered()
+        try:
+            if self.size + len(data) > self.limit:
+                self.handle.close()
+                os.replace(self.path, self.path.with_suffix(".log.1"))
+                self._open()              # re-baselines ident: our own rotation
+                self.size = 0             # replaces the inode and is not theft
+            self.handle.write(data)
+            self.size += len(data)
+            self.failures = 0
+        except (OSError, ValueError):     # ValueError: write on a closed handle
+            self._break()
+
+    def close(self) -> None:
+        try:
+            if self.handle is not None:
+                self.handle.close()
+        except (OSError, ValueError):
+            pass
+
+
 def capture_stdio(log_path, rotate_mb: int = 50):
     """Tee fd 1 and 2 into `log_path`. Returns a restore callable.
 
@@ -478,7 +586,7 @@ def capture_stdio(log_path, rotate_mb: int = 50):
     log_path = Path(log_path)
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        sink = open(log_path, "ab", buffering=0)
+        sink = _ServerLogSink(log_path, rotate_mb * 1024 ** 2)
     except OSError:
         return lambda: None          # logging must never stop the server booting
 
@@ -488,8 +596,6 @@ def capture_stdio(log_path, rotate_mb: int = 50):
     os.dup2(write_fd, 2)
     os.close(write_fd)
 
-    limit = rotate_mb * 1024 ** 2
-    state = {"sink": sink, "size": log_path.stat().st_size if log_path.exists() else 0}
     run_dir = log_path.parent
 
     def _emit(raw: str) -> None:
@@ -513,16 +619,7 @@ def capture_stdio(log_path, rotate_mb: int = 50):
             return
         note_if_warning(text)
         data = text.encode("utf-8", "replace")
-        try:
-            if state["size"] + len(data) > limit:
-                state["sink"].close()
-                os.replace(log_path, log_path.with_suffix(".log.1"))
-                state["sink"] = open(log_path, "ab", buffering=0)
-                state["size"] = 0
-            state["sink"].write(data)
-            state["size"] += len(data)
-        except OSError:
-            pass
+        sink.write(data)
         # Every member, not "the" member: at N>1 a shared line is tagged `*`
         # and copied into each session in the batch, so reading ONE session's
         # log still shows the engine work its tokens came out of. `members` is
@@ -562,7 +659,7 @@ def capture_stdio(log_path, rotate_mb: int = 50):
                     _emit(raw.decode("utf-8", "replace"))
         if buf:                                 # a last line with no newline
             _emit(buf.decode("utf-8", "replace"))
-        state["sink"].close()
+        sink.close()
 
     thread = threading.Thread(target=pump, daemon=True, name="vaayu-log-pump")
     thread.start()
