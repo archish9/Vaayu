@@ -39,7 +39,7 @@ source on both sides. `subagents/build.py` and `loop/engine.py` line numbers in 
 **WHERE THE THREAD IS, 2026-12-02 (updated 2026-12-03): D1, D2, D4, D5 and D6 are CLOSED (D6 shipped on branch `d6-ttft-nonstreaming`). D7 is BLOCKED until Rudra ships R1, so the next Vaayu feature to pick up is D3 (`SIGNAL-STOP-IGNORED`), which has no such dependency; D7 follows once R1 lands.** **D6's inputs were pre-gathered on D5's close — `docs/2026-12-02-D6-ttft-nonstreaming-INPUTS.md`, summarized in the `[bug] RUDRA-RUN-TELEMETRY` row; read it before the build doc, which has drifted on every Vaayu-side line number.**
 
 **Joint order agreed with Rudra** (handoff §11.7, amended by §16.3). **Vaayu:** ~~D1~~ → ~~D2~~ (which released
-R1) → ~~D4~~ → ~~D5~~ → **D6 (next, precedes D7)** → D7 (blocked on R1) → D8, with D3 and D6 slotted where they fit. **Rudra:** **R6** (`max_tokens` on every request) and
+R1) → ~~D4~~ → ~~D5~~ → ~~D6~~ → D7 (blocked on R1) → D8, with D3 slotted where they fit. **Rudra:** **R6** (`max_tokens` on every request) and
 **R2** (cap the compaction summary at ~250 tokens) are clear to go now and depend on nothing of Vaayu's; **R1**
 (derive the compaction trigger from the advertised window instead of a hand-written `context_tokens`) is **HELD
 by agreement** until Vaayu reports that a cold long first request is safe; **R5** then **R3** come last, with
