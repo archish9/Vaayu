@@ -125,7 +125,8 @@ class FirstTokenClock:
         self.t = None
 
 
-def cancel_criteria(token: CancelToken, clock: "FirstTokenClock | None" = None):
+def cancel_criteria(token: CancelToken, clock: "FirstTokenClock | None" = None,
+                    watch=None):
     """A transformers StoppingCriteriaList that stops when `token` is cancelled.
 
     Imports live here rather than at module scope so `import vaayu.server` stays
@@ -137,6 +138,12 @@ def cancel_criteria(token: CancelToken, clock: "FirstTokenClock | None" = None):
     observation point: its `t` is set on the FIRST call and never again. That
     costs nothing extra -- the call already happens once per token on
     transformers' loop and once per round on `speculative_generate`.
+
+    `watch` is this request's `StallWatch` (stallwatch.py), told that progress
+    happened. Same reason it rides here: this call ALREADY happens once per
+    generated token on both paths, so the detector needs no per-token hook of
+    its own. `note_token` is a clock read and a compare -- measured at 65-71 ns
+    -- and cannot raise.
     """
     import time
 
@@ -147,6 +154,8 @@ def cancel_criteria(token: CancelToken, clock: "FirstTokenClock | None" = None):
         def __call__(self, input_ids, scores, **kwargs):
             if clock is not None and clock.t is None:
                 clock.t = time.time()
+            if watch is not None:
+                watch.note_token()
             return torch.full((input_ids.shape[0],), token.cancelled,
                               dtype=torch.bool, device=input_ids.device)
 
@@ -271,7 +280,10 @@ class _BatchStream:
 
 class EngineHandle:
     def __init__(self, model, queue_depth: int = 8, enable_thinking: bool = True,
-                 log_dir=None):
+                 log_dir=None, stall_dump: bool = False,
+                 stall_dump_margin: float = 2.0,
+                 stall_dump_bootstrap_s: float = 600.0,
+                 prefill_chunk_size: int = 512):
         self.model = model
         self.queue_depth = queue_depth
         # None for library callers: a library that starts writing files into the
@@ -295,6 +307,32 @@ class EngineHandle:
         # template renders -- too costly to redo per request). _UNSET until the
         # first read; see the `tool_format` property.
         self._tool_format = _UNSET
+
+        # The process's stall detector (stallwatch.py). ONE instance: it carries
+        # the cross-request estimate every arm derives its gap from, and
+        # faulthandler's timer is process-global anyway.
+        #
+        # `stall_dump` defaults OFF here and ON in the server (config.py's
+        # STALL_DUMP), the same split `log_dir=None` and `enable_thinking` are
+        # on: a library caller that gets a process-global faulthandler timer
+        # installed per request, and tracebacks on its own stderr (no run dir,
+        # so no stalls.log), did not ask for either. The server passes its own.
+        from .stallwatch import ProgressEstimate, StallWatch
+        self._stall = StallWatch(
+            run_dir=log_dir, est=ProgressEstimate(), margin=stall_dump_margin,
+            # ONE operator-scale constant for both floors: "how long I will
+            # wait with nothing measured". Both are strictly positive because a
+            # non-positive gap is refused outright (faulthandler rejects it) --
+            # once per process, with the warning rate-limited -- which would
+            # leave the instrument silently off.
+            prefill_floor_s=stall_dump_bootstrap_s,
+            decode_floor_s=stall_dump_bootstrap_s,
+            enabled=bool(stall_dump))
+        # What the estimator's per-position filter treats as "a real prefill".
+        # The prefill chunk size, NOT a literal: below ~64 positions the sample
+        # is a prefix-hit tail whose fixed KV-restore cost is charged to a
+        # handful of new positions (a 1198x spread over this box's rows).
+        self._min_positions = prefill_chunk_size
 
         # vaayu_base falls back to max_seq_len=512 when it built no VramPlan
         # (CPU / no CUDA). This server defaults the generation cap to "the
@@ -540,6 +578,10 @@ class EngineHandle:
                               shared=True)
             else:
                 decode = reqlog.decode_block(snap_before, snap_after, tokens)
+            # Read ONCE and reused below: it is a process-wide counter
+            # difference, and the stall estimate must be fed the same number
+            # the row published, not a second sample of a moving counter.
+            prefix_match_tokens = self._prefix_matched() - matched_before
             reqlog.write_row(self.log_dir, {
                 "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "id": meter.id if meter is not None else None,
@@ -555,7 +597,7 @@ class EngineHandle:
                 "prefix_hit": self._prefix_hits() > hits_before,
                 # How much of the prompt the hit covered: `prefix_hit` alone reads
                 # True for a 1-token match (S19 ii). Batch-wide under N>1, like it.
-                "prefix_match_tokens": self._prefix_matched() - matched_before,
+                "prefix_match_tokens": prefix_match_tokens,
                 "ttft_s": ttft_s,
                 "wall_s": wall,
                 "tokens": tokens,
@@ -572,6 +614,17 @@ class EngineHandle:
                 "client": client_field(meter),
                 "error": reqlog.error_block(error),
             })
+            # What the NEXT request's stall gap is derived from, off the numbers
+            # this row already computed -- no extra counter read, and no cost on
+            # the token path. A null `ttft_s` (a raise, a refusal) contributes
+            # nothing; so does a non-positive `new_positions`, which is how a
+            # batch row's process-wide match diff is kept out of the estimate.
+            self._stall.est.note_request(
+                ttft_s=ttft_s, new_positions=prompt_tokens - prefix_match_tokens,
+                tokens=tokens, wall_s=wall,
+                matched_fraction=(prefix_match_tokens / prompt_tokens
+                                  if prompt_tokens > 0 else 0.0),
+                min_positions=self._min_positions)
         except Exception:                            # noqa: BLE001 -- never displaces
             pass
 
@@ -630,7 +683,7 @@ class EngineHandle:
                 f"which honours them.")
 
     def build_generate_kwargs(self, req, prompt_ids, cap=None, cancel=None,
-                              first_token_clock=None) -> dict:
+                              first_token_clock=None, stall_watch=None) -> dict:
         import torch
         kwargs = {
             "input_ids": torch.tensor([prompt_ids], dtype=torch.long,
@@ -661,11 +714,13 @@ class EngineHandle:
         if cancel is not None:
             # Honoured by transformers' loop AND by speculative_generate, which
             # has no criteria machinery of its own and checks this per round.
-            kwargs["stopping_criteria"] = cancel_criteria(cancel, clock=first_token_clock)
+            kwargs["stopping_criteria"] = cancel_criteria(
+                cancel, clock=first_token_clock, watch=stall_watch)
         return kwargs
 
     @asynccontextmanager
-    async def _running(self, cancel, thread=None):
+    async def _running(self, cancel, thread=None, *, request_id=None,
+                       new_positions=0):
         """Publish this request's token -- and its worker -- for the lifetime of
         the generation, and do not clear either until that worker has EXITED.
 
@@ -676,9 +731,16 @@ class EngineHandle:
         under a live generation. The cancel must PRECEDE the join: an
         uncancelled join on the abandoned path would block for the whole
         remaining cap.
+
+        The stall watch is armed and disarmed HERE, beside the publish, for the
+        same reason: a path that publishes a token without arming is a path
+        whose hang leaves no traceback. The arm runs before `thread.start()` and
+        the disarm after its `join()`, so neither ever overlaps the per-token
+        `note_token` the generation thread makes.
         """
         self._live_cancels = [cancel]
         self._live_thread = thread
+        self._stall.arm(request_id, new_positions)
         try:
             yield
         except BaseException:                   # noqa: BLE001 -- re-raised
@@ -692,6 +754,10 @@ class EngineHandle:
                 if thread is not None:
                     thread.join()
             finally:
+                # With the clears, not after the join: a join that raises
+                # (a thread that never started) must still not leave a
+                # repeat=True timer dumping tracebacks on an idle server.
+                self._stall.disarm()
                 self._live_cancels = []
                 self._live_thread = None
 
@@ -779,7 +845,8 @@ class EngineHandle:
                       f"max_tokens: up to {cap} tokens will be generated before "
                       f"ANY bytes are sent. Set max_tokens, or use stream=true.")
             kwargs = self.build_generate_kwargs(req, prompt_ids, cap, cancel=cancel,
-                                                first_token_clock=clock)
+                                                first_token_clock=clock,
+                                                stall_watch=self._stall)
             loop = asyncio.get_running_loop()
             # An OWN thread, not a run_in_executor pool worker: `quiesce()` joins
             # what is published here, and a pool thread never exits, so joining one
@@ -802,7 +869,14 @@ class EngineHandle:
                     bridge.put(("error", ex))
 
             thread = threading.Thread(target=_work, daemon=True)
-            async with self._running(cancel, thread):
+            # `new_positions` is the WHOLE prompt: how much of it a prefix hit
+            # will serve is not known until the forward runs, and over-stating
+            # it can only widen the gap (a late dump, never a false one). The
+            # estimator is fed the REAL figure afterwards, from the row.
+            async with self._running(cancel, thread,
+                                     request_id=(meter.id if meter is not None
+                                                 else None),
+                                     new_positions=len(prompt_ids)):
                 thread.start()
                 kind, payload = await loop.run_in_executor(None, bridge.get)
             if kind == "error":
@@ -913,7 +987,8 @@ class EngineHandle:
                       prompt=len(prompt_ids), cap=cap, stream=True,
                       thinking=("on" if self.resolve_thinking(req) else "off"))
             ttft_logged = False
-            kwargs = self.build_generate_kwargs(req, prompt_ids, cap, cancel=cancel)
+            kwargs = self.build_generate_kwargs(req, prompt_ids, cap, cancel=cancel,
+                                                stall_watch=self._stall)
             input_ids = kwargs.pop("input_ids")
             temperature = kwargs.get("temperature", 0.0)
             top_p = kwargs.get("top_p", 1.0)
@@ -950,6 +1025,13 @@ class EngineHandle:
             thread = threading.Thread(target=_pump, daemon=True)
             self._live_cancels = [cancel]
             self._live_thread = thread
+            # Armed beside the publish, for the same reason _running does it:
+            # whichever path publishes a token is a path that can hang. The
+            # whole prompt is the gap's basis (see generate()'s note), and the
+            # disarm is this method's OUTER `finally` -- the one that writes the
+            # row -- so it covers a `thread.start()` that raises here too.
+            self._stall.arm(meter.id if meter is not None else None,
+                            len(prompt_ids))
             thread.start()
 
             parts, error = [], None
@@ -1084,6 +1166,12 @@ class EngineHandle:
                     row["finish"] = "refused"
             raise
         finally:
+            # Before the row: this method's inner `finally` has already joined
+            # the worker on every path that reached it, and the two paths that
+            # did NOT (a raise in `prepare()` before the arm, a `thread.start()`
+            # that failed after it) must still not leave a repeat=True timer
+            # armed on an idle server. Disarm is idempotent and never raises.
+            self._stall.disarm()
             self._write_request_row(
                 req, stream=True, started=started,
                 prompt_tokens=len(prompt_ids), cap=cap, snap_before=snap_before,
@@ -1217,9 +1305,19 @@ class EngineHandle:
         # except resets both to idle before re-raising.
         self._live_cancels = [j.cancel for j in jobs]
         self._live_thread = thread
+        # ONE arm for the batch: faulthandler's timer is process-global and the
+        # batch is ONE generation, so the gap is sized by the member with the
+        # most to prefill and progress from ANY member counts (noted in the
+        # consumer loop below -- `batched_generate` takes no stopping criteria,
+        # so the per-token hook cannot ride them here). The id names every
+        # member's session, since each member writes its own row. The server
+        # runs N=1 today, so this is the correctness-under-change case.
+        self._stall.arm(f"batch={members}",
+                        max((len(j.prompt_ids) for j in jobs), default=0))
         try:
             thread.start()
         except BaseException:
+            self._stall.disarm()
             self._live_cancels = []
             self._live_thread = None
             raise
@@ -1239,6 +1337,7 @@ class EngineHandle:
                     error = payload
                     continue
                 i, tok = payload
+                self._stall.note_token()        # progress, from any member
                 delta = streams[i].feed(tok)
                 if delta:
                     if ttft[i] is None:
@@ -1263,6 +1362,7 @@ class EngineHandle:
             try:
                 thread.join()
             finally:
+                self._stall.disarm()
                 self._live_cancels = []
                 self._live_thread = None
             if error is not None and not delivered_any and not loop_raised:

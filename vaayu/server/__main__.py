@@ -55,6 +55,9 @@ def main() -> int:
         sse_keepalive_s=config.SSE_KEEPALIVE_S,
         nvme_max_sqes_per_enter=config.NVME_MAX_SQES_PER_ENTER,
         nvme_max_chunks_per_wave=config.NVME_MAX_CHUNKS_PER_WAVE,
+        stall_dump=config.STALL_DUMP,
+        stall_dump_margin=config.STALL_DUMP_MARGIN,
+        stall_dump_bootstrap_s=config.STALL_DUMP_BOOTSTRAP_S,
         ram_cache_budget=(None if config.RAM_CACHE_BUDGET_GB is None
                           else int(config.RAM_CACHE_BUDGET_GB * 1024 ** 3)))
 

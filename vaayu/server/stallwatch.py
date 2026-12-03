@@ -23,9 +23,22 @@ SINGLE-REQUEST instrument: one _request_id, one _fired flag, and faulthandler's
 timer is process-global. That is correct today only because MAX_BATCH_SIZE
 defaults to 1; arm() for a second concurrent request would replace the first's timer.
 
-arm / note_token / disarm are called from the generation thread; only _check runs
-on the poll thread (under self._lock). Methods of StallWatch do not raise; a
-failure to arm is written to stderr so it is visible.
+arm / note_token / disarm are never called CONCURRENTLY with each other; only
+_check runs on the poll thread (under self._lock). What the engine's wiring
+actually guarantees -- stated exactly, because the dumper calls are
+process-global and this is the property that makes them safe, not the thread
+they happen on:
+
+* `note_token` runs on the GENERATION thread on the serial paths (it rides the
+  stopping criteria) and on the event-loop thread on the batched path (which
+  takes no criteria, so `run_batch`'s consumer loop notes instead);
+* `arm` and `disarm` run on the EVENT-LOOP thread, strictly before the worker
+  thread is started and after it has been joined (engine.py's `_running`,
+  `stream` and `run_batch` all publish, arm, start, join, disarm in that order).
+
+So the three are serialised by a happens-before, not by sharing one thread.
+Methods of StallWatch do not raise; a failure to arm is written to stderr so it
+is visible.
 """
 import faulthandler
 import sys
@@ -223,7 +236,9 @@ class StallWatch:
 
     def note_token(self):
         """Per-token hot path: progress happened. Fast path = clock read + compare;
-        the C timer is re-armed at most once per decode_gap/4 (fire window gap..1.25 gap)."""
+        the C timer is re-armed at most once per decode_gap/4, so the alarm fires
+        0.75 x gap .. gap after the last token -- never LATE, with a ~25 % early-fire
+        risk after a burst (measured; see _REARM_MIN_S's note above)."""
         if not self._armed:
             return
         try:

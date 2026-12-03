@@ -144,6 +144,77 @@ CAPTURE_STDIO = True        # False leaves the console alone; only session logs
 LOG_ROTATE_MB = 50          # server.log rolls to server.log.1 past this
 
 # --------------------------------------------------------------------------
+# Stall dumps -- `<run dir>/stalls.log` (D3)
+# --------------------------------------------------------------------------
+
+# Leave a TRACEBACK behind when a request stops producing tokens for longer
+# than it plausibly should. ON by default: the row's whole value is that the
+# NEXT occurrence leaves a frame, and the failures this exists for were
+# diagnosed only from outside the process (journal, oomd) because the engine
+# itself wrote nothing. Two arms fire at the gap, both into `stalls.log`:
+#
+#   the C arm  faulthandler's own timer thread, which does NOT need the GIL, so
+#              it still dumps while a native call holds it (measured: a 7.71 s
+#              GIL-holding call, 15/15 fires, while a Python poll thread got 1
+#              of ~39 polls). Re-armed per token: the hook measured 55.9 ns
+#              armed / 20.1 ns off on this box, and ~12.9 us per ACTUAL re-arm
+#              (at most one per gap/4, so ~one per request at the floor below).
+#              This is why no profiler is used: a ptrace profiler corrupts the
+#              native io_uring ring.
+#   the python arm  a ~1 Hz daemon thread, at most one dump per request. It can
+#              be starved by exactly the native call the C arm survives, and is
+#              kept because its dump carries a `Current thread` line the C
+#              arm's does not.
+#
+# COST OF GETTING IT WRONG: `False` leaves the next hang undiagnosable from the
+# inside -- the state this feature was written out of. `True` costs the per-token
+# hook above (the whole stopping-criteria call goes 989 -> 1067 ns against a
+# 40-600 ms token here), one daemon thread per request, and an appended
+# `stalls.log`; nothing on the wire and no change to any output.
+STALL_DUMP = True
+
+# How many times its own measured pace a request may miss before it counts as
+# stalled. The gap is `margin x new_positions x s/position` before the first
+# token and `margin x s/token` after it, each floored at STALL_DUMP_BOOTSTRAP_S
+# below; both paces are EMAs (alpha 0.3) over COMPLETED requests' requests.jsonl
+# numbers, so this knob is the only lever that LOWERS a gap -- the floor can
+# only raise it.
+#
+# WHY 2.0 AND NOT 3.0: replayed over the 235 qualifying rows of this box's
+# `logs/run-*/requests.jsonl` (prefix match < 0.5 and >= PREFILL_CHUNK_SIZE new
+# positions -- the filter the estimator applies), the per-position EMA holds
+# 0.00591-0.01886 s (median 0.00900). At margin 3 a 30,000-position prefill
+# therefore tolerates 532-1698 s (median 810 s), which is ABOVE the 369-602 s
+# window of the silent-answer symptom on 86.4 % of that trajectory -- i.e. it
+# would not have fired on the thing it was built for. At 2.0 the median 30k gap
+# is ~540 s, inside that window.
+#
+# COST OF GETTING IT WRONG: too LOW dumps tracebacks on healthy long prefills
+# (legitimate prefill silence reaches ~220 s on this box at MAX_SEQ_LEN=32768),
+# which costs log volume and a false alarm, never a request; too HIGH is the
+# feature not firing at all, which is indistinguishable from not having it.
+STALL_DUMP_MARGIN = 2.0
+
+# Seconds of silence tolerated with NOTHING measured yet -- the floor under both
+# gaps, and so the whole gap on the first request after a restart. An
+# operator/hardware-scale constant (how long you will wait before you want a
+# traceback), never a model number.
+#
+# MUST BE > 0. A non-positive gap is refused outright (faulthandler rejects it),
+# once per process, with the warning rate-limited to one line per 5 s -- so a 0
+# here does not disable the feature loudly, it ships an instrument that is
+# silently off.
+#
+# COST OF GETTING IT WRONG: too LOW and the first request of every run dumps on
+# a prefill that was merely long (~220 s of legitimate silence at
+# MAX_SEQ_LEN=32768 on this box); too HIGH and nothing fires until it elapses,
+# however much the estimate has learned -- it is a floor, not just a bootstrap
+# value. At this default it DOMINATES the derived prefill gap below roughly
+# 16k-51k new positions (600 / (2 x the 0.01886-0.00591 s/position EMA range)),
+# so lower it before expecting STALL_DUMP_MARGIN to matter on shorter prompts.
+STALL_DUMP_BOOTSTRAP_S = 600.0
+
+# --------------------------------------------------------------------------
 # Speed
 # --------------------------------------------------------------------------
 

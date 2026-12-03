@@ -243,3 +243,42 @@ def test_cancel_criteria_without_a_clock_is_unchanged():
     assert bool(crit(torch.tensor([[1]]), None).any()) is False
     token.cancel()
     assert bool(crit(torch.tensor([[1]]), None).any()) is True
+
+
+# ── the stall watch rides the criteria (D3 task 5) ───────────────────────────
+
+class RecordingWatch:
+    """Exactly the surface `cancel_criteria` is allowed to use, nothing more."""
+
+    def __init__(self):
+        self.notes = 0
+
+    def note_token(self):
+        self.notes += 1
+
+
+def test_the_stopping_criteria_note_each_token_on_the_stall_watch():
+    # D6's trick: the criteria already run once per generated token (and once
+    # per ROUND on speculative_generate), so riding them adds no per-token call.
+    from vaayu.server.engine import FirstTokenClock, cancel_criteria
+    watch = RecordingWatch()
+    crit = cancel_criteria(CancelToken(), clock=FirstTokenClock(), watch=watch)
+    crit[0](torch.zeros((1, 3), dtype=torch.long), None)
+    crit[0](torch.zeros((1, 4), dtype=torch.long), None)
+    assert watch.notes == 2
+
+
+def test_criteria_without_a_watch_behave_exactly_as_before():
+    """`watch` is the third optional keyword and must change nothing when it is
+    absent -- every library caller and every fake-backed test builds these
+    criteria without one."""
+    import inspect
+
+    from vaayu.server.engine import cancel_criteria
+    assert inspect.signature(cancel_criteria).parameters["watch"].default is None
+    token = CancelToken()
+    crit = cancel_criteria(token)                      # no clock, no watch
+    out = crit(torch.tensor([[1, 2], [3, 4]]), None)   # still per batch ROW
+    assert out.shape == (2,) and bool(out.any()) is False
+    token.cancel()
+    assert bool(crit(torch.tensor([[1, 2]]), None).any()) is True

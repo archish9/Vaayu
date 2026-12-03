@@ -25,7 +25,12 @@ NOT_MODEL_KWARGS = {"model_path", "queue_depth", "max_batch_size", "batch_wait_m
                     # SQE-PLUG: applied to the persister module before the load
                     # (the io_uring rings are built during it), not as a model
                     # kwarg. See tests/test_sqe_caps.py.
-                    "nvme_max_sqes_per_enter", "nvme_max_chunks_per_wave"}
+                    "nvme_max_sqes_per_enter", "nvme_max_chunks_per_wave",
+                    # D3 stall dumps: the detector lives in the SERVER (it is
+                    # fed from requests.jsonl's numbers and arms around the
+                    # engine's generate calls), so these reach EngineHandle,
+                    # not the loader. See tests/test_stallwatch_wiring.py.
+                    "stall_dump", "stall_dump_margin", "stall_dump_bootstrap_s"}
 
 
 @pytest.fixture

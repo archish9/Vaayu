@@ -162,6 +162,20 @@ class ServerConfig:
     # unmitigated. The chunk cap stays 0: the first one removes the hazard alone.
     nvme_max_sqes_per_enter: int = 2
     nvme_max_chunks_per_wave: int = 0
+    # Leave a traceback in `<run dir>/stalls.log` when a request stops producing
+    # tokens for longer than its own measured pace explains. ON here as in
+    # config.py: the value of this row is that the NEXT hang leaves a frame. The
+    # library default (EngineHandle) is OFF -- a library caller did not ask for a
+    # process-global faulthandler timer. See config.py for the measured costs.
+    stall_dump: bool = True
+    # Multiple of the measured pace a request may miss before it counts as
+    # stalled. 2.0, not 3.0: at 3 a 30k-position prefill tolerates 532-1698 s,
+    # above the 369-602 s symptom window on 86.4 % of the measured trajectory.
+    stall_dump_margin: float = 2.0
+    # Seconds tolerated with nothing measured yet -- the floor under both gaps.
+    # MUST be > 0: a non-positive gap is refused once per process, rate-limited,
+    # so a 0 ships an instrument that is silently off.
+    stall_dump_bootstrap_s: float = 600.0
 
 
 # Seconds between disconnect polls on a non-streaming request. Server policy,
@@ -670,9 +684,17 @@ def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
                 )
                 print(f"[Vaayu-Server] loaded in {time.time() - t0:.1f}s; "
                       f"derived max_seq_len={model.max_seq_len}")
-                app.state.engine = EngineHandle(model, queue_depth=config.queue_depth,
-                                                enable_thinking=config.enable_thinking,
-                                                log_dir=run_dir)
+                app.state.engine = EngineHandle(
+                    model, queue_depth=config.queue_depth,
+                    enable_thinking=config.enable_thinking,
+                    log_dir=run_dir,
+                    stall_dump=config.stall_dump,
+                    stall_dump_margin=config.stall_dump_margin,
+                    stall_dump_bootstrap_s=config.stall_dump_bootstrap_s,
+                    # Not a knob of its own: the stall estimator's per-position
+                    # filter needs "what counts as a real prefill", and the
+                    # prefill chunk size is exactly that.
+                    prefill_chunk_size=config.prefill_chunk_size)
                 # Only on the path that actually loaded: an injected engine
                 # belongs to a caller that keeps using this process, and
                 # freezing its objects would retain them for the process's life.

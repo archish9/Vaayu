@@ -183,6 +183,38 @@ def test_batch_wait_ms_reaches_the_server_config(monkeypatch, launched):
     assert launched["cfg"].batch_wait_ms == 120
 
 
+def test_the_stall_dump_knobs_reach_the_server_config(monkeypatch, launched):
+    """D3. The pairing tests above only prove a constant and a field EXIST --
+    `main()`'s explicit keyword list is the hop that carries the value, and a
+    knob it forgets is decoration (CLAUDE.md section 8). The detector is armed
+    from these three; an unforwarded margin or floor means the operator's
+    config.py value never reaches the thing that dumps."""
+    monkeypatch.setattr(config, "MODEL_PATH", "/ckpt")
+    monkeypatch.setattr(config, "STALL_DUMP", False)
+    monkeypatch.setattr(config, "STALL_DUMP_MARGIN", 4.5)
+    monkeypatch.setattr(config, "STALL_DUMP_BOOTSTRAP_S", 90.0)
+
+    from vaayu.server.__main__ import main
+    assert main() == 0
+
+    cfg = launched["cfg"]
+    assert (cfg.stall_dump, cfg.stall_dump_margin,
+            cfg.stall_dump_bootstrap_s) == (False, 4.5, 90.0)
+
+
+def test_the_shipped_stall_defaults_cannot_silently_disable_the_arms():
+    """Both floors come from STALL_DUMP_BOOTSTRAP_S and both must be > 0: a
+    non-positive gap is refused once per process and that refusal is
+    rate-limited, so a 0 ships an instrument that is silently off. Checked
+    against the TRACKED file, like the three above it."""
+    tracked = tracked_defaults()
+    assert tracked["STALL_DUMP"] is True, "the next hang must leave a frame"
+    assert tracked["STALL_DUMP_MARGIN"] == 2.0, (
+        "at 3.0 a 30k-position prefill tolerates 532-1698 s, above the "
+        "369-602 s symptom window on 86.4 % of the measured trajectory")
+    assert tracked["STALL_DUMP_BOOTSTRAP_S"] > 0
+
+
 def test_the_nvme_submission_caps_reach_the_server_config(monkeypatch, launched):
     """SQE-PLUG, the workaround for the CVE-2026-64017 hard-hang. The caps are
     applied to the persister during the load, so main() is the only path that

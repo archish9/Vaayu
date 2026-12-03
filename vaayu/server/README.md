@@ -76,6 +76,46 @@ markerless bare-JSON format (Llama) is clean non-streamed but, when streamed, a 
 or call them non-streamed. A template that cannot render a tool call at all has its `tools` refused
 rather than silently dropped.
 
+## Stall dumps (`stalls.log`)
+
+**A request that stops producing tokens writes a traceback.** Every failure of this shape so
+far was diagnosed from *outside* the process — the systemd journal, `oomd`, a client's own
+timeout — because the engine itself wrote nothing while it was stuck. These three knobs are
+the fix: the next occurrence leaves a frame in `<run dir>/stalls.log` naming the request id,
+the gap it exceeded, and what every thread was doing.
+
+It is a **progress-gap** detector, never a whole-request budget: the limit is the longest a
+request may go **without a new token** — a prefill gap before the first token, a decode gap
+after it — so a legitimately long generation is never dumped on. Both gaps are derived from
+the EMAs (alpha 0.3) this server keeps over **completed** requests' own `requests.jsonl`
+numbers, so they adapt to the loaded checkpoint and the box: no model literal is involved.
+
+```
+prefill gap = max(STALL_DUMP_BOOTSTRAP_S, STALL_DUMP_MARGIN x new_positions x s/position)
+decode  gap = max(STALL_DUMP_BOOTSTRAP_S, STALL_DUMP_MARGIN x s/token)
+```
+
+Two arms fire at the gap, deliberately asymmetric. The **C arm** is faulthandler's own timer
+thread, which does not need the GIL — so it still dumps while a native call holds it
+(measured: a 7.71 s GIL-holding call, 15/15 fires, while a Python poll thread got 1 of ~39
+polls). It is re-armed per token, at most once per `gap/4`, so the alarm lands **0.75 × gap …
+gap** after the last token — never late, with a ~25 % early-fire risk after a burst. The
+**python arm** is a ~1 Hz daemon thread, at most one dump per request; it can be starved by
+exactly the native call the C arm survives, and is kept because its dump carries a `Current
+thread 0x…` line the C arm's does not — that is how you tell the two apart in the file. No
+profiler is involved by design: a ptrace profiler corrupts Vaayu's native io_uring ring.
+
+| constant | default | what it does |
+|---|---|---|
+| `STALL_DUMP` | **`True`** | arm the detector. **On by default** — the whole value of this row is that the *next* hang leaves a frame behind, and the engine has historically left none. Cost of leaving it on, measured on this box: the per-token hook is **55.9 ns** armed (20.1 ns when off), and it rides the stopping criteria — which already run once per generated token — so there is no new per-token call at all; the whole criteria call goes **989 → 1067 ns (+78 ns)**, against a token that costs 40–600 ms here. Plus **~12.9 µs** per actual C-timer re-arm, at most one per `gap/4` (so at the default floor, about one per request), one daemon thread per request, and an appended `stalls.log`. Nothing on the wire, and no change to any output. Cost of `False`: the next hang is undiagnosable from inside the process — the state this was written out of |
+| `STALL_DUMP_MARGIN` | **`2.0`** | how many times its own measured pace a request may miss before it counts as stalled. **The only lever that LOWERS a gap** — the floor below can only raise one. **Why 2.0 and not 3.0:** replayed over the 235 qualifying rows of this box's `logs/run-*/requests.jsonl`, the per-position EMA holds **0.00591–0.01886 s** (median 0.00900). At margin 3 a 30,000-position prefill tolerates **532–1698 s** (median 810 s) — *above* the 369–602 s window of the silent-answer symptom on **86.4 %** of that trajectory, i.e. it would not have fired on the thing it was built for. At 2.0 the median 30k gap is **~540 s**, inside the window. Cost of getting it wrong: too **low** dumps on healthy long prefills — legitimate prefill silence reaches **~220 s** on this box at `MAX_SEQ_LEN=32768` — which costs log volume and a false alarm, never a request; too **high** is the feature not firing at all, indistinguishable from not having it |
+| `STALL_DUMP_BOOTSTRAP_S` | **`600.0`** | seconds of silence tolerated with **nothing measured yet** — so the whole gap on the first request after a restart, and the **floor** under both gaps afterwards. An operator/hardware-scale constant (how long you will wait before you want a traceback), never a model number. **Must be > 0:** a non-positive gap is *refused* (faulthandler rejects it), once per process, with the warning rate-limited to one line per 5 s — so `0` does not disable this loudly, it ships an instrument that is **silently off**. Cost of getting it wrong: too **low** and the first request of every run dumps on a prefill that was merely long (the ~220 s above); too **high** and nothing fires until it elapses however much the estimate has learned. **At this default the floor dominates the derived prefill gap below roughly 16k–51k new positions** (600 / (2 × the per-position EMA range above)), so lower it before expecting `STALL_DUMP_MARGIN` to matter on shorter prompts |
+
+**Reachable through the server at N=1** — its only mode — on both generate callables
+(`/v1/chat/completions` streamed and non-streamed) and on the batched path. The library
+default (`EngineHandle`) is **off**, the same split `log_dir=None` is: a library caller did
+not ask for a process-global faulthandler timer or for tracebacks on its own stderr.
+
 ## Speed
 
 Defaults are already the fast ones, and they differ deliberately from `vaayu_base`'s
@@ -236,6 +276,7 @@ logs/
     env.json                  # machine, effective config, derived budgets
     server.log                # everything, rotated at LOG_ROTATE_MB
     requests.jsonl            # one row per request
+    stalls.log                # tracebacks from requests that stopped producing (STALL_DUMP)
     sessions/agent-7.log      # that session's share of the stream
     sessions/_unnamed.log     # requests that sent no session_id
 ```
