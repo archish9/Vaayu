@@ -282,7 +282,8 @@ class EngineHandle:
     def __init__(self, model, queue_depth: int = 8, enable_thinking: bool = True,
                  log_dir=None, stall_dump: bool = False,
                  stall_dump_margin: float = 2.0,
-                 stall_dump_bootstrap_s: float = 600.0,
+                 stall_dump_prefill_floor_s: float = 600.0,
+                 stall_dump_decode_floor_s: float = 60.0,
                  prefill_chunk_size: int = 512):
         self.model = model
         self.queue_depth = queue_depth
@@ -320,13 +321,17 @@ class EngineHandle:
         from .stallwatch import ProgressEstimate, StallWatch
         self._stall = StallWatch(
             run_dir=log_dir, est=ProgressEstimate(), margin=stall_dump_margin,
-            # ONE operator-scale constant for both floors: "how long I will
-            # wait with nothing measured". Both are strictly positive because a
-            # non-positive gap is refused outright (faulthandler rejects it) --
-            # once per process, with the warning rate-limited -- which would
-            # leave the instrument silently off.
-            prefill_floor_s=stall_dump_bootstrap_s,
-            decode_floor_s=stall_dump_bootstrap_s,
+            # TWO floors, one per phase, because they answer different
+            # questions: how long a prefill may be silent (minutes, and the
+            # whole gap on the first request of a run) against how long DECODE
+            # may be (a minute -- pinned to the prefill floor, `margin x
+            # s/token` could never win and nothing dumped until ten minutes of
+            # token silence, after the client had already given up). Both are
+            # strictly positive because a non-positive gap is refused outright
+            # (faulthandler rejects it) -- once per process, with the warning
+            # rate-limited -- which would leave the instrument silently off.
+            prefill_floor_s=stall_dump_prefill_floor_s,
+            decode_floor_s=stall_dump_decode_floor_s,
             enabled=bool(stall_dump))
         # What the estimator's per-position filter treats as "a real prefill".
         # The prefill chunk size, NOT a literal: below ~64 positions the sample

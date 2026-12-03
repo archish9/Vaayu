@@ -320,30 +320,72 @@ def test_the_estimate_fed_here_is_the_watchs_own(tmp_path):
 def test_the_shipped_default_floors_and_margin_are_strictly_positive():
     """A non-positive gap is REFUSED (faulthandler rejects it), once per
     process, with the warning rate-limited to one line per 5 s -- so a zero
-    floor ships an instrument that is silently off."""
+    floor ships an instrument that is silently off. BOTH floors, separately:
+    the two phases are floored by two different knobs."""
     assert config.STALL_DUMP is True, "the next hang must leave a frame behind"
     assert config.STALL_DUMP_MARGIN > 0
-    assert config.STALL_DUMP_BOOTSTRAP_S > 0
+    assert config.STALL_DUMP_PREFILL_FLOOR_S > 0
+    assert config.STALL_DUMP_DECODE_FLOOR_S > 0
 
 
 def test_the_shipped_defaults_actually_arm_both_arms(tmp_path):
     e = EngineHandle(M(), log_dir=tmp_path,
                      stall_dump=config.STALL_DUMP,
                      stall_dump_margin=config.STALL_DUMP_MARGIN,
-                     stall_dump_bootstrap_s=config.STALL_DUMP_BOOTSTRAP_S)
+                     stall_dump_prefill_floor_s=config.STALL_DUMP_PREFILL_FLOOR_S,
+                     stall_dump_decode_floor_s=config.STALL_DUMP_DECODE_FLOOR_S)
     w = e._stall
     d = FakeDumper()
     w._dumper = d
     w.arm("chatcmpl-c", new_positions=1)
     try:
         assert w._prefill_gap > 0 and w._decode_gap > 0
-        assert d.scheduled == [(config.STALL_DUMP_BOOTSTRAP_S, True)], (
+        assert d.scheduled == [(config.STALL_DUMP_PREFILL_FLOOR_S, True)], (
             "the C arm -- the one that fires while a native call holds the GIL")
         assert w._armed and w._stop is not None, "the python arm's poll thread"
     finally:
         w.disarm()
     assert "stallwatch armed request_id=chatcmpl-c" in \
         (tmp_path / "stalls.log").read_text()
+
+
+def test_the_decode_gap_is_governed_by_the_decode_floor_not_the_prefill_one(tmp_path):
+    """THE REGRESSION THIS EXISTS TO PREVENT. One knob feeding both floors made
+    the decode gap 600 s, so `margin x s_per_token` could never win and no dump
+    existed until ten minutes of token silence -- i.e. AFTER Rudra's own 300 s
+    inter-chunk timeout (`config/schema.py:345`) has already given up, which
+    defeats the point of collecting the evidence at all."""
+    e = EngineHandle(M(), log_dir=tmp_path,
+                     stall_dump=config.STALL_DUMP,
+                     stall_dump_margin=config.STALL_DUMP_MARGIN,
+                     stall_dump_prefill_floor_s=config.STALL_DUMP_PREFILL_FLOOR_S,
+                     stall_dump_decode_floor_s=config.STALL_DUMP_DECODE_FLOOR_S)
+    w = e._stall
+    d = FakeDumper()
+    w._dumper = d
+    w.arm("chatcmpl-d", new_positions=1)
+    try:
+        assert w._decode_gap == config.STALL_DUMP_DECODE_FLOOR_S
+        assert w._decode_gap < w._prefill_gap, (
+            "the two phases must be floored INDEPENDENTLY -- a decode floor "
+            "pinned to the prefill one is the defect this test guards")
+        w.note_token()          # the first token always re-arms, at the DECODE gap
+        assert d.scheduled[-1] == (config.STALL_DUMP_DECODE_FLOOR_S, True)
+    finally:
+        w.disarm()
+
+
+def test_the_shipped_decode_floor_sits_between_its_two_measured_bounds():
+    """60 s is not a round number, it is bracketed by two measurements:
+    3.4x above Vaayu's worst measured wire silence (17.66 s), so a legitimately
+    slow turn does not trip it, and 5x under Rudra's 300 s default inter-chunk
+    timeout, so the dump exists BEFORE the client disconnects."""
+    assert config.STALL_DUMP_DECODE_FLOOR_S > 17.66, (
+        "below Vaayu's worst measured wire silence a slow turn costs a "
+        "spurious traceback")
+    assert config.STALL_DUMP_DECODE_FLOOR_S < 300.0, (
+        "at or above Rudra's default inter-chunk timeout the evidence arrives "
+        "after the client has already given up")
 
 
 def test_a_library_caller_gets_no_process_global_timer():
@@ -378,13 +420,13 @@ def test_the_stall_knobs_reach_the_engine_the_app_builds(monkeypatch):
     monkeypatch.setattr(ga, "audit", lambda **kw: [])
 
     cfg = ServerConfig(model_path="/ckpt", stall_dump=True,
-                       stall_dump_margin=7.0, stall_dump_bootstrap_s=11.0,
-                       prefill_chunk_size=256)
+                       stall_dump_margin=7.0, stall_dump_prefill_floor_s=11.0,
+                       stall_dump_decode_floor_s=5.0, prefill_chunk_size=256)
     app = create_app(cfg)
     with TestClient(app):
         w = app.state.engine._stall
         assert w._enabled is True
-        assert (w._margin, w._prefill_floor_s, w._decode_floor_s) == (7.0, 11.0, 11.0)
+        assert (w._margin, w._prefill_floor_s, w._decode_floor_s) == (7.0, 11.0, 5.0)
         assert app.state.engine._min_positions == 256
         assert w._path is not None, "the dumps must land in this run's folder"
 

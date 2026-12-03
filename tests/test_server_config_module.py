@@ -187,32 +187,38 @@ def test_the_stall_dump_knobs_reach_the_server_config(monkeypatch, launched):
     """D3. The pairing tests above only prove a constant and a field EXIST --
     `main()`'s explicit keyword list is the hop that carries the value, and a
     knob it forgets is decoration (CLAUDE.md section 8). The detector is armed
-    from these three; an unforwarded margin or floor means the operator's
+    from these four; an unforwarded margin or floor means the operator's
     config.py value never reaches the thing that dumps."""
     monkeypatch.setattr(config, "MODEL_PATH", "/ckpt")
     monkeypatch.setattr(config, "STALL_DUMP", False)
     monkeypatch.setattr(config, "STALL_DUMP_MARGIN", 4.5)
-    monkeypatch.setattr(config, "STALL_DUMP_BOOTSTRAP_S", 90.0)
+    monkeypatch.setattr(config, "STALL_DUMP_PREFILL_FLOOR_S", 90.0)
+    monkeypatch.setattr(config, "STALL_DUMP_DECODE_FLOOR_S", 7.5)
 
     from vaayu.server.__main__ import main
     assert main() == 0
 
     cfg = launched["cfg"]
-    assert (cfg.stall_dump, cfg.stall_dump_margin,
-            cfg.stall_dump_bootstrap_s) == (False, 4.5, 90.0)
+    assert (cfg.stall_dump, cfg.stall_dump_margin, cfg.stall_dump_prefill_floor_s,
+            cfg.stall_dump_decode_floor_s) == (False, 4.5, 90.0, 7.5)
 
 
 def test_the_shipped_stall_defaults_cannot_silently_disable_the_arms():
-    """Both floors come from STALL_DUMP_BOOTSTRAP_S and both must be > 0: a
-    non-positive gap is refused once per process and that refusal is
-    rate-limited, so a 0 ships an instrument that is silently off. Checked
-    against the TRACKED file, like the three above it."""
+    """Both floors must be > 0 and they are SEPARATE knobs: a non-positive gap
+    is refused once per process and that refusal is rate-limited, so a 0 ships
+    an instrument that is silently off. Checked against the TRACKED file, like
+    the three above it."""
     tracked = tracked_defaults()
     assert tracked["STALL_DUMP"] is True, "the next hang must leave a frame"
     assert tracked["STALL_DUMP_MARGIN"] == 2.0, (
         "at 3.0 a 30k-position prefill tolerates 532-1698 s, above the "
         "369-602 s symptom window on 86.4 % of the measured trajectory")
-    assert tracked["STALL_DUMP_BOOTSTRAP_S"] > 0
+    assert tracked["STALL_DUMP_PREFILL_FLOOR_S"] > 0
+    assert tracked["STALL_DUMP_DECODE_FLOOR_S"] > 0
+    assert tracked["STALL_DUMP_DECODE_FLOOR_S"] < tracked["STALL_DUMP_PREFILL_FLOOR_S"], (
+        "a decode floor at the prefill floor's 600 s is ten minutes of token "
+        "silence before any dump -- after Rudra's 300 s inter-chunk timeout has "
+        "already given up (the defect the fourth knob exists to fix)")
 
 
 def test_the_nvme_submission_caps_reach_the_server_config(monkeypatch, launched):

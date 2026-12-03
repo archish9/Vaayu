@@ -57,7 +57,8 @@ def main() -> int:
         nvme_max_chunks_per_wave=config.NVME_MAX_CHUNKS_PER_WAVE,
         stall_dump=config.STALL_DUMP,
         stall_dump_margin=config.STALL_DUMP_MARGIN,
-        stall_dump_bootstrap_s=config.STALL_DUMP_BOOTSTRAP_S,
+        stall_dump_prefill_floor_s=config.STALL_DUMP_PREFILL_FLOOR_S,
+        stall_dump_decode_floor_s=config.STALL_DUMP_DECODE_FLOOR_S,
         ram_cache_budget=(None if config.RAM_CACHE_BUDGET_GB is None
                           else int(config.RAM_CACHE_BUDGET_GB * 1024 ** 3)))
 

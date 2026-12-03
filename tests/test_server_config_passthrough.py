@@ -30,7 +30,8 @@ NOT_MODEL_KWARGS = {"model_path", "queue_depth", "max_batch_size", "batch_wait_m
                     # fed from requests.jsonl's numbers and arms around the
                     # engine's generate calls), so these reach EngineHandle,
                     # not the loader. See tests/test_stallwatch_wiring.py.
-                    "stall_dump", "stall_dump_margin", "stall_dump_bootstrap_s"}
+                    "stall_dump", "stall_dump_margin",
+                    "stall_dump_prefill_floor_s", "stall_dump_decode_floor_s"}
 
 
 @pytest.fixture

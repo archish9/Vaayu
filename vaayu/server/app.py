@@ -172,10 +172,17 @@ class ServerConfig:
     # stalled. 2.0, not 3.0: at 3 a 30k-position prefill tolerates 532-1698 s,
     # above the 369-602 s symptom window on 86.4 % of the measured trajectory.
     stall_dump_margin: float = 2.0
-    # Seconds tolerated with nothing measured yet -- the floor under both gaps.
-    # MUST be > 0: a non-positive gap is refused once per process, rate-limited,
-    # so a 0 ships an instrument that is silently off.
-    stall_dump_bootstrap_s: float = 600.0
+    # Floor under the PREFILL gap -- and so the whole gap on the first request of
+    # a run, when nothing is measured yet. MUST be > 0: a non-positive gap is
+    # refused once per process, rate-limited, so a 0 ships an instrument that is
+    # silently off.
+    stall_dump_prefill_floor_s: float = 600.0
+    # Floor under the DECODE gap, between tokens. SEPARATE from the prefill floor
+    # on purpose: pinned to its 600 s, `margin x s/token` could never win and
+    # nothing dumped until ten minutes of token silence -- after the client had
+    # already given up. 60 s is 3.4x above Vaayu's worst measured wire silence
+    # (17.66 s) and 5x under Rudra's 300 s default inter-chunk timeout.
+    stall_dump_decode_floor_s: float = 60.0
 
 
 # Seconds between disconnect polls on a non-streaming request. Server policy,
@@ -690,7 +697,8 @@ def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
                     log_dir=run_dir,
                     stall_dump=config.stall_dump,
                     stall_dump_margin=config.stall_dump_margin,
-                    stall_dump_bootstrap_s=config.stall_dump_bootstrap_s,
+                    stall_dump_prefill_floor_s=config.stall_dump_prefill_floor_s,
+                    stall_dump_decode_floor_s=config.stall_dump_decode_floor_s,
                     # Not a knob of its own: the stall estimator's per-position
                     # filter needs "what counts as a real prefill", and the
                     # prefill chunk size is exactly that.

@@ -158,7 +158,8 @@ LOG_ROTATE_MB = 50          # server.log rolls to server.log.1 past this
 #              GIL-holding call, 15/15 fires, while a Python poll thread got 1
 #              of ~39 polls). Re-armed per token: the hook measured 55.9 ns
 #              armed / 20.1 ns off on this box, and ~12.9 us per ACTUAL re-arm
-#              (at most one per gap/4, so ~one per request at the floor below).
+#              (at most one per decode_gap/4, so at the 60 s decode floor below,
+#              at most one per 15 s of decode, whatever the token rate).
 #              This is why no profiler is used: a ptrace profiler corrupts the
 #              native io_uring ring.
 #   the python arm  a ~1 Hz daemon thread, at most one dump per request. It can
@@ -175,10 +176,10 @@ STALL_DUMP = True
 
 # How many times its own measured pace a request may miss before it counts as
 # stalled. The gap is `margin x new_positions x s/position` before the first
-# token and `margin x s/token` after it, each floored at STALL_DUMP_BOOTSTRAP_S
-# below; both paces are EMAs (alpha 0.3) over COMPLETED requests' requests.jsonl
-# numbers, so this knob is the only lever that LOWERS a gap -- the floor can
-# only raise it.
+# token and `margin x s/token` after it, floored at the TWO knobs below -- one
+# per phase; both paces are EMAs (alpha 0.3) over COMPLETED requests'
+# requests.jsonl numbers, so this knob is the only lever that LOWERS a gap --
+# a floor can only raise it.
 #
 # WHY 2.0 AND NOT 3.0: replayed over the 235 qualifying rows of this box's
 # `logs/run-*/requests.jsonl` (prefix match < 0.5 and >= PREFILL_CHUNK_SIZE new
@@ -195,10 +196,10 @@ STALL_DUMP = True
 # feature not firing at all, which is indistinguishable from not having it.
 STALL_DUMP_MARGIN = 2.0
 
-# Seconds of silence tolerated with NOTHING measured yet -- the floor under both
-# gaps, and so the whole gap on the first request after a restart. An
-# operator/hardware-scale constant (how long you will wait before you want a
-# traceback), never a model number.
+# The floor under the PREFILL gap -- the silence BEFORE the first token, so also
+# the whole gap on the first request after a restart, when nothing is measured
+# yet. An operator/hardware-scale constant (how long you will wait before you
+# want a traceback), never a model number.
 #
 # MUST BE > 0. A non-positive gap is refused outright (faulthandler rejects it),
 # once per process, with the warning rate-limited to one line per 5 s -- so a 0
@@ -210,9 +211,29 @@ STALL_DUMP_MARGIN = 2.0
 # MAX_SEQ_LEN=32768 on this box); too HIGH and nothing fires until it elapses,
 # however much the estimate has learned -- it is a floor, not just a bootstrap
 # value. At this default it DOMINATES the derived prefill gap below roughly
-# 16k-51k new positions (600 / (2 x the 0.01886-0.00591 s/position EMA range)),
-# so lower it before expecting STALL_DUMP_MARGIN to matter on shorter prompts.
-STALL_DUMP_BOOTSTRAP_S = 600.0
+# 16k-51k new positions (600 / (2 x the 0.01886-0.00591 s/position EMA range),
+# and that is INTENDED: a small prefill has no business producing a dump, and
+# STALL_DUMP_MARGIN governs the large-prefill case the arm exists for.
+STALL_DUMP_PREFILL_FLOOR_S = 600.0
+
+# The floor under the DECODE gap -- the silence BETWEEN tokens, once one has
+# arrived. SEPARATE from the prefill floor on purpose: pinned to the 600 s above
+# it, `margin x s/token` could never win, so nothing dumped until TEN MINUTES of
+# token silence -- i.e. after the client has already given up, which defeats the
+# point of collecting the evidence.
+#
+# MUST BE > 0, for the same reason as the prefill floor.
+#
+# WHY 60: it is bracketed by two measurements, and both are the cost of getting
+# it wrong.
+#   too LOW   -- 60 s is 3.4x above Vaayu's worst MEASURED wire silence (17.66 s),
+#               so a legitimately slow turn does not trip it. Set it under that
+#               and a slow turn costs a spurious traceback.
+#   too HIGH  -- 60 s is 5x under Rudra's DEFAULT inter-chunk timeout (300 s,
+#               `config/schema.py:345`; 600 s in the measured runs), so the dump
+#               exists before the client disconnects. At or above that timeout
+#               the evidence arrives after the client has gone.
+STALL_DUMP_DECODE_FLOOR_S = 60.0
 
 # --------------------------------------------------------------------------
 # Speed
