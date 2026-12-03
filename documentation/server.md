@@ -448,7 +448,7 @@ deleted automatically.
 | `env.json` | machine, GPU, disk, settings, derived budgets, startup warnings |
 | `server.log` | everything the server printed |
 | `requests.jsonl` | one row per request, including failed and cancelled ones |
-| `stalls.log` | Python tracebacks from requests that stopped producing tokens for longer than their own measured pace explains — one block per stall, headed by the request id and the gap it exceeded. Empty (or absent) when nothing stalled, which is the normal case. Controlled by `STALL_DUMP` in `vaayu/server/config.py` and on by default |
+| `stalls.log` | one `stallwatch armed request_id=… prefill_gap_s=… decode_gap_s=…` line per request — that is the **normal** content, so a healthy run has a line per request and nothing else — plus an all-threads Python traceback whenever a request stops producing tokens for longer than its own measured pace explains. A traceback **body** is the abnormal thing to look for. Two kinds: the primary one is a bare `Timeout (H:MM:SS)!` followed by `Thread 0x…` blocks and **no** request id and no gap (it is written from a C thread, which is what lets it fire while a native call holds the GIL) — the `stallwatch armed` line above it is what names its request, and that works because only one request is watched at a time; the secondary one is headed by `stallwatch python-arm request_id=… no token for …s (limit …s)` and contains a `Current thread 0x…` line. Absent entirely when the detector is off. Controlled by `STALL_DUMP` in `vaayu/server/config.py` and on by default |
 | `sessions/<id>.log` | the log split by session |
 
 To report a problem, zip `logs/run-<timestamp>/` and attach it. The folder is designed to

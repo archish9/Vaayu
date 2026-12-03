@@ -180,11 +180,14 @@ class ServerConfig:
     # Floor under the DECODE gap, between tokens. SEPARATE from the prefill floor
     # on purpose: pinned to its 600 s, `margin x s/token` could never win and
     # nothing dumped until ten minutes of token silence -- after the client had
-    # already given up. 60 s is 3.4x above Vaayu's worst measured wire silence
-    # (17.66 s, from this row's design doc, not re-measured in this work) and 5x
-    # under Rudra's 300 s default inter-chunk timeout (that default lives in the
-    # separate RudraAnvil repo, `src/rudra/config/schema.py:345`). See
-    # config.py: this floor IS the decode gap -- the margin cannot exceed it.
+    # already given up. 60 s is ~113x the measured MEAN token (0.5297 s cold on
+    # this box) and 5x under Rudra's 300 s default inter-chunk timeout (that
+    # default lives in the separate RudraAnvil repo,
+    # `src/rudra/config/schema.py:345`). The quantity it governs -- the worst
+    # SINGLE-TOKEN gap -- is UNMEASURED, and the 17.66 s this comment used to
+    # bracket it with is a WIRE silence, not a token gap; see config.py, which
+    # carries the honest bracket. This floor IS the decode gap -- the margin
+    # cannot exceed it.
     stall_dump_decode_floor_s: float = 60.0
 
 

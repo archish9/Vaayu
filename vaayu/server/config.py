@@ -244,18 +244,38 @@ STALL_DUMP_PREFILL_FLOOR_S = 600.0
 #
 # THIS KNOB *IS* THE DECODE GAP, in practice. `margin x s/token` would have to
 # exceed it to matter, which needs s/token > 30 s at the shipped margin of 2 --
-# ~46x the slowest token measured on this box (~0.65 s). So do not read the
+# ~46x the slowest MEAN token measured on this box (~0.65 s; the worst
+# INDIVIDUAL token is unmeasured, see below). So do not read the
 # split as having made STALL_DUMP_MARGIN relevant to decode: it did not. Tune
 # decode detection HERE.
 #
 # MUST BE > 0, for the same reason as the prefill floor.
 #
-# WHY 60: it is bracketed by two measurements, and both are the cost of getting
-# it wrong.
-#   too LOW   -- 60 s is 3.4x above Vaayu's worst MEASURED wire silence, 17.66 s
+# WHY 60 -- AND WHAT IS NOT MEASURED, which matters more than the bracket:
+#
+# THE QUANTITY THIS FLOOR GOVERNS -- the worst SINGLE-TOKEN decode gap -- IS
+# UNMEASURED on this box. What is measured is the MEAN token: 0.5297 s cold and
+# 0.4851 s warm (MiniMax-M2.7, 150 and 50 streamed tokens, recomputed as
+# (wall_s - ttft_s)/(tokens - 1) from
+# logs/run-2026-12-03T13-32-34Z/requests.jsonl), so this floor is ~113x the mean
+# token. Settling the worst case needs PER-TOKEN gap instrumentation that does
+# not exist -- the token summaries resolve to 100 ms -- and the ruling was NOT to
+# spend an on-device run on it: one token would have to take over 60 s for a
+# false fire, and the cost of being wrong is one spurious traceback appended to a
+# file. Treat the bracket below as what it is.
+#   too LOW   -- the nearest measured span is 17.66 s, and it is a WIRE silence
+#               (the gap between SSE chunks, which spans prefill-to-first-chunk
+#               and is bounded by the keepalive), NOT a decode inter-token gap
 #               (figure from this row's design doc,
-#               `docs/superpowers/specs/2026-11-25-D3-signal-stop-and-orphan-hang-design.md:72`;
-#               NOT re-measured in this work). Set it under that and a
+#               `docs/superpowers/specs/2026-11-25-D3-signal-stop-and-orphan-hang-design.md:72`,
+#               NOT re-measured in this work; its run folder is gone, so where in
+#               the request it fell is not re-checkable). It brackets this floor
+#               only as the largest silence any client has seen from this server.
+#               Of the 304 surviving `requests.jsonl` rows carrying
+#               `wire.max_silence_s` the worst is 13.80 s, and this row's own
+#               largest, 10.71 s, began at 60.03 s inside a 67.8 s PREFILL with 5
+#               tokens held -- i.e. that class of figure is heartbeat-bounded
+#               prefill time, not token silence. Set the floor under it and a
 #               legitimately slow turn costs a spurious traceback.
 #   too HIGH  -- 60 s is 5x under Rudra's DEFAULT inter-chunk timeout (300 s;
 #               `src/rudra/config/schema.py:345` in the SEPARATE RudraAnvil

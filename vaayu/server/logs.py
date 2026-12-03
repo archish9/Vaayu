@@ -488,6 +488,13 @@ _MAX_REOPEN_FAILURES = 3
 _sink_recoveries = 0
 _recovery_announced = False
 
+# How many assembled lines the pump could not emit. Counted rather than merely
+# swallowed: a line lost here is a line missing from server.log AND from every
+# sessions/*.log, with no other trace. No accessor on purpose -- nothing in
+# production reads it today, and the one-time console warning below is what an
+# operator sees.
+_emit_failures = 0
+
 
 def sink_recoveries() -> int:
     """How many times server.log's sink has been reopened in this process."""
@@ -636,6 +643,44 @@ def capture_stdio(log_path, rotate_mb: int = 50):
         for member in members:
             _session_write(run_dir, member, data, rotate_mb)
 
+    def _emit_guarded(raw: str) -> None:
+        """`_emit`, with nothing able to reach the pump loop.
+
+        THE REASON, and it is the hang class this instrument exists to end: if
+        the pump thread dies, fd 1 and fd 2 still point at a pipe nobody
+        drains, and the next writer is the GENERATION thread printing a token
+        summary. It then either blocks on the full 64 KiB buffer, for as long as
+        anything holds the read end, or dies with BrokenPipeError once that end
+        is dropped. BOTH were measured with one `_emit` raise: the reviewer's
+        subprocess left the writer unfinished with 495 B of a 1.3 MB write in
+        server.log, and the regression test's subprocess exits rc=120 (stdout
+        unflushable) having lost the rest. `_emit` calls five functions and only
+        two are raise-proof on their own, so the guard goes HERE rather than one
+        per callee -- it closes the class. Losing a log line is the cheaper
+        failure by far.
+
+        Reported ONCE, and through `saved_out` with `os.write`, never `print`:
+        fd 1 on this thread IS the pipe the pump drains, so printing from here
+        is the other half of the same hazard (a full pipe would block the
+        reporter). `saved_out` is the console, already guarded the same way in
+        the tee below.
+        """
+        global _emit_failures
+        try:
+            _emit(raw)
+        except Exception as e:
+            _emit_failures += 1
+            if _emit_failures == 1:
+                try:
+                    os.write(saved_out, (
+                        f"[vaayu logs] WARNING: a log line could not be emitted "
+                        f"({e!r}). The log pump SURVIVED and keeps draining, so the "
+                        f"server cannot hang on it, but lines may be missing from "
+                        f"server.log and sessions/*.log. This warning prints once.\n"
+                    ).encode("utf-8", "replace"))
+                except OSError:
+                    pass                     # console already gone
+
     drain_bytes = _DRAIN_TOKEN.encode()
 
     def pump():
@@ -664,9 +709,9 @@ def capture_stdio(log_path, rotate_mb: int = 50):
                 buf += chunk
                 *lines, buf = buf.split(b"\n")
                 for raw in lines:
-                    _emit(raw.decode("utf-8", "replace"))
+                    _emit_guarded(raw.decode("utf-8", "replace"))
         if buf:                                 # a last line with no newline
-            _emit(buf.decode("utf-8", "replace"))
+            _emit_guarded(buf.decode("utf-8", "replace"))
         sink.close()
 
     thread = threading.Thread(target=pump, daemon=True, name="vaayu-log-pump")

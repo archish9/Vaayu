@@ -1151,3 +1151,60 @@ def test_a_recovery_does_not_raise_when_stdout_is_closed(tmp_path, monkeypatch):
     sink.write(b"after\n")                  # reopen -> _recovered -> print raises
     sink.close()
     assert "after" in log.read_text()
+
+
+# A raise inside _emit used to kill the pump thread, and a dead pump is the hang
+# class this row exists to end: fd 1/2 still point at a pipe nobody drains, so
+# the next writer -- the generation thread printing a token summary -- blocks on
+# the full 64 KiB buffer while anything holds the read end, or dies with
+# BrokenPipeError once it is dropped. Measured both ways before the guard: the
+# reviewer's subprocess left the writer unfinished with 495 B of a 1.3 MB write
+# in server.log; this script, with the guard removed, exits rc=120 (stdout
+# unflushable). Driven as a subprocess for the same reason the other fd-level
+# tests are -- it needs the real pipe, the real pump thread and a write far
+# larger than the buffer.
+PUMP_SURVIVES_SCRIPT = """
+import sys
+from pathlib import Path
+sys.path.insert(0, {repo!r})
+from vaayu.server import logs
+
+seen = {{"n": 0}}
+real = logs.note_if_warning
+
+
+def raise_once(formatted):          # inside _emit, which pump() calls
+    seen["n"] += 1
+    if seen["n"] == 1:
+        raise ValueError("emit exploded")
+    return real(formatted)
+
+
+logs.note_if_warning = raise_once
+restore = logs.capture_stdio({path!r})
+print("the-line-that-explodes")
+line = "x" * 1023
+for i in range(1300):               # ~1.3 MB, 20x the pipe buffer
+    print(line)
+print("LAST-LINE")
+sys.stdout.flush()
+restore()
+sys.stderr.write("WRITER-DONE emit_failures=%d\\n" % logs._emit_failures)
+"""
+
+
+def test_a_raising_emit_cannot_kill_the_pump_or_block_the_writer(tmp_path):
+    log = tmp_path / "server.log"
+    out = subprocess.run(
+        [sys.executable, "-c", PUMP_SURVIVES_SCRIPT.format(
+            repo=str(Path(__file__).resolve().parents[1]), path=str(log))],
+        capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr
+    # The writer finished: without the guard it blocks on a full pipe forever.
+    assert "WRITER-DONE emit_failures=1" in out.stderr
+    text = log.read_text()
+    # The pump kept draining past the raise, all the way to the last line.
+    assert "LAST-LINE" in text
+    assert text.count("x" * 1023) == 1300
+    # Reported once, on the console fd, not through the pipe the pump drains.
+    assert out.stdout.count("could not be emitted") == 1
