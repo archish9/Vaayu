@@ -298,6 +298,25 @@ def _check_gpu_is_exclusive(config) -> None:
     raise SystemExit(f"[Vaayu-Server] refusing to load: {report}")
 
 
+def _warn_stall_dump_batching(config) -> None:
+    """Say so when the stall watch is on under a batching width it cannot follow.
+
+    `StallWatch` tracks ONE request (stallwatch.py documents it), so with
+    MAX_BATCH_SIZE > 1 its dumps and gaps are attributed to a single member of
+    a real batch. A warning, not a refusal: batching is a legitimate setting and
+    the watch is a diagnostic, not a correctness guard.
+    """
+    if config is None or not getattr(config, "stall_dump", False):
+        return
+    width = getattr(config, "max_batch_size", 1)
+    if width > 1:
+        print(f"[Vaayu-Server] WARNING: STALL_DUMP is on but MAX_BATCH_SIZE is "
+              f"{width}. The stall watch tracks a single request, so under a "
+              f"real batch its dumps and gaps are attributed to ONE member of "
+              f"that batch. Set STALL_DUMP = False to silence this, or "
+              f"MAX_BATCH_SIZE = 1 for a trustworthy watch.", flush=True)
+
+
 def _install_signal_cancel(engine):
     """Stop generating the moment SIGINT/SIGTERM arrives. Returns a restore fn.
 
@@ -719,6 +738,7 @@ def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
             # An injected engine (tests, embedded use) may carry no ServerConfig
             # at all -- fall back to the engine's own queue_depth and today's
             # defaults (batching off) rather than crashing on `config.x`.
+            _warn_stall_dump_batching(config)
             app.state.scheduler = BatchScheduler(
                 app.state.engine,
                 queue_depth=(config.queue_depth if config is not None
