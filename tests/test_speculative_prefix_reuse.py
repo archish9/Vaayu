@@ -309,3 +309,26 @@ def test_the_speculative_path_logs_its_prefix_miss_and_hit(capsys):
         f"a HIT on the speculative path must say so; got: {hit_out!r}"
     assert "match_len=4/5" in hit_out, \
         f"the clamped match_len (4), not lookup's raw 5; got: {hit_out!r}"
+
+
+def test_a_one_token_speculative_completion_still_stamps_the_first_token_clock():
+    """D6: speculative_generate returns BEFORE its loop when the seeded first
+    token already ends the completion (max_new_tokens=1 or EOS), and the loop
+    is the only place it called the stopping criteria -- so the FirstTokenClock
+    never stamped and a non-streaming row logged ttft_s null for a request that
+    produced a token. The criteria must be called once for the seeded token, and
+    the returned ids must not depend on that call."""
+    from vaayu.server.engine import CancelToken, FirstTokenClock, cancel_criteria
+
+    prompt = torch.arange(1, 7).unsqueeze(0)
+    baseline = VaayuBaseModel.speculative_generate(
+        _FakeSpecModel(PrefixCacheStore(budget_bytes=10_000)), prompt, max_new_tokens=1)
+
+    clock = FirstTokenClock()
+    out = VaayuBaseModel.speculative_generate(
+        _FakeSpecModel(PrefixCacheStore(budget_bytes=10_000)), prompt, max_new_tokens=1,
+        stopping_criteria=cancel_criteria(CancelToken(), clock=clock))
+
+    assert clock.t is not None
+    assert torch.equal(out, baseline)
+    assert out.shape[1] == prompt.shape[1] + 1

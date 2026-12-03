@@ -7746,6 +7746,17 @@ class VaayuBaseModel(GenerationMixin):
                     eos_ids = [eos_ids]
                 eos_set = set(eos_ids) if eos_ids else set()
 
+                # The stopping criteria are contracted to run after EVERY generated
+                # token (transformers' own loop does), and the server's
+                # FirstTokenClock rides that call to stamp ttft_s. The loop below is
+                # the only other caller, so a one-token completion (max_new_tokens=1
+                # or an EOS first token) would return with the clock never stamped.
+                # Call it once for the seeded token. The VERDICT IS DELIBERATELY NOT
+                # READ: the branch below returns `generated` whether or not a stop
+                # fired, and the loop's own check still guards every later token.
+                if stopping_criteria is not None:
+                    stopping_criteria(generated, None)
+
                 if first_token.item() in eos_set or tokens_generated >= max_new_tokens:
                     if streamer is not None:
                         streamer.end()
