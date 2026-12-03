@@ -353,7 +353,8 @@ def test_the_decode_gap_is_governed_by_the_decode_floor_not_the_prefill_one(tmp_
     """THE REGRESSION THIS EXISTS TO PREVENT. One knob feeding both floors made
     the decode gap 600 s, so `margin x s_per_token` could never win and no dump
     existed until ten minutes of token silence -- i.e. AFTER Rudra's own 300 s
-    inter-chunk timeout (`config/schema.py:345`) has already given up, which
+    inter-chunk timeout (`src/rudra/config/schema.py:345`, in the separate
+    RudraAnvil repo -- not a path in this one) has already given up, which
     defeats the point of collecting the evidence at all."""
     e = EngineHandle(M(), log_dir=tmp_path,
                      stall_dump=config.STALL_DUMP,
@@ -377,9 +378,12 @@ def test_the_decode_gap_is_governed_by_the_decode_floor_not_the_prefill_one(tmp_
 
 def test_the_shipped_decode_floor_sits_between_its_two_measured_bounds():
     """60 s is not a round number, it is bracketed by two measurements:
-    3.4x above Vaayu's worst measured wire silence (17.66 s), so a legitimately
-    slow turn does not trip it, and 5x under Rudra's 300 s default inter-chunk
-    timeout, so the dump exists BEFORE the client disconnects."""
+    3.4x above Vaayu's worst measured wire silence (17.66 s -- from this row's
+    design doc, `docs/superpowers/specs/2026-11-25-D3-signal-stop-and-orphan-hang-design.md:72`,
+    NOT re-measured in this work), so a legitimately slow turn does not trip it,
+    and 5x under Rudra's 300 s default inter-chunk timeout
+    (`src/rudra/config/schema.py:345`, the separate RudraAnvil repo), so the
+    dump exists BEFORE the client disconnects."""
     assert config.STALL_DUMP_DECODE_FLOOR_S > 17.66, (
         "below Vaayu's worst measured wire silence a slow turn costs a "
         "spurious traceback")

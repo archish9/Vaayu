@@ -317,6 +317,62 @@ def test_a_tiny_gap_cannot_make_the_rearm_per_token(tmp_path):
     w.disarm()
 
 
+def test_a_disarm_that_overtakes_a_note_token_leaves_no_timer(tmp_path):
+    """CHECK-THEN-ACT. `note_token`'s `_armed` early-return is not a lock, so a
+    token that has already passed it can reach the scheduler AFTER `disarm`
+    cancelled the timer -- re-installing a repeat=True timer that nothing will
+    ever cancel, dumping tracebacks forever on an idle server.
+
+    Driven at the real seam: the clock read inside `note_token`, which happens
+    after the `_armed` check and after the epoch is captured. Reachability is
+    why this is closed in the module rather than at the caller: on the
+    streaming path `note_token` runs on a thread nested INSIDE
+    `stream_generate`, whose `thread.join()` (vaayu/streaming.py:118) is not in
+    a `finally`, so the engine's own arm/start/join/disarm bracket does not by
+    itself bound it.
+    """
+    d = FakeDumper()
+    w = StallWatch(tmp_path, _measured(), 3.0, 10.0, 5.0, dumper=d,
+                   clock=lambda: 0.0)
+    w.arm("r", new_positions=100)
+    assert d.scheduled == [(10.0, True)] and d.cancelled == 0
+
+    raced = []
+
+    def clock_that_disarms_midway():
+        if not raced:
+            raced.append(1)
+            w.disarm()          # wins the race between the check and the schedule
+        return 1.0
+
+    w._clock = clock_that_disarms_midway
+    w.note_token()
+    assert raced == [1], "premise: the disarm really ran inside note_token"
+    assert w._armed is False and d.cancelled == 1
+    assert d.scheduled == [(10.0, True)], (
+        "a decode timer was installed AFTER disarm had already cancelled -- "
+        "nothing will ever cancel this one")
+
+
+def test_a_token_from_the_previous_request_cannot_schedule_into_the_new_one(tmp_path):
+    """The same guard on the arm side: `arm` bumps the epoch too, so a late
+    `note_token` carrying the old request's epoch is refused rather than
+    re-arming the NEW request's timer with the OLD request's decode gap."""
+    d = FakeDumper()
+    w = StallWatch(tmp_path, _measured(), 3.0, 10.0, 5.0, dumper=d,
+                   clock=lambda: 0.0)
+    w.arm("first", new_positions=100)
+    stale = w._epoch
+    w.arm("second", new_positions=100)
+    assert w._epoch != stale, "a fresh arm must be a fresh epoch"
+    d.scheduled.clear()
+    w._schedule_c(5.0, stale)           # exactly what a late note_token would do
+    assert d.scheduled == []
+    w._schedule_c(5.0, w._epoch)        # the live epoch still schedules
+    assert d.scheduled == [(5.0, True)]
+    w.disarm()
+
+
 def test_warnings_are_rate_limited(tmp_path, capsys):
     class Raises(FakeDumper):
         def dump_traceback_later(self, *a, **k):

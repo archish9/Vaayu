@@ -448,11 +448,15 @@ deleted automatically.
 | `env.json` | machine, GPU, disk, settings, derived budgets, startup warnings |
 | `server.log` | everything the server printed |
 | `requests.jsonl` | one row per request, including failed and cancelled ones |
+| `stalls.log` | Python tracebacks from requests that stopped producing tokens for longer than their own measured pace explains — one block per stall, headed by the request id and the gap it exceeded. Empty (or absent) when nothing stalled, which is the normal case. Controlled by `STALL_DUMP` in `vaayu/server/config.py` and on by default |
 | `sessions/<id>.log` | the log split by session |
 
 To report a problem, zip `logs/run-<timestamp>/` and attach it. The folder is designed to
-hold no prompt or completion text, and model paths in `env.json` are redacted. An `error`
-row in `requests.jsonl` includes a traceback that can name paths on your machine, so look
+hold no prompt or completion text, and model paths in `env.json` are redacted. Two files
+hold tracebacks, which can name paths on your machine: an `error` row in `requests.jsonl`,
+and every block in `stalls.log` — a stall dump is a snapshot of what each thread was
+executing, so it carries file paths and function names from Vaayu, your Python install and
+your machine's own directory layout. It does **not** carry prompt or completion text. Look
 before sending.
 
 Reading `server.log`:

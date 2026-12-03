@@ -154,12 +154,18 @@ LOG_ROTATE_MB = 50          # server.log rolls to server.log.1 past this
 # itself wrote nothing. Two arms fire at the gap, both into `stalls.log`:
 #
 #   the C arm  faulthandler's own timer thread, which does NOT need the GIL, so
-#              it still dumps while a native call holds it (measured: a 7.71 s
-#              GIL-holding call, 15/15 fires, while a Python poll thread got 1
-#              of ~39 polls). Re-armed per token: the hook measured 55.9 ns
-#              armed / 20.1 ns off on this box, and ~12.9 us per ACTUAL re-arm
-#              (at most one per decode_gap/4, so at the 60 s decode floor below,
-#              at most one per 15 s of decode, whatever the token rate).
+#              it still dumps while a native call holds it (measured during this
+#              module's review: a 7.71 s GIL-holding call, 15/15 fires, while a
+#              Python poll thread got 1 of ~39 polls). Re-armed per token: the
+#              hook measured 55.9 ns armed / 20.1 ns off, and the whole
+#              stopping-criteria call 989 -> 1067 ns (both measured in-process
+#              on this box when the wiring landed, 2026-12-03 -- 2M and 200k
+#              iterations, min of 5 reps; the module's own review measured the
+#              same hook at 65-71 ns under a fake and a real faulthandler);
+#              plus ~12.9 us per ACTUAL re-arm (that figure is the module's
+#              review measurement, not re-taken here), at most one per
+#              decode_gap/4, so at the 60 s decode floor below, at most one per
+#              15 s of decode, whatever the token rate.
 #              This is why no profiler is used: a ptrace profiler corrupts the
 #              native io_uring ring.
 #   the python arm  a ~1 Hz daemon thread, at most one dump per request. It can
@@ -169,9 +175,8 @@ LOG_ROTATE_MB = 50          # server.log rolls to server.log.1 past this
 #
 # COST OF GETTING IT WRONG: `False` leaves the next hang undiagnosable from the
 # inside -- the state this feature was written out of. `True` costs the per-token
-# hook above (the whole stopping-criteria call goes 989 -> 1067 ns against a
-# 40-600 ms token here), one daemon thread per request, and an appended
-# `stalls.log`; nothing on the wire and no change to any output.
+# hook above (against a 40-600 ms token here), one daemon thread per request,
+# and an appended `stalls.log`; nothing on the wire and no change to any output.
 STALL_DUMP = True
 
 # How many times its own measured pace a request may miss before it counts as
@@ -180,6 +185,22 @@ STALL_DUMP = True
 # per phase; both paces are EMAs (alpha 0.3) over COMPLETED requests'
 # requests.jsonl numbers, so this knob is the only lever that LOWERS a gap --
 # a floor can only raise it.
+#
+# WHAT IT ACTUALLY GOVERNS AT THE SHIPPED DEFAULTS -- READ THIS BEFORE TUNING
+# IT: only the LARGE-PREFILL case, above roughly 16k-51k new positions. Both
+# floors dominate everywhere else, in BOTH phases:
+#   prefill  the 600 s floor wins below ~16k-51k new positions (600 / (2 x the
+#            0.01886-0.00591 s/position EMA range)). INTENDED: a small prefill
+#            has no business producing a dump.
+#   decode   the 60 s floor ALWAYS wins in practice -- `margin x s/token` would
+#            need s/token > 30 s at this margin, ~46x the slowest token
+#            measured on this box (~0.65 s, see app.py's DISCONNECT_POLL_S
+#            note). So the decode gap is a flat 60 s and this knob does not
+#            move it. Splitting the floors fixed the ten-minute decode blind
+#            spot; it did NOT make the margin relevant to decode.
+# Raising this knob therefore widens exactly one thing: the gap on a prefill
+# already past that crossover. Lowering it narrows the same one thing, until it
+# reaches a floor, and then nothing.
 #
 # WHY 2.0 AND NOT 3.0: replayed over the 235 qualifying rows of this box's
 # `logs/run-*/requests.jsonl` (prefix match < 0.5 and >= PREFILL_CHUNK_SIZE new
@@ -218,19 +239,28 @@ STALL_DUMP_PREFILL_FLOOR_S = 600.0
 
 # The floor under the DECODE gap -- the silence BETWEEN tokens, once one has
 # arrived. SEPARATE from the prefill floor on purpose: pinned to the 600 s above
-# it, `margin x s/token` could never win, so nothing dumped until TEN MINUTES of
-# token silence -- i.e. after the client has already given up, which defeats the
-# point of collecting the evidence.
+# it, nothing dumped until TEN MINUTES of token silence -- i.e. after the client
+# has already given up, which defeats the point of collecting the evidence.
+#
+# THIS KNOB *IS* THE DECODE GAP, in practice. `margin x s/token` would have to
+# exceed it to matter, which needs s/token > 30 s at the shipped margin of 2 --
+# ~46x the slowest token measured on this box (~0.65 s). So do not read the
+# split as having made STALL_DUMP_MARGIN relevant to decode: it did not. Tune
+# decode detection HERE.
 #
 # MUST BE > 0, for the same reason as the prefill floor.
 #
 # WHY 60: it is bracketed by two measurements, and both are the cost of getting
 # it wrong.
-#   too LOW   -- 60 s is 3.4x above Vaayu's worst MEASURED wire silence (17.66 s),
-#               so a legitimately slow turn does not trip it. Set it under that
-#               and a slow turn costs a spurious traceback.
-#   too HIGH  -- 60 s is 5x under Rudra's DEFAULT inter-chunk timeout (300 s,
-#               `config/schema.py:345`; 600 s in the measured runs), so the dump
+#   too LOW   -- 60 s is 3.4x above Vaayu's worst MEASURED wire silence, 17.66 s
+#               (figure from this row's design doc,
+#               `docs/superpowers/specs/2026-11-25-D3-signal-stop-and-orphan-hang-design.md:72`;
+#               NOT re-measured in this work). Set it under that and a
+#               legitimately slow turn costs a spurious traceback.
+#   too HIGH  -- 60 s is 5x under Rudra's DEFAULT inter-chunk timeout (300 s;
+#               `src/rudra/config/schema.py:345` in the SEPARATE RudraAnvil
+#               repo -- not a path in this one -- wired as
+#               `stream_chunk_timeout`; 600 s in the measured runs), so the dump
 #               exists before the client disconnects. At or above that timeout
 #               the evidence arrives after the client has gone.
 STALL_DUMP_DECODE_FLOOR_S = 60.0

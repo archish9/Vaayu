@@ -164,6 +164,12 @@ def test_the_run_directory_holds_the_whole_support_artifact(run_dir):
     # arrivals.jsonl is scanned by the canary test below like every other file;
     # naming it here keeps that scan from passing by the file going missing.
     assert "arrivals.jsonl" in names
+    # stalls.log likewise, and it matters more than most: documentation/server.md
+    # now promises this file carries tracebacks but no prompt or completion text,
+    # and that promise is only kept by the scan below actually reading it. The
+    # arm line is written on every request, so its absence means STALL_DUMP
+    # stopped reaching the engine -- which would also silence the scan.
+    assert "stalls.log" in names
     assert any(n.startswith("sessions/") for n in names), names
     assert all(p.stat().st_size > 0 for p in _files(run_dir)), names
 

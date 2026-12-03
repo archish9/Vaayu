@@ -23,20 +23,34 @@ SINGLE-REQUEST instrument: one _request_id, one _fired flag, and faulthandler's
 timer is process-global. That is correct today only because MAX_BATCH_SIZE
 defaults to 1; arm() for a second concurrent request would replace the first's timer.
 
-arm / note_token / disarm are never called CONCURRENTLY with each other; only
-_check runs on the poll thread (under self._lock). What the engine's wiring
-actually guarantees -- stated exactly, because the dumper calls are
-process-global and this is the property that makes them safe, not the thread
-they happen on:
+THREADING. Only _check runs on the poll thread (under self._lock). For the
+other three, what the engine's wiring guarantees -- stated exactly, because the
+dumper calls are process-global and the ORDERING is what makes them safe, not
+the thread they happen on:
 
-* `note_token` runs on the GENERATION thread on the serial paths (it rides the
+* `note_token` runs on a GENERATION thread on the serial paths (it rides the
   stopping criteria) and on the event-loop thread on the batched path (which
-  takes no criteria, so `run_batch`'s consumer loop notes instead);
+  takes no criteria, so `run_batch`'s consumer loop notes instead). On
+  `stream()` that thread is nested one level deeper than the engine's own: the
+  criteria run inside `stream_generate`'s worker, not on the `_pump` thread the
+  engine published, so the engine's bracket reaches it only through
+  `vaayu/streaming.py:118`'s `thread.join()` -- which is NOT in a `finally`.
 * `arm` and `disarm` run on the EVENT-LOOP thread, strictly before the worker
   thread is started and after it has been joined (engine.py's `_running`,
   `stream` and `run_batch` all publish, arm, start, join, disarm in that order).
 
-So the three are serialised by a happens-before, not by sharing one thread.
+WITHIN one request that is a happens-before, not a shared thread. ACROSS
+requests the serialisation is `BatchScheduler._run`'s `engine._lock`
+(vaayu/server/scheduler.py:477), which every served request passes through,
+batched or serial -- so a second request cannot arm while the first is live.
+A LIBRARY caller with enabled=True and two concurrent `generate()` calls has
+neither guarantee and violates this contract; the engine is the supported path.
+
+Because of the nested-thread case above, correctness here does NOT rest on
+caller discipline: `arm`/`disarm` bump `_epoch` under the lock and `_schedule_c`
+re-verifies it there, so a `note_token` arriving after a `disarm` -- however
+late, from whatever thread -- cannot install a timer nothing would cancel.
+
 Methods of StallWatch do not raise; a failure to arm is written to stderr so it
 is visible.
 """
@@ -170,6 +184,13 @@ class StallWatch:
         self._decode_gap = decode_floor_s
         self._rearm_at = float("-inf")
         self._last_warn = float("-inf")
+        # Bumped under _lock by BOTH arm and disarm. note_token captures it
+        # before it does anything, and _schedule_c re-verifies it under the lock
+        # -- which is what makes a late token harmless. Without it, note_token's
+        # `_armed` early-return is a check-then-act: a token that has already
+        # passed the check can install a repeat=True timer AFTER disarm
+        # cancelled one, and nothing would ever cancel that.
+        self._epoch = 0
 
     def _note(self, msg):
         # Rate-limited so no failure mode can write once per token.
@@ -192,10 +213,21 @@ class StallWatch:
                 self._path = None
         return self._file if self._file is not None else sys.stderr
 
-    def _schedule_c(self, gap):
+    def _schedule_c(self, gap, epoch):
         # A second dump_traceback_later call replaces the previous timer.
+        #
+        # Under _lock, and only for the epoch the caller captured: disarm bumps
+        # the epoch under this same lock and cancels AFTER the bump, so either
+        # this call gets the lock first (and disarm's cancel then follows it) or
+        # disarm does (and this call sees a moved epoch and bails). No
+        # interleaving can leave a timer running. The lock is held for the
+        # ~12.9 us the call costs, at most once per decode_gap/4.
         try:
-            self._dumper.dump_traceback_later(gap, repeat=True, file=self._sink(), exit=False)
+            with self._lock:
+                if epoch != self._epoch or not self._armed:
+                    return
+                self._dumper.dump_traceback_later(gap, repeat=True,
+                                                  file=self._sink(), exit=False)
         except Exception as e:
             self._note(f"C arm not armed for {self._request_id}: {e!r}")
 
@@ -220,13 +252,20 @@ class StallWatch:
             self._seen_token = False
             self._rearm_at = float("-inf")  # the first token always re-arms (prefill -> decode gap)
             self._fired = False
-            self._armed = True  # before scheduling, so a raise below is still cancelled by disarm
+            with self._lock:
+                # Armed BEFORE scheduling, so a raise below is still cancelled
+                # by disarm; the epoch moves with it, so any token still in
+                # flight from the PREVIOUS request is refused by _schedule_c
+                # rather than re-arming this one with the old decode gap.
+                self._armed = True
+                self._epoch += 1
+                epoch = self._epoch
             try:
                 self._out().write(f"stallwatch armed request_id={request_id} "
                                   f"prefill_gap_s={self._prefill_gap} decode_gap_s={self._decode_gap}\n")
             except Exception as e:
                 self._note(f"cannot write arm line: {e!r}")
-            self._schedule_c(self._prefill_gap)
+            self._schedule_c(self._prefill_gap, epoch)
             stop = threading.Event()
             self._stop = stop
             threading.Thread(target=self._loop, args=(stop,), daemon=True,
@@ -242,13 +281,18 @@ class StallWatch:
         if not self._armed:
             return
         try:
+            # Captured BEFORE anything else: this token belongs to the arm that
+            # was live when it was produced, and _schedule_c refuses it under
+            # the lock if an arm or a disarm has moved on since (the
+            # check-then-act the `_armed` test above cannot close).
+            epoch = self._epoch
             now = self._clock()
             self._last_progress = now
             self._seen_token = True
             if now < self._rearm_at:
                 return
             self._rearm_at = now + max(self._decode_gap / _REARM_DIV, _REARM_MIN_S)
-            self._schedule_c(self._decode_gap)
+            self._schedule_c(self._decode_gap, epoch)
         except Exception:
             pass
 
@@ -257,6 +301,12 @@ class StallWatch:
             with self._lock:
                 was_armed = self._armed
                 self._armed = False
+                # Under the lock and BEFORE the cancel below: that ordering is
+                # the whole guarantee. A note_token holding the old epoch can
+                # only reach the dumper by taking this lock, and then it sees a
+                # moved epoch; one that got the lock first was cancelled by the
+                # cancel below, which runs after this bump.
+                self._epoch += 1
                 stop, self._stop = self._stop, None
             if stop is not None:
                 stop.set()
