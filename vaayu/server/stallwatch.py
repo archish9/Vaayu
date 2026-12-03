@@ -47,19 +47,31 @@ _POLL_S = 1.0  # python-arm poll period
 # 13940 prompt, 13915 matched, ttft 9.135 s -> 0.365). Keeping only samples with
 # matched_fraction < 0.5 and new_positions >= min_positions leaves 235 rows
 # (min_positions in 64..256) with a 5.5x spread, median 0.00611. An EMA of that is
-# median-like: margin 3 x 30000 positions x 0.00611 = ~549 s, under the 369-602 s
-# symptom under investigation; a max-based estimator would give ~2800 s.
+# median-like only roughly: replayed over those 235 qualifying rows, _ema at alpha 0.3
+# holds 0.00591-0.01886 (median 0.00900), NOT the median 0.00611. So the prefill gap for
+# a 30000-position request at margin 3 is 532-1698 s (median 810 s), which exceeds the
+# 369-602 s symptom window on 86.4 % of that trajectory (re-reviewer's replay). `margin`
+# is the ONLY lever that lowers the gap: the floors can only raise it, never lower it.
+# (margin 2.0 puts the median 30k gap at ~540 s; that default is the wiring's to set.)
+# A max-based estimator would be worse, ~2800 s at margin 3.
 _MATCHED_FRACTION_MAX = 0.5
 # Floor on the caller's min_positions. Measured over the same rows: min_positions
 # 1..32 keeps 255 rows with a 1198x spread (tiny tails contaminate the estimate);
 # 64..256 keeps 235 rows at 5.5x. The clamp exists so a caller passing a small value
 # cannot silently resurrect the contamination.
 _MIN_POSITIONS_FLOOR = 64
-# note_token re-arms the C timer at most once per decode_gap/_REARM_DIV. Measured
-# cost of one re-arm on real faulthandler: ~12.9 us (it starts a C thread each time).
-# CONSEQUENCE: the C arm's deadline is a WINDOW, not exact: it fires between `gap` and
-# 1.25 x `gap` after the last token (the timer may still hold a deadline set up to
-# gap/4 before the latest token). Immaterial against the margin already inside gap.
+# note_token re-arms the C timer at most once per max(decode_gap/_REARM_DIV,
+# _REARM_MIN_S). Measured cost of one re-arm on real faulthandler: ~12.9 us (it starts a
+# C thread each time). CONSEQUENCE: the C arm's deadline is a WINDOW, not exact. The
+# timer's deadline is set at the last re-arm, so it fires 0.75 x gap ... 1.0 x gap after
+# the last token (measured with real faulthandler at gap=1.0 s: 0.765 s and 1.001 s).
+# Detection is never LATE; the risk is an EARLY dump (up to ~25 % early) after a burst of
+# tokens followed by 0.76 x gap of silence. Immaterial against the margin inside the gap.
+# _REARM_MIN_S is a judgement: an absolute floor so a tiny gap cannot make the throttle
+# collapse into a re-arm per token (for a gap under 4 x this the early-dump window widens;
+# such gaps are not operationally meaningful).
+_REARM_MIN_S = 0.05
+_WARN_EVERY_S = 5.0  # judgement: at most one stderr line per this many seconds
 _REARM_DIV = 4
 
 
@@ -144,22 +156,35 @@ class StallWatch:
         self._prefill_gap = prefill_floor_s
         self._decode_gap = decode_floor_s
         self._rearm_at = float("-inf")
+        self._last_warn = float("-inf")
+
+    def _note(self, msg):
+        # Rate-limited so no failure mode can write once per token.
+        now = self._clock()
+        if now - self._last_warn < _WARN_EVERY_S:
+            return
+        self._last_warn = now
+        _warn(msg)
+
+    def _sink(self):
+        # Per-token / poll-thread path: never opens a file (the open happens once, in arm).
+        return self._file if self._file is not None else sys.stderr
 
     def _out(self):
         if self._file is None and self._path is not None:
             try:
                 self._file = open(self._path, "a", buffering=1)  # open for the process's life
             except Exception as e:
-                _warn(f"cannot open {self._path}: {e!r}; dumping to stderr")
+                self._note(f"cannot open {self._path}: {e!r}; dumping to stderr")
                 self._path = None
         return self._file if self._file is not None else sys.stderr
 
     def _schedule_c(self, gap):
         # A second dump_traceback_later call replaces the previous timer.
         try:
-            self._dumper.dump_traceback_later(gap, repeat=True, file=self._out(), exit=False)
+            self._dumper.dump_traceback_later(gap, repeat=True, file=self._sink(), exit=False)
         except Exception as e:
-            _warn(f"C arm not armed for {self._request_id}: {e!r}")
+            self._note(f"C arm not armed for {self._request_id}: {e!r}")
 
     def arm(self, request_id, new_positions):
         if not self._enabled:
@@ -173,6 +198,11 @@ class StallWatch:
                 self.est, new_positions, phase="decode", margin=self._margin,
                 prefill_floor_s=self._prefill_floor_s, decode_floor_s=self._decode_floor_s)
             self._request_id = request_id
+            if self._prefill_gap <= 0 or self._decode_gap <= 0:
+                # faulthandler rejects a non-positive timeout; refuse once here, not per token.
+                self._note(f"not armed for {request_id}: non-positive gap "
+                           f"(prefill {self._prefill_gap}, decode {self._decode_gap})")
+                return
             self._last_progress = self._clock()
             self._seen_token = False
             self._rearm_at = float("-inf")  # the first token always re-arms (prefill -> decode gap)
@@ -182,14 +212,14 @@ class StallWatch:
                 self._out().write(f"stallwatch armed request_id={request_id} "
                                   f"prefill_gap_s={self._prefill_gap} decode_gap_s={self._decode_gap}\n")
             except Exception as e:
-                _warn(f"cannot write arm line: {e!r}")
+                self._note(f"cannot write arm line: {e!r}")
             self._schedule_c(self._prefill_gap)
             stop = threading.Event()
             self._stop = stop
             threading.Thread(target=self._loop, args=(stop,), daemon=True,
                              name="stallwatch").start()
         except Exception as e:
-            _warn(f"python arm not armed for {request_id}: {e!r}")
+            self._note(f"python arm not armed for {request_id}: {e!r}")
 
     def note_token(self):
         """Per-token hot path: progress happened. Fast path = clock read + compare;
@@ -202,7 +232,7 @@ class StallWatch:
             self._seen_token = True
             if now < self._rearm_at:
                 return
-            self._rearm_at = now + self._decode_gap / _REARM_DIV
+            self._rearm_at = now + max(self._decode_gap / _REARM_DIV, _REARM_MIN_S)
             self._schedule_c(self._decode_gap)
         except Exception:
             pass
@@ -218,7 +248,7 @@ class StallWatch:
             if was_armed:
                 self._dumper.cancel_dump_traceback_later()
         except Exception as e:
-            _warn(f"disarm failed: {e!r}")
+            self._note(f"disarm failed: {e!r}")
 
     def _loop(self, stop):
         while not stop.wait(_POLL_S):
@@ -235,10 +265,10 @@ class StallWatch:
                 if gap <= limit:
                     return
                 self._fired = True
-                out = self._out()
+                out = self._sink()
                 out.write(f"stallwatch python-arm request_id={self._request_id} "
                           f"no token for {gap:.1f}s (limit {limit:.1f}s)\n")
                 self._dumper.dump_traceback(file=out, all_threads=True)
                 self.dumps_written += 1
         except Exception as e:
-            _warn(f"python arm check failed: {e!r}")
+            self._note(f"python arm check failed: {e!r}")

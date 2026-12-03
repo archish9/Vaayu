@@ -292,3 +292,41 @@ def test_an_unopenable_stalls_file_does_not_disable_the_arms(tmp_path, capsys):
     assert d.scheduled == [(10.0, True)]
     assert "cannot open" in capsys.readouterr().err
     w.disarm()
+
+
+def test_a_non_positive_gap_is_refused_once_not_warned_per_token(tmp_path, capsys):
+    d, clock = FakeDumper(), Clock()
+    w = StallWatch(tmp_path, ProgressEstimate(), 3.0, 10.0, 0.0, dumper=d, clock=clock)
+    w.arm("r", new_positions=10)
+    for _ in range(2000):
+        clock.t += 0.001
+        w.note_token()
+    assert d.scheduled == []                      # nothing armed, no per-token re-arm
+    assert len(capsys.readouterr().err.strip().splitlines()) == 1
+    w.disarm()
+
+
+def test_a_tiny_gap_cannot_make_the_rearm_per_token(tmp_path):
+    d, clock = FakeDumper(), Clock()
+    w = StallWatch(tmp_path, ProgressEstimate(), 3.0, 10.0, 0.001, dumper=d, clock=clock)
+    w.arm("r", new_positions=10)
+    for _ in range(2000):
+        clock.t += 0.001                          # 2 s of tokens
+        w.note_token()
+    assert len(d.scheduled) <= 1 + 2.0 / 0.05 + 1  # prefill arm + at most one per 50 ms
+    w.disarm()
+
+
+def test_warnings_are_rate_limited(tmp_path, capsys):
+    class Raises(FakeDumper):
+        def dump_traceback_later(self, *a, **k):
+            raise OSError("no")
+    clock = Clock()
+    w = StallWatch(tmp_path, ProgressEstimate(), 3.0, 10.0, 5.0, dumper=Raises(), clock=clock)
+    w.arm("r", 1)
+    for _ in range(500):
+        clock.t += 0.1                            # 50 s of failing re-arms
+        w.note_token()
+    lines = capsys.readouterr().err.strip().splitlines()
+    assert 1 <= len(lines) <= 50 / 5.0 + 2
+    w.disarm()
