@@ -127,10 +127,14 @@ or a SIGQUIT-free in-process watchdog thread to name the native call that is spi
 
 ## PARKED — D3 instrument minors (2026-12-03)
 
-**Thirteen review minors from D3, parked here rather than dropped (CLAUDE.md §6: backlog is not gone). None
-can cost a user a silent failure — the two that can are `[bug]` items in the live `[bug] SIGNAL-STOP-IGNORED`
-row (`_session_write`'s narrow `except`, and the recovery `print` on the pump thread). Each carries its
-re-open condition; re-open by moving it back to `todo.md`.**
+**SEVENTEEN review minors from D3, parked here rather than dropped (CLAUDE.md §6: backlog is not gone).
+Thirteen were parked at the row's close on 2026-12-03; 14–17 were added by the whole-branch review's fix
+wave on 2026-12-04 (its M6–M9 — its M5 is already #2 below, confirmed still present, so it is not
+duplicated). None can cost a user a silent failure: the ones that can are `[bug]` items in the live
+`[bug] SIGNAL-STOP-IGNORED` row (the session-log sink's two missing fixes, and the late-`note_token`
+attribution). The two pump `[bug]`s this header used to point at are CLOSED — the pump-level `_emit` guard
+(`b1a85fc`) closed both at the class level. Each item carries its re-open condition; re-open by moving it
+back to `todo.md`.**
 
 - [ ] **1. The reopen bound's RESET half is untested.** `tests/test_logs.py`'s degradation test stays inside
   one liveness interval by construction, so "the failure count resets only at the next liveness interval" is
@@ -176,6 +180,28 @@ re-open condition; re-open by moving it back to `todo.md`.**
 - [ ] **13. `_warn_stall_dump_batching`'s `width > 1` would `TypeError` on a non-numeric
   `max_batch_size`.** Load path only, and `ServerConfig` types the field. *Re-open: if that field ever
   becomes untyped or operator-supplied as a string.*
+- [ ] **14. `tests/test_stallwatch_wiring.py:313` is half a test that cannot fail.**
+  `assert e._stall.est is e._stall.est and hasattr(e._stall, "est")` is a tautology on both sides (identity
+  of one expression with itself, and an attribute the same expression just read); only the following
+  `s_per_token() is not None` assertion carries the test's stated purpose. *Re-open: next edit to
+  `test_the_estimate_fed_here_is_the_watchs_own`.*
+- [ ] **15. `tests/test_reqlog.py::test_write_arrival_never_raises` has no assertion** (`:233-237`): its pass
+  condition is "did not raise", which is legitimate for a never-raises contract but is the weakest test shape
+  on the branch and reads as unfinished. *Re-open: next edit to that test, or if `write_arrival` ever gains a
+  return value or an observable side effect on failure.*
+- [ ] **16. `StallWatch.dumps_written` has no production reader** — set at `vaayu/server/stallwatch.py:167`
+  and `:337`, read only by `tests/test_stallwatch.py`. Contrast `logs.sink_recoveries()`, which is surfaced
+  into `arrivals.jsonl`. Not a defect (the dump bodies in `stalls.log` are the record, and the C arm's dumps
+  cannot be counted at all), but it is the one added surface nothing reaches. *Re-open: if a per-run dump
+  count is ever wanted in `arrivals.jsonl` or `env.json`.*
+- [ ] **17. `vaayu/server/stallwatch.py:84` and `:89` are tuned from this box's rows, not load-derived.**
+  `_MATCHED_FRACTION_MAX = 0.5` and `_MIN_POSITIONS_FLOOR = 64` come from a replay over this box's own
+  `logs/run-*/requests.jsonl`, so they carry one checkpoint's prefix-hit behaviour; neither is a hardware
+  constant. Both are commented with the measurement that produced them, which honours CLAUDE.md §5's
+  "commented as such" spirit, and the operative value (`min_positions`) is passed in from
+  `PREFILL_CHUNK_SIZE`, a config value — so the review explicitly did NOT ask for a change: the consequence
+  of being wrong is a late or early traceback. *Re-open: when a new checkpoint arrives on this box, or if a
+  prefill dump ever fires late enough to matter.*
 
 ---
 
