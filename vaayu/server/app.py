@@ -314,7 +314,10 @@ def _warn_stall_dump_batching(config) -> None:
               f"{width}. The stall watch tracks a single request, so under a "
               f"real batch its dumps and gaps are attributed to ONE member of "
               f"that batch. Set STALL_DUMP = False to silence this, or "
-              f"MAX_BATCH_SIZE = 1 for a trustworthy watch.", flush=True)
+              f"MAX_BATCH_SIZE = 1 for a trustworthy watch. Ignore this if "
+              f"batching is inert on your attention implementation "
+              f"(MAX_BATCH_SIZE only takes effect under sdpa; the scheduler "
+              f"prints its own WARNING when it does not).", flush=True)
 
 
 def _install_signal_cancel(engine):

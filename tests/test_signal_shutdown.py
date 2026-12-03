@@ -86,8 +86,26 @@ def test_no_warning_when_watch_off_or_serial(capsys, cfg):
     assert capsys.readouterr().out == ""
 
 
-def test_warning_is_called_from_the_lifespan_before_the_scheduler_starts():
-    import inspect
-    src = inspect.getsource(app_mod)
-    assert src.index("_warn_stall_dump_batching(config)") < src.index(
-        "app.state.scheduler = BatchScheduler(")
+def test_lifespan_prints_the_batching_warning_exactly_once(capsys):
+    from fastapi.testclient import TestClient
+
+    from tests.test_server_app import FakeEngine
+    from vaayu.server.app import ServerConfig, create_app
+
+    cfg = ServerConfig(model_path="unused", stall_dump=True, max_batch_size=3)
+    with TestClient(create_app(config=cfg, engine=FakeEngine())):
+        pass
+    out = capsys.readouterr().out
+    assert out.count("WARNING: STALL_DUMP is on but MAX_BATCH_SIZE is 3") == 1
+
+
+def test_lifespan_is_silent_at_the_default_width(capsys):
+    from fastapi.testclient import TestClient
+
+    from tests.test_server_app import FakeEngine
+    from vaayu.server.app import ServerConfig, create_app
+
+    cfg = ServerConfig(model_path="unused", stall_dump=True, max_batch_size=1)
+    with TestClient(create_app(config=cfg, engine=FakeEngine())):
+        pass
+    assert "STALL_DUMP is on but" not in capsys.readouterr().out
