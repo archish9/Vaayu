@@ -50,6 +50,17 @@ _POLL_S = 1.0  # python-arm poll period
 # median-like: margin 3 x 30000 positions x 0.00611 = ~549 s, under the 369-602 s
 # symptom under investigation; a max-based estimator would give ~2800 s.
 _MATCHED_FRACTION_MAX = 0.5
+# Floor on the caller's min_positions. Measured over the same rows: min_positions
+# 1..32 keeps 255 rows with a 1198x spread (tiny tails contaminate the estimate);
+# 64..256 keeps 235 rows at 5.5x. The clamp exists so a caller passing a small value
+# cannot silently resurrect the contamination.
+_MIN_POSITIONS_FLOOR = 64
+# note_token re-arms the C timer at most once per decode_gap/_REARM_DIV. Measured
+# cost of one re-arm on real faulthandler: ~12.9 us (it starts a C thread each time).
+# CONSEQUENCE: the C arm's deadline is a WINDOW, not exact: it fires between `gap` and
+# 1.25 x `gap` after the last token (the timer may still hold a deadline set up to
+# gap/4 before the latest token). Immaterial against the margin already inside gap.
+_REARM_DIV = 4
 
 
 def _ema(old, sample):
@@ -72,6 +83,7 @@ class ProgressEstimate:
         # A null ttft_s is a request that never reached a token: no information.
         if ttft_s is None:
             return
+        min_positions = max(min_positions, _MIN_POSITIONS_FLOOR)
         if new_positions > 0 and new_positions >= min_positions \
                 and matched_fraction < _MATCHED_FRACTION_MAX:
             self._spp = _ema(self._spp, ttft_s / new_positions)
@@ -131,6 +143,7 @@ class StallWatch:
         self._seen_token = False
         self._prefill_gap = prefill_floor_s
         self._decode_gap = decode_floor_s
+        self._rearm_at = float("-inf")
 
     def _out(self):
         if self._file is None and self._path is not None:
@@ -162,6 +175,7 @@ class StallWatch:
             self._request_id = request_id
             self._last_progress = self._clock()
             self._seen_token = False
+            self._rearm_at = float("-inf")  # the first token always re-arms (prefill -> decode gap)
             self._fired = False
             self._armed = True  # before scheduling, so a raise below is still cancelled by disarm
             try:
@@ -178,12 +192,17 @@ class StallWatch:
             _warn(f"python arm not armed for {request_id}: {e!r}")
 
     def note_token(self):
-        """Per-token hot path: progress happened, restart the gap."""
+        """Per-token hot path: progress happened. Fast path = clock read + compare;
+        the C timer is re-armed at most once per decode_gap/4 (fire window gap..1.25 gap)."""
         if not self._armed:
             return
         try:
-            self._last_progress = self._clock()
+            now = self._clock()
+            self._last_progress = now
             self._seen_token = True
+            if now < self._rearm_at:
+                return
+            self._rearm_at = now + self._decode_gap / _REARM_DIV
             self._schedule_c(self._decode_gap)
         except Exception:
             pass

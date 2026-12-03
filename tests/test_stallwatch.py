@@ -55,6 +55,16 @@ def test_a_prefix_hit_or_a_tiny_tail_is_not_a_per_position_sample():
     assert est.s_per_position() == pytest.approx(2.0 / 64)
 
 
+def test_min_positions_is_clamped_to_the_measured_floor():
+    est = ProgressEstimate()
+    est.note_request(ttft_s=9.135, new_positions=25, tokens=5, wall_s=11.0,
+                     matched_fraction=0.0, min_positions=1)
+    assert est.s_per_position() is None          # a caller's 1 cannot readmit a 25-position tail
+    est.note_request(ttft_s=0.64, new_positions=64, tokens=5, wall_s=11.0,
+                     matched_fraction=0.0, min_positions=1)
+    assert est.s_per_position() == pytest.approx(0.01)
+
+
 def _measured():
     est = ProgressEstimate()
     est.note_request(ttft_s=2.0, new_positions=1000, tokens=11, wall_s=7.0, **K)  # 0.002 s/pos, 0.5 s/tok
@@ -130,9 +140,24 @@ def test_each_token_rearms_the_c_timer_with_the_decode_gap(tmp_path):
     w = _watch(tmp_path, d, est=_measured())
     w.arm("r", new_positions=30000)
     assert d.scheduled == [(180.0, True)]
-    w.note_token()
-    w.note_token()
-    assert d.scheduled == [(180.0, True), (5.0, True), (5.0, True)]
+    w.note_token()                       # first token: always re-arms, now with the decode gap
+    assert d.scheduled == [(180.0, True), (5.0, True)]
+    w.disarm()
+
+
+def test_rearm_is_throttled_to_once_per_a_quarter_gap(tmp_path):
+    d, clock = FakeDumper(), Clock()
+    w = _watch(tmp_path, d, clock, est=_measured())          # decode gap 5 s -> quarter 1.25 s
+    w.arm("r", new_positions=100)
+    w.note_token()                                           # t=0: the re-arm
+    for t in (0.1, 0.5, 1.0, 1.2):
+        clock.t = t
+        w.note_token()                                       # inside one gap/4: no re-arm
+    assert d.scheduled == [(10.0, True), (5.0, True)]
+    clock.t = 1.25
+    w.note_token()                                           # past it: second re-arm
+    assert d.scheduled == [(10.0, True), (5.0, True), (5.0, True)]
+    assert w._last_progress == 1.25                          # python arm still sees every token
     w.disarm()
 
 
