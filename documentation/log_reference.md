@@ -145,6 +145,13 @@ row are measured from the engine's own `started`, which is *after* admission.
 reader comparing `wire.first_chunk_s` against `ttft_s` is wrong by however long
 the request sat in the queue.
 
+`ttft_s` is the time from the engine's own `started` to the **first generated
+token**, on streaming and non-streaming rows alike. It is `null` only when the
+request never produced a token: a raise or refusal, or a dense speculative
+request whose whole completion is one token (or whose first token is EOS),
+where the generation loop that reports it is never entered. No prompt or
+completion text is added.
+
 **`tokens_held_at_max_silence` vs `buffering.tokens_buffered` — which one
 answers "how many tokens sat in the buffer".** `buffering.tokens_buffered`
 does: it counts from the tool-call open marker to the end of generation, and for

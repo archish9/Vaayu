@@ -34,6 +34,15 @@ class M(FakeModel):
         if self.raise_on_generate is not None:
             raise self.raise_on_generate
         new = torch.tensor([[7, 7, 7]])
+        crit = kw.get("stopping_criteria")
+        if crit is not None:
+            # Real transformers appends each token, then calls the stopping
+            # criteria (generation/utils.py), every step. Mirror that.
+            so_far = kw["input_ids"]
+            for i in range(new.shape[1]):
+                so_far = torch.cat([so_far, new[:, i:i + 1]], dim=1)
+                if bool(crit(so_far, None).any()):
+                    break
         streamer = kw.get("streamer")
         if streamer is not None:
             # stream_generate's consumer loop is `for text_chunk in streamer`,
@@ -650,3 +659,42 @@ def test_a_streamed_row_through_the_route_carries_the_client_shape(tmp_path, mon
         assert r.status_code == 200
     row = rows(run_dir)[0]
     assert row["client"] == {"family": "curl", "version": "8", "forwarded": False}
+
+
+def test_a_completed_nonstreaming_generation_records_ttft(tmp_path):
+    e = EngineHandle(M(), log_dir=tmp_path)
+    asyncio.run(e.generate(_req()))
+    r = rows(tmp_path)
+    assert len(r) == 1 and r[0]["stream"] is False
+    assert r[0]["ttft_s"] is not None, "a non-streaming row dropped out of every prefill fit"
+    assert 0 <= r[0]["ttft_s"] <= r[0]["wall_s"]
+
+
+def test_a_nonstreaming_row_that_never_reached_a_token_keeps_a_null_ttft(tmp_path):
+    e = EngineHandle(M(raise_on_generate=RuntimeError("CUDA OOM")), log_dir=tmp_path)
+    with pytest.raises(RuntimeError):
+        asyncio.run(e.generate(_req()))
+    r = rows(tmp_path)
+    assert r[0]["tokens"] == 0
+    assert r[0]["ttft_s"] is None, "never synthesize a TTFT -- null is better than wrong"
+
+
+def test_a_cancelled_nonstreaming_request_still_records_ttft(tmp_path):
+    """The criteria that stamp the clock ARE the ones that stop the run, so a
+    cancelled request DID have a first token and must report its time."""
+    from vaayu.server.engine import CancelToken
+    token = CancelToken()
+
+    class CancelsAfterFirstToken(M):
+        def generate(self, **kw):
+            ids = torch.cat([kw["input_ids"], torch.tensor([[7]])], dim=1)
+            kw["stopping_criteria"](ids, None)      # stamps the clock
+            token.cancel()
+            kw["stopping_criteria"](ids, None)      # now it stops
+            return ids
+
+    e = EngineHandle(CancelsAfterFirstToken(), log_dir=tmp_path)
+    asyncio.run(e.generate(_req(), cancel=token))
+    r = rows(tmp_path)
+    assert r[0]["finish"] == "cancelled"
+    assert r[0]["ttft_s"] is not None and r[0]["ttft_s"] <= r[0]["wall_s"]

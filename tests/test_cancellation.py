@@ -221,3 +221,25 @@ def test_a_streaming_request_is_not_warned_about(capsys):
 
     asyncio.run(drain())
     assert "no max_tokens" not in capsys.readouterr().out
+
+
+def test_cancel_criteria_stamps_the_first_token_clock_once():
+    from vaayu.server.engine import FirstTokenClock, cancel_criteria
+    clock, token = FirstTokenClock(), CancelToken()
+    assert clock.t is None
+    crit = cancel_criteria(token, clock=clock)
+    ids = torch.tensor([[1, 2]])
+    crit(ids, None)
+    first = clock.t
+    assert first is not None
+    crit(ids, None)
+    assert clock.t == first, "a later token must not move the first-token stamp"
+
+
+def test_cancel_criteria_without_a_clock_is_unchanged():
+    from vaayu.server.engine import cancel_criteria
+    token = CancelToken()
+    crit = cancel_criteria(token)            # positional, no clock
+    assert bool(crit(torch.tensor([[1]]), None).any()) is False
+    token.cancel()
+    assert bool(crit(torch.tensor([[1]]), None).any()) is True

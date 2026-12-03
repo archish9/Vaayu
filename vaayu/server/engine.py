@@ -111,19 +111,42 @@ class CancelToken:
         return self._event.is_set()
 
 
-def cancel_criteria(token: CancelToken):
+class FirstTokenClock:
+    """Wall-clock stamp of the first GENERATED token of one request.
+
+    `t` stays None until the stopping criteria built by `cancel_criteria` are
+    first called -- transformers calls them right after appending a token, and
+    `speculative_generate` calls them after seeding its first token -- so a set
+    `t` means "a token existed". Stamped by the criteria, never by the caller.
+    """
+    __slots__ = ("t",)
+
+    def __init__(self):
+        self.t = None
+
+
+def cancel_criteria(token: CancelToken, clock: "FirstTokenClock | None" = None):
     """A transformers StoppingCriteriaList that stops when `token` is cancelled.
 
     Imports live here rather than at module scope so `import vaayu.server` stays
     as cheap as it was. The criteria must answer per batch ROW -- StoppingCriteria
     List ORs the results into a (batch,) tensor, and a bare bool works right up
     until something batches.
+
+    When `clock` is given, the criteria are also the first-generated-token
+    observation point: its `t` is set on the FIRST call and never again. That
+    costs nothing extra -- the call already happens once per token on
+    transformers' loop and once per round on `speculative_generate`.
     """
+    import time
+
     import torch
     from transformers import StoppingCriteria, StoppingCriteriaList
 
     class _Cancelled(StoppingCriteria):
         def __call__(self, input_ids, scores, **kwargs):
+            if clock is not None and clock.t is None:
+                clock.t = time.time()
             return torch.full((input_ids.shape[0],), token.cancelled,
                               dtype=torch.bool, device=input_ids.device)
 
@@ -606,7 +629,8 @@ class EngineHandle:
                 f"{', '.join(ignored)}. The request runs on the ordinary path, "
                 f"which honours them.")
 
-    def build_generate_kwargs(self, req, prompt_ids, cap=None, cancel=None) -> dict:
+    def build_generate_kwargs(self, req, prompt_ids, cap=None, cancel=None,
+                              first_token_clock=None) -> dict:
         import torch
         kwargs = {
             "input_ids": torch.tensor([prompt_ids], dtype=torch.long,
@@ -637,7 +661,7 @@ class EngineHandle:
         if cancel is not None:
             # Honoured by transformers' loop AND by speculative_generate, which
             # has no criteria machinery of its own and checks this per round.
-            kwargs["stopping_criteria"] = cancel_criteria(cancel)
+            kwargs["stopping_criteria"] = cancel_criteria(cancel, clock=first_token_clock)
         return kwargs
 
     @asynccontextmanager
@@ -710,6 +734,7 @@ class EngineHandle:
             # that passed one but no token still gets the `shutdown` label.
             cancel = CancelToken(meter)
         started, hits_before = time.time(), self._prefix_hits()
+        clock = FirstTokenClock()
         if meter is not None:
             # `ttft_s` and `wall_s` below are measured from `started`, which
             # is AFTER admission; the meter's own seconds are measured from
@@ -753,7 +778,8 @@ class EngineHandle:
                 print(f"[Vaayu-Server] WARNING: non-streaming request with no "
                       f"max_tokens: up to {cap} tokens will be generated before "
                       f"ANY bytes are sent. Set max_tokens, or use stream=true.")
-            kwargs = self.build_generate_kwargs(req, prompt_ids, cap, cancel=cancel)
+            kwargs = self.build_generate_kwargs(req, prompt_ids, cap, cancel=cancel,
+                                                first_token_clock=clock)
             loop = asyncio.get_running_loop()
             # An OWN thread, not a run_in_executor pool worker: `quiesce()` joins
             # what is published here, and a pool thread never exits, so joining one
@@ -832,7 +858,11 @@ class EngineHandle:
                 prompt_tokens=len(prompt_ids), cap=cap, snap_before=snap_before,
                 tokens=row["tokens"], finish=row["finish"],
                 hits_before=hits_before, matched_before=matched_before,
-                error=row["error"], meter=meter)
+                error=row["error"], meter=meter,
+                # Set = a token existed (the stopping criteria ran after it).
+                # None = the request never reached one: a raise, a refusal, or
+                # dense speculative_generate's early return before its loop.
+                ttft_s=(clock.t - started) if clock.t is not None else None)
 
     async def stream(self, req, cancel=None, prepared=None, meter=None):
         """Async generator yielding ("delta", text) then ("final", GenerationResult).
