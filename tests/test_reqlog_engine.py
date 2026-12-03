@@ -662,12 +662,16 @@ def test_a_streamed_row_through_the_route_carries_the_client_shape(tmp_path, mon
 
 
 def test_a_completed_nonstreaming_generation_records_ttft(tmp_path):
+    # Two requests on ONE handle: the first-token clock must belong to a single
+    # request, or the second row's ttft_s is measured against a stale stamp.
     e = EngineHandle(M(), log_dir=tmp_path)
     asyncio.run(e.generate(_req()))
+    asyncio.run(e.generate(_req()))
     r = rows(tmp_path)
-    assert len(r) == 1 and r[0]["stream"] is False
-    assert r[0]["ttft_s"] is not None, "a non-streaming row dropped out of every prefill fit"
-    assert 0 <= r[0]["ttft_s"] <= r[0]["wall_s"]
+    assert len(r) == 2 and all(x["stream"] is False for x in r)
+    for x in r:
+        assert x["ttft_s"] is not None, "a non-streaming row dropped out of every prefill fit"
+        assert 0 <= x["ttft_s"] <= x["wall_s"]
 
 
 def test_a_nonstreaming_row_that_never_reached_a_token_keeps_a_null_ttft(tmp_path):

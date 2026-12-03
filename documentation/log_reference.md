@@ -151,9 +151,9 @@ different points: a non-streaming row inside the generation thread at the token
 itself, a streaming row when the first chunk reaches the consumer loop (after
 detokenization and a queue hop), so a streaming `ttft_s` runs slightly later.
 It is `null` only when the
-request never produced a token: a raise or refusal, or a dense speculative
-request whose whole completion is one token (or whose first token is EOS),
-where the generation loop that reports it is never entered. No prompt or
+request never produced a token: a raise or a refusal before the first token. The
+inverse also holds: a raise AFTER the first token can leave a row with `tokens: 0`
+and a real `ttft_s`, because a token genuinely existed. No prompt or
 completion text is added.
 
 **`tokens_held_at_max_silence` vs `buffering.tokens_buffered` — which one

@@ -860,8 +860,7 @@ class EngineHandle:
                 hits_before=hits_before, matched_before=matched_before,
                 error=row["error"], meter=meter,
                 # Set = a token existed (the stopping criteria ran after it).
-                # None = the request never reached one: a raise, a refusal, or
-                # dense speculative_generate's early return before its loop.
+                # None = the request never reached one: a raise or a refusal.
                 ttft_s=(clock.t - started) if clock.t is not None else None)
 
     async def stream(self, req, cancel=None, prepared=None, meter=None):
