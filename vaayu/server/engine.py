@@ -889,6 +889,8 @@ class EngineHandle:
                                      new_positions=len(prompt_ids)):
                 thread.start()
                 kind, payload = await loop.run_in_executor(None, bridge.get)
+            if meter is not None:
+                meter.note_cancel_honoured()
             if kind == "error":
                 raise payload
             out = payload
@@ -1103,6 +1105,8 @@ class EngineHandle:
                 # `slot()`'s `quiesce()` cancels through (B4).
                 try:
                     thread.join()
+                    if meter is not None:
+                        meter.note_cancel_honoured()
                 finally:
                     self._live_cancels = []
                     self._live_thread = None

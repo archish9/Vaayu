@@ -65,6 +65,8 @@ class WireMeter:
         # Seconds from arrival to the FIRST note_cancel, and how long the wire
         # had been quiet at that moment -- both frozen there, not at row().
         self.cancel_detected_at_s = None
+        # Seconds from arrival to the generation worker's EXIT after a cancel.
+        self.cancel_honoured_at_s = None
         self.s_since_last_chunk = None
         self._clock = clock
         # Request ARRIVAL. Every second `row()` reports is measured from here,
@@ -236,6 +238,21 @@ class WireMeter:
         # `_silence_from` is the last data chunk, or arrival if none went out.
         self.s_since_last_chunk = now - self._silence_from
 
+    def note_cancel_honoured(self) -> None:
+        """Stamp the moment the generation worker actually exited after a cancel.
+
+        Seconds from arrival, the same basis as `cancel_detected_at_s`. That
+        field records when the cancel was ISSUED (`note_cancel` runs before the
+        token's event is set), not when anything noticed it, so the latency a
+        cancel cost is `cancel_honoured_at_s - cancel_detected_at_s`.
+
+        First write wins; a no-op when nothing was cancelled, so an ordinary
+        request and a route-level refusal keep `null`.
+        """
+        if self.cancel_reason is None or self.cancel_honoured_at_s is not None:
+            return
+        self.cancel_honoured_at_s = self._clock() - self._t0
+
     def open_silence(self):
         """`(seconds, tokens)` of the span that is open NOW, for the live warning.
 
@@ -340,13 +357,14 @@ class WireMeter:
 
 
 def cancel_fields(meter) -> dict:
-    """The three top-level cancel keys of a row; null for a missing meter or a
+    """The four top-level cancel keys of a row; null for a missing meter or a
     request nothing cancelled. One place so both row writers keep one key set."""
     if meter is None:
         return {"cancel_reason": None, "cancel_detected_at_s": None,
-                "s_since_last_chunk": None}
+                "cancel_honoured_at_s": None, "s_since_last_chunk": None}
     return {"cancel_reason": meter.cancel_reason,
             "cancel_detected_at_s": meter.cancel_detected_at_s,
+            "cancel_honoured_at_s": meter.cancel_honoured_at_s,
             "s_since_last_chunk": meter.s_since_last_chunk}
 
 

@@ -568,6 +568,15 @@ def test_a_disconnect_says_client_disconnected_and_how_long_it_had_been_quiet():
     assert cancel_fields(meter)["cancel_reason"] == "client_disconnected"
 
 
+def test_cancel_fields_carries_four_keys_for_a_missing_meter():
+    # Every row keeps the same keys, with or without a meter.
+    from vaayu.server.wire import cancel_fields
+
+    assert cancel_fields(None) == {
+        "cancel_reason": None, "cancel_detected_at_s": None,
+        "cancel_honoured_at_s": None, "s_since_last_chunk": None}
+
+
 def test_cancel_all_says_shutdown_on_the_meter():
     from vaayu.server.engine import CancelToken, EngineHandle
     from vaayu.server.wire import WireMeter

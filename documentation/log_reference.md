@@ -194,10 +194,13 @@ boundaries.
 `len()` on a `str` — so a non-ASCII answer under-reports.
 
 **`cancel_reason`** says which cancellation ended a request, in one word,
-alongside `cancel_detected_at_s` (arrival → the moment it was noticed) and
+alongside `cancel_detected_at_s` (arrival → the moment the cancel was ISSUED,
+not when the generation noticed it), `cancel_honoured_at_s` (arrival → the moment
+the generation worker actually exited; read the two together, as
+`cancel_honoured_at_s - cancel_detected_at_s` is how long the cancel waited) and
 `s_since_last_chunk` (how long the wire had been quiet at that moment: "it timed
 out" and "someone pressed stop" differ by exactly this). First write wins, so
-the teardown that a disconnect causes cannot relabel the real reason. All three
+the teardown that a disconnect causes cannot relabel the real reason. All four
 are `null` on a request nothing cancelled.
 
 | `cancel_reason` | when |
