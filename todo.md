@@ -615,62 +615,7 @@ expert-cache-creation time rather than at pin time — **~2.9 GB off**.
 
 ## [x] OOMD-KILL — Vaayu SIGKILLed mid-session by systemd-oomd; shipped as a systemd service — **CLOSED 2026-12-04, all five items verified.** Verdict: the service holds. Under ~16 min of three-session MiniMax load the unit hit its own `MemoryMax=28G` and was cgroup-OOM-killed (`CONSTRAINT_MEMCG`, `oom_memcg=/system.slice/vaayu.service`, `status=9/KILL`, anon 16.75 GiB + pinned shmem 10.12 GiB = 26.95 GiB of 28 GiB), **`systemd-oomd` killed nothing, no `user.slice` process died, and `Restart=always` was serving again 12 s later.** The remaining over-commit is `SVC-REGRESSION` Bug 2's, not this row's. Full text moves to `todo-backlog.md`
 
-**Update 2026-11-01:** the service IS installed and running (`/etc/systemd/system/vaayu.service`,
-`system.slice`, `Restart=always`, caps `MemoryHigh=26G`/`MemoryMax=28G` from `/proc/meminfo`). But the
-original installer did `systemctl enable --now`, so Vaayu started at boot and respawned on every manual
-`kill` — a surprise for a dev box whose GPU is also used for other work. **Fixed per the user's ask:** the
-installer now only writes the unit + `daemon-reload` (NO `enable`, NO auto-start); `Restart=always` is kept
-and is independent of boot-start, so a hand-started daemon still respawns on a *crash* but a commanded `stop`
-stays down and frees the GPU. Boot-start is a deliberate opt-in (`systemctl enable`). Changed:
-`scripts/install-vaayu-service.sh` (drop `enable --now` → `daemon-reload`, header + echo rewritten) and
-`documentation/remote-access.md` §1 (manual start/stop block). On this box, run `sudo systemctl disable
-vaayu` once to drop the existing boot symlink (leaves the running process alive). NOT committed yet.
-
-**Root cause (CONFIRMED, not a Vaayu code bug):** run `logs/run-2026-10-28T11-27-55Z` (MiniMax-M2.7, Tailscale, Rudra on
-a Mac). After ~50 min of sustained calls, the server **vanished** mid-decode: stream #15 died with `peer closed
-connection`, then every later request got an **instant (0.0–0.1 s) 502** — connection refused by the `tailscale serve`
-front-end because nothing was listening on `127.0.0.1:9999` any more. Proof chain: server.log stops dead at 13:09:30Z
-with NO traceback/shutdown line; `requests.jsonl` has no entry for #15+ (died mid-request); one startup (11:28:13Z),
-never restarted. `dmesg`/kernel log empty — because the killer was **userspace `systemd-oomd`**, not the kernel OOM-killer.
-`journalctl`: `systemd-oomd Killed .../gnome-terminal.../vte-spawn-664e….scope ... memory pressure for user@1000.service
-being 54.91% > 50.00% for > 20s`, scope `Current Memory Usage: 28.3G`, `killed 10 process(es)`, `result 'oom-kill'`. Kill
-time 18:40:33 IST = 13:10:33Z = **exactly 113.8 s into #15** (the client's reported failure time). Vaayu ran in a
-gnome-terminal scope inside `user.slice` (oomd-managed, 50 % PSI limit); its legitimate ~28 G footprint (pinned expert
-cache 9.12 G + growing KV prefix cache toward 11 G + working set + model page-cache churn) kept slice PSI over the limit
-→ oomd killed the scope. NOT the kernel OOM-killer, NOT a leak, NOT transport (Tailscale held 350–674 s streams fine),
-NOT batching (server is N=1).
-
-**Fix (ops/deploy, no engine code — correct for this bug class):** `scripts/install-vaayu-service.sh [--headless|--gui]`
-installs `vaayu.service` into `system.slice` (OUT of oomd's `user.slice` watch), own cgroup, `Restart=always`,
-`OOMScoreAdjust=-200`, `TimeoutStartSec=600`. Memory caps `MemoryHigh`/`MemoryMax` **derived from `/proc/meminfo`** (§5,
-no hardcoded box numbers): `--headless` reserves 3 G for the OS, `--gui` reserves 6 G for a live desktop/rustdesk. A
-runaway now OOM-kills only Vaayu's cgroup (never the desktop) and auto-restarts. Documented in
-`documentation/remote-access.md` (§1 "Recommended: run Vaayu as a systemd service").
-
-**§8 reachability:** this is a deployment knob, not a server param — it reaches the operator via the installer + runbook,
-not `config.py`. **§9:** no Rust change, no PyPI release needed.
-
-**What's left to call this DONE (per §4 — verify, don't assert):**
-1. [x] Installer run on the box — service installed, loaded, ran (pid 21806 serving on 9999, VRAM fine).
-2. [x] Verified: `systemctl status` active, listening on 9999, `system.slice` (out of oomd's `user.slice` watch).
-3. [x] **Reproduce the failure condition — DONE 2026-12-04, BOTH halves verified** (sheet
-   `docs/2026-12-04-ONE-RUN-RUNBOOK.md`, driver `docs/2026-12-04-sustained-load-driver.py` because Rudra was
-   down, results `docs/2026-12-04-sustained-run-RESULTS.md`; run folders `logs/run-2026-12-04T08-38-15Z` died,
-   `…T09-04-48Z` is the restart). (a) **`systemd-oomd` killed NOTHING** — no entry for the window, and the kill
-   that did occur was `CONSTRAINT_MEMCG` with `oom_memcg=/system.slice/vaayu.service`, so the desktop session,
-   the terminal and every other process survived. That is what moving into `system.slice` was for, now
-   demonstrated rather than argued. (b) **the cap WAS hit and `Restart=always` recovered**: kill 14:34:36 IST
-   (`code=killed, status=9/KILL`, `Failed with result 'oom-kill'`), restart scheduled 14:34:43 (counter 1), new
-   server process 14:34:48 — **12 s total outage**. Kernel at the kill: `anon-rss` 16.75 GiB + `shmem-rss`
-   10.12 GiB + `file-rss` 80 MiB = **26.95 GiB against the 28 GiB cap**, `total-vm` 154 GiB (the mmapped
-   135 GB checkpoint, not a leak). **The cgroup OOM itself is NOT this row's bug — it is `SVC-REGRESSION`
-   Bug 2, which this same run falsifies; this row only ever claimed oomd containment + recovery.**
-4. [x] `sudo systemctl disable vaayu` — DONE (user ran it 2026-11-02); `systemctl status` reads `disabled`.
-5. [x] Committed as `296cecd` ("fix(deploy): make vaayu.service manual-start, not boot-start") — this row was stale.
-
-**Durable follow-up (separate, optional):** 31 G box is undersized for 144 G MiniMax streaming + a desktop. Cut footprint
-(`prefix_sessions` 3→1–2, `ram_cache_budget`) or serve Qwen3-Next-80B int4 / gpt-oss-20b → pressure never builds, fits
-with the desktop. This removes the cause; the service only makes it survivable.
+Full text: `todo-backlog.md`, "ARCHIVE — rows closed 2026-12-04".
 
 ## [~] SVC-REGRESSION — the OOMD-KILL systemd service cured oomd and introduced TWO new bugs — Bug 1 FIXED + VERIFIED ON-DEVICE 2026-11-02 (both arms); Bug 2 stop-ruled, unbuilt, waiting on a sustained run
 
