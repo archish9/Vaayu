@@ -557,6 +557,12 @@ DECLINED, 55 chunks). A stop landing near the start of such a step is detected ~
 signature of the 2026-11-24 event. **No io_uring stall, no kernel bug and no memory mystery is needed; one long
 prefill step suffices.** Memory pressure is an aggravator (it lengthens the step), not the cause.
 
+**INPUTS PRE-GATHERED 2026-12-04 for a cold start: `docs/2026-12-04-PREFILL-CANCEL-INPUTS.md`.** Headline from
+it, because it sizes the work: **`_chunked_prefill` (`vaayu_base.py:6088-6097`) takes no `stopping_criteria`, no
+cancel handle and no `**kwargs`, so the fix needs PLUMBING, not a one-line check.** Its only real caller is
+`vaayu_base.py:6472`; every other mention of the name is a comment or a replay — and one of those replays,
+`vram_plan.py:288`, re-runs this loop's shape to plan VRAM, so it must be read if the loop changes.
+
 **INDICATED FIX (not built, not designed):** consult the cancel token between prefill chunks in that loop, so a
 cancel is honoured within one chunk (**~2.9 s** measured: 76.6 s over 26 chunks) instead of one whole prefill
 (up to **159.6 s** measured). Turns a 41 s stop into ~3 s and removes the path to the 120 s SIGKILL.
