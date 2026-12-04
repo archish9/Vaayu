@@ -447,7 +447,20 @@ which is the flood case the derivation exists to prevent. `arrivals.jsonl` recon
 `requests.jsonl` in all three (no orphan). **TRAP for whoever reads a future run: `stalls.log` PRESENT is NOT a
 stall** — one `armed` line per request is normal; a DUMP is any line that is not `^stallwatch armed`. The
 2026-12-04 runbook carries the correct grep; an earlier draft of that sheet had this exact false positive.
-**STEP 4 HALF-ANSWERED 2026-12-04 (results `docs/2026-12-04-sustained-run-RESULTS.md`).** A sustained
+**STEP 4 COMPLETE 2026-12-04, AND THE ROOT CAUSE IS NAMED — `[bug] PREFILL-IGNORES-CANCEL` (below).**
+Second arm, 15:36:33 IST, pressure rebuilt to `memory.current` **23.79 GiB = 84.9 % of the 28 GiB cap**
+(systemd: `25.3G memory peak`) with a 13,064-token prefill IN FLIGHT (`arrivals.jsonl` 219 vs
+`requests.jsonl` 218). **SIGINT IS HONOURED: `Stopping` 15:36:33 -> `Deactivated successfully` 15:37:14 =
+41 s**, `Result=success`, **`ExecMainStatus=0`** (graceful, not `9/KILL`), `released VRAM: 8.76 -> 3.33 GiB`,
+`[vaayu_rust] files unregistered`, no leftover process. **NO ORPHAN:** after the stop `arrivals` 219 =
+`rows` 219, and the in-flight row reads `finish: cancelled`, `cancel_reason: shutdown`, `ttft_s` 77.4,
+**`cancel_detected_at_s` 38.798**. 0 stall dumps, correctly (prefill floor 600 s).
+**BUT 41 s is 34 % of `TimeoutStopSec=120`, against 0.516 s on the 2026-12-03 foreground dense run** — slow
+enough that the operator pressed Ctrl-C at ~20 s believing it had hung. **THE DELAY IS ONE UNINTERRUPTIBLE
+PREFILL STEP, and that is the whole bug** — see the new row. **The USER's decision 4 (Rust io_uring completion
+watchdog) stays UNSPENT: nothing landed in an io_uring wait.**
+
+**STEP 4's FIRST ARM, for the record (results `docs/2026-12-04-sustained-run-RESULTS.md`).** A sustained
 three-session MiniMax run under the capped unit was driven to a **cgroup OOM kill** (14:34:36 IST,
 `status=9/KILL`). What it settles: **`arrivals.jsonl` 23 = `requests.jsonl` 23, so NO ORPHAN even across a
 SIGKILL**, and `stalls.log` held 23 `armed` lines with **0 dumps** — which is CORRECT, not a miss: the 156.2 s
@@ -524,6 +537,33 @@ not "no rows"; check each pid's `cmd` before calling it a failure.
 - [x] **The 2026-12-03 fact re-audit — SPENT** (`fa71d87`): five stale build-doc facts corrected in place, and the deleted-evidence finding kept above because it is still load-bearing for anyone re-opening this row.
 - [x] **The pump cannot die on a logging error — FIXED 2026-12-04** (`b1a85fc`): `pump()`'s `_emit` calls are wrapped, counted and reported once through the console fd. This closed **both** `[bug]`s this row carried — `_session_write`'s narrow `except` and the recovery `print` on the pump thread — at the CLASS level rather than one instance at a time: no exception out of `_emit` can kill the pump, so none can hang every writer on fd 1/2. What survives of the first one is the SESSION sink's own two missing fixes, re-filed as a `[bug]` above (lost lines now, not a hang).
 - [x] **Seventeen review minors parked** (was thirteen; the whole-branch review's M6–M9 were added 2026-12-04, and its M5 was confirmed as the already-parked #2; cosmetic, test-coverage, N>1-only — nothing that can cost a user a silent failure, which is why the ones that can are `[bug]` items above), each with its own re-open condition, in `todo-backlog.md`'s "PARKED — D3 instrument minors (2026-12-03)". Two more were resolved in flight and need no row: the per-check cost comment (fixed in the sink's fix round) and `note_token`'s stale "fire window gap..1.25 gap" docstring (now correctly `0.75 x gap .. gap`, re-read at `stallwatch.py:279`).
+
+## [bug] PREFILL-IGNORES-CANCEL — a cancel raised during PREFILL is invisible until the prefill step ENDS, so `systemctl stop` takes one whole prefill and can blow past `TimeoutStopSec=120` into a SIGKILL. **FOUND 2026-12-04 by D3 Step 4; MEASURED + CONFIRMED IN CODE; NOT FIXED. This is the mechanism `[bug] SIGNAL-STOP-IGNORED` was opened for.**
+
+**MEASURED** (`logs/run-2026-12-04T09-04-48Z`, results `docs/2026-12-04-sustained-run-RESULTS.md`): SIGINT
+landed ~37.8 s into a **76.6 s** prefill step (`compute=67.8s expert_disk=8.8s io_wait=0.0s`, 13,064 tokens,
+26 chunks of 512) and was detected at **`cancel_detected_at_s` 38.798** — i.e. when the step finished, not
+when the signal arrived. Whole stop 41 s.
+
+**CONFIRMED IN CODE, not inferred:** `cancel_criteria` (`vaayu/server/engine.py:128`) is a transformers
+**StoppingCriteria**, and its own docstring says the call "ALREADY happens once per generated token". The
+chunked prefill loop — `vaayu/vaayu_base.py:6098`, `for start in range(0, total_len, chunk_size)` — contains
+**NO cancel or stopping check**; the only `stopping_criteria` consultations in that file are `:7757-7758` and
+`:7780`, inside the decode/verify loop, and the file's 7 `cancel` hits are `CancelledError`/future handling.
+
+**WHY IT IS THE ORPHAN.** The same boot measured a **159.6 s** prefill (`prompt_tokens` 27,725, prefix restore
+DECLINED, 55 chunks). A stop landing near the start of such a step is detected ~160 s later, **past the unit's
+`TimeoutStopSec=120`**, so systemd escalates to SIGKILL and the request dies mid-flight with no row — the exact
+signature of the 2026-11-24 event. **No io_uring stall, no kernel bug and no memory mystery is needed; one long
+prefill step suffices.** Memory pressure is an aggravator (it lengthens the step), not the cause.
+
+**INDICATED FIX (not built, not designed):** consult the cancel token between prefill chunks in that loop, so a
+cancel is honoured within one chunk (**~2.9 s** measured: 76.6 s over 26 chunks) instead of one whole prefill
+(up to **159.6 s** measured). Turns a 41 s stop into ~3 s and removes the path to the 120 s SIGKILL.
+**Guardrails:** the loop is the hottest prefill path so the check must be cheap; logits must not move; and a
+partially-prefilled cache must not be left adopted (`layer-forward-not-idempotent`, I4 / `f54a799`).
+**§8:** no knob (honouring a cancel is correctness, not policy); reaches the server at N=1, its only mode.
+**§9:** no Rust, no PyPI — and this supersedes the io_uring-watchdog hypothesis for THIS symptom.
 
 ## [bug] RUDRA-RUN-TELEMETRY — two small holes found while reading `run-2026-11-24T03-22-54Z`; neither affects serving
 
