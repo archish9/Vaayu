@@ -457,6 +457,15 @@ surviving both SIGINT and SIGTERM, **never reproduced** under D3's instrument, s
 41 s / `TimeoutStopSec=120` SIGKILL path that explains the 2026-11-24 orphan, not a confirmed hang; (2) the
 PREFILL-IGNORES-CANCEL run proved the N=1 path only — one request was ever in flight. If a future stop hangs
 with no long prefill in flight, this row is still the right place for it.
+
+**NEXT SESSION: DECIDE THIS ROW, DO NOT RE-INVESTIGATE IT.** The user asked (2026-12-04) for this and
+`[bug] PREFILL-CANCEL-SERVES-500` to be handled in a fresh session. The honest options are exactly two:
+**close it** as explained-by-PREFILL-IGNORES-CANCEL, or **keep it open with a concrete trigger** (e.g.
+"re-open on any stop over 10 s with no long prefill in flight"). Both are defensible; picking one and writing
+it down IS the work. What must not happen is a third session re-reading the same non-reproduction. If it
+closes, §6 moves its full text to `todo-backlog.md` — and the D3 archive heading at `todo-backlog.md:23`
+says "the row itself STAYS OPEN in `todo.md`", so that sentence needs correcting in the same edit.
+**Inputs:** `docs/2026-12-05-TWO-CANCEL-ROWS-INPUTS.md`.
 Second arm, 15:36:33 IST, pressure rebuilt to `memory.current` **23.79 GiB = 84.9 % of the 28 GiB cap**
 (systemd: `25.3G memory peak`) with a 13,064-token prefill IN FLIGHT (`arrivals.jsonl` 219 vs
 `requests.jsonl` 218). **SIGINT IS HONOURED: `Stopping` 15:36:33 -> `Deactivated successfully` 15:37:14 =
@@ -548,6 +557,45 @@ not "no rows"; check each pid's `cmd` before calling it a failure.
 - [x] **Seventeen review minors parked** (was thirteen; the whole-branch review's M6–M9 were added 2026-12-04, and its M5 was confirmed as the already-parked #2; cosmetic, test-coverage, N>1-only — nothing that can cost a user a silent failure, which is why the ones that can are `[bug]` items above), each with its own re-open condition, in `todo-backlog.md`'s "PARKED — D3 instrument minors (2026-12-03)". Two more were resolved in flight and need no row: the per-check cost comment (fixed in the sink's fix round) and `note_token`'s stale "fire window gap..1.25 gap" docstring (now correctly `0.75 x gap .. gap`, re-read at `stallwatch.py:279`).
 
 ## [x] [bug] PREFILL-IGNORES-CANCEL — Closed 2026-12-04. A cancel raised during PREFILL was invisible until the prefill step ENDED, so `systemctl stop` took one whole prefill (41 s measured) and a 159.6 s step could blow past the unit's `TimeoutStopSec=120` into a SIGKILL that killed a live request with no row. **FIXED and PROVEN ON DEVICE: whole stop **1.299 s** (31.6x), `cancel_honoured_at_s - cancel_detected_at_s` **0.284 s**, `arrivals` 2 = `requests` 2, in-flight row `finish: cancelled` / `cancel_reason: shutdown`, TTFT 78.067 s at 13,033 tokens vs 76.6 s / 13,064 — all four PASS criteria met in one in-flight `sudo systemctl stop vaayu` on MiniMax-M2.7 EXL3 (`logs/run-2026-12-04T16-33-35Z`).** The cancel was caught between two layers: `PrefillCancelled: prefill cancelled before layer model.layers.51 (13000 positions)`. **The fix:** one poll (**11.1 ns**, measured) as the first statement of the layer-loop body in `VaayuBaseModel.forward` — the single point both `_chunked_prefill` branches and an unchunked long prefill all pass through — gated to multi-position forwards so decode pays only a pointer compare, raising `PrefillCancelled(BaseException)`, plumbed as `cancel_check=` via `cancel_poll_installed` from `build_generate_kwargs` as a bound `cancel._event.is_set`; plus `cancel_honoured_at_s` on the row and `finish: cancelled` on both routes. Branch `prefill-cancel`, 11 commits. Suite 4651 passed / 94 skipped / 0 failed, collect-only 4745; gates prefix-bitwise 3, dense 1B 8 (ppl 11.90), dense 70B-exl3 8 (ppl 8.87, `pinned=20/80 streamed=60`), fused-EXL3 Qwen3.6-35B 3 (ppl 5.98). **§8:** no knob (correctness, not policy); plumbed on both generation entry points; reachable at N=1 on both routes, the server's only mode; `run_batch` never stamps `cancel_honoured_at_s` (N>1 only, so worth zero today) is the one banked edge. **Expected, not a defect:** `PrefillCancelled` is a `BaseException` and Starlette catches only `Exception`, so each in-flight request on a stop logs an uvicorn ASGI traceback plus a dispatcher WARNING; the dispatcher survives. **This is the mechanism `[bug] SIGNAL-STOP-IGNORED` was opened for — see the cross-reference in that row.** Full text: `todo-backlog.md`, "ARCHIVE — rows closed 2026-12-04".
+
+## [bug] PREFILL-CANCEL-SERVES-500 — a prefill cancelled by shutdown escapes as a `BaseException`, so uvicorn logs a stack trace and, on the NON-STREAMING route, replies **HTTP 500**. A shutdown is not a server error. **Found 2026-12-04 verifying PREFILL-IGNORES-CANCEL's on-device run; filed, not fixed. NOT a defect in that fix** — it is the pre-existing propagation contract meeting a new exception type that now actually fires
+
+**THE CHAIN, each link READ at `726c74b` (re-verify; these drift):** `PrefillCancelled(BaseException)`
+(`vaayu/vaayu_base.py:1864` — BaseException **deliberately**, so an incidental `except Exception` cannot swallow
+it and let the prefill run on; its docstring argues this, so do not simply demote it) -> both routes re-raise it
+(`vaayu/server/app.py:1126` non-streaming, `:1530` streaming; `engine_owns_the_row` is already True so no second
+row is written) -> `starlette.middleware.errors.ServerErrorMiddleware.__call__` catches `except Exception`, so a
+BaseException walks past it (**starlette 1.6.0**, installed source read) ->
+`uvicorn.protocols.http.httptools_impl.RequestResponseCycle.run_asgi` catches `except BaseException`, logs
+`"Exception in ASGI application"` with `exc_info`, then `send_500_response()` **if the response has not started**,
+else `transport.close()` (**uvicorn 0.52.3**, installed source read).
+
+**SO THE BEHAVIOUR SPLITS BY ROUTE, AND ONLY ONE HALF HAS BEEN SEEN.** Streaming: the SSE prefill heartbeat has
+already started the response, so uvicorn closes the transport — **this is the half the on-device run covered**
+(`logs/run-2026-12-04T16-33-35Z/server.log:350`, one `ERROR: Exception in ASGI application`), noisy but clean.
+Non-streaming: nothing has been sent, `response_started` is False, so **the client gets HTTP 500 —
+NOT MEASURED, inferred from the two sources above. Confirming it is step 1.** (`wire.heartbeats` is null on
+non-streaming rows, so no earlier write starts the response.) **Matters for Rudra specifically:** it runs
+`stream: false` with uncapped waits, the exact shape that collects the 500.
+
+**DO NOT CONFLATE** with `[bug] MIDSTREAM-ERROR-SERVES-HTTP-200` above — same family (wrong status on an abnormal
+end), opposite direction. Read it first; one design may answer both.
+
+**OPEN DESIGN QUESTION:** the reasons that reach a running prefill (`shutdown`, `stream_closed`,
+`client_disconnected` at `app.py:215`) all mean **nobody is listening**, which is why propagating is currently
+acceptable. So the question is what the LOG should say and what status a socket nobody reads should get.
+Unpriced candidates: (a) catch at the two route boundaries and return a deliberate status (503 for shutdown,
+499 is the nginx convention for a client that left); (b) keep propagating but convert to `asyncio.CancelledError`
+so the log matches the rest of the shutdown path — note uvicorn catches BaseException either way, so this changes
+the traceback's TEXT, not whether one is logged; (c) leave it, document it. **(c) is legitimate and must be
+argued against, not assumed away.**
+
+**INVARIANT TO KEEP:** `arrivals.jsonl` count == `requests.jsonl` count, and exactly one `cancelled` row — that
+is what the PREFILL-IGNORES-CANCEL run proved (2 = 2). Do not create a second row or lose the first.
+**§8:** likely NO knob (a status code is not a tunable); reachable at N=1 on both routes — state it, do not
+assume it. Tests: `tests/test_cancellation.py` (27 at `726c74b`), `tests/test_server_app.py` for status codes.
+Suite floor **4651 passed, 94 skipped, 0 failed**, collect-only 4745.
+**Inputs:** `docs/2026-12-05-TWO-CANCEL-ROWS-INPUTS.md`.
 
 ## [bug] RUDRA-RUN-TELEMETRY — two small holes found while reading `run-2026-11-24T03-22-54Z`; neither affects serving
 
