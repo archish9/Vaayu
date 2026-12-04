@@ -951,10 +951,11 @@ class EngineHandle:
                 if isinstance(ex, PrefillCancelled):
                     # The forward honoured a cancel mid-prefill. Every reason
                     # that can reach a running prefill means nobody is
-                    # listening (shutdown, stream_closed; abandoned_queued is
-                    # pre-generation) and slot() has no production caller, so
-                    # the exception still propagates -- but the row says what
-                    # happened, as the `if cancel.cancelled:` tail does above.
+                    # listening (shutdown, stream_closed, client_disconnected;
+                    # abandoned_queued is pre-generation) and slot() has no
+                    # production caller, so the exception still propagates --
+                    # but the row says what happened, as the
+                    # `if cancel.cancelled:` tail does above.
                     row["finish"] = "cancelled"
                     row["error"] = None
             raise
@@ -1210,7 +1211,8 @@ class EngineHandle:
                         # and `raise error` above brought it here. This net
                         # runs after that site and would re-set `error`, so
                         # the row is decided HERE. Nobody is listening
-                        # (shutdown / stream_closed), so it still propagates.
+                        # (shutdown / stream_closed / client_disconnected), so it
+                        # still propagates.
                         row["finish"] = "cancelled"
                         row["error"] = None
             raise

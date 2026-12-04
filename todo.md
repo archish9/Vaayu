@@ -538,7 +538,7 @@ not "no rows"; check each pid's `cmd` before calling it a failure.
 - [x] **The pump cannot die on a logging error — FIXED 2026-12-04** (`b1a85fc`): `pump()`'s `_emit` calls are wrapped, counted and reported once through the console fd. This closed **both** `[bug]`s this row carried — `_session_write`'s narrow `except` and the recovery `print` on the pump thread — at the CLASS level rather than one instance at a time: no exception out of `_emit` can kill the pump, so none can hang every writer on fd 1/2. What survives of the first one is the SESSION sink's own two missing fixes, re-filed as a `[bug]` above (lost lines now, not a hang).
 - [x] **Seventeen review minors parked** (was thirteen; the whole-branch review's M6–M9 were added 2026-12-04, and its M5 was confirmed as the already-parked #2; cosmetic, test-coverage, N>1-only — nothing that can cost a user a silent failure, which is why the ones that can are `[bug]` items above), each with its own re-open condition, in `todo-backlog.md`'s "PARKED — D3 instrument minors (2026-12-03)". Two more were resolved in flight and need no row: the per-check cost comment (fixed in the sink's fix round) and `note_token`'s stale "fire window gap..1.25 gap" docstring (now correctly `0.75 x gap .. gap`, re-read at `stallwatch.py:279`).
 
-## [~] [bug] PREFILL-IGNORES-CANCEL — a cancel raised during PREFILL is invisible until the prefill step ENDS, so `systemctl stop` takes one whole prefill and can blow past `TimeoutStopSec=120` into a SIGKILL. **FOUND 2026-12-04 by D3 Step 4; MEASURED + CONFIRMED IN CODE; NOT FIXED. This is the mechanism `[bug] SIGNAL-STOP-IGNORED` was opened for.**
+## [~] [bug] PREFILL-IGNORES-CANCEL — a cancel raised during PREFILL is invisible until the prefill step ENDS, so `systemctl stop` takes one whole prefill and can blow past `TimeoutStopSec=120` into a SIGKILL. **FOUND 2026-12-04 by D3 Step 4; MEASURED + CONFIRMED IN CODE; CODE COMPLETE on branch `prefill-cancel` (HEAD `3d05bdb`, 9 commits over `main`); ON-DEVICE ACCEPTANCE PENDING (user). This is the mechanism `[bug] SIGNAL-STOP-IGNORED` was opened for.**
 
 **MEASURED** (`logs/run-2026-12-04T09-04-48Z`, results `docs/2026-12-04-sustained-run-RESULTS.md`): SIGINT
 landed ~37.8 s into a **76.6 s** prefill step (`compute=67.8s expert_disk=8.8s io_wait=0.0s`, 13,064 tokens,
@@ -565,7 +565,7 @@ cancel handle and no `**kwargs`, so the fix needs PLUMBING, not a one-line check
 `vaayu_base.py:6472`; every other mention of the name is a comment or a replay — and one of those replays,
 `vram_plan.py:288`, re-runs this loop's shape to plan VRAM, so it must be read if the loop changes.
 
-**IN PROGRESS 2026-12-04. DESIGN APPROVED-PENDING: `docs/2026-12-04-PREFILL-CANCEL-DESIGN.md`
+**DESIGN (built as approved, 2026-12-04): `docs/2026-12-04-PREFILL-CANCEL-DESIGN.md`
 (uncommitted, per CLAUDE.md §7 — this row stays the durable copy). TWO PREMISES IN THE
 PARAGRAPHS BELOW ARE WRONG AND THE DESIGN CORRECTS THEM, both verified against `main`
 `2976229`:**
@@ -607,6 +607,48 @@ cancel is honoured within one chunk (**~2.9 s** measured: 76.6 s over 26 chunks)
 partially-prefilled cache must not be left adopted (`layer-forward-not-idempotent`, I4 / `f54a799`).
 **§8:** no knob (honouring a cancel is correctness, not policy); reaches the server at N=1, its only mode.
 **§9:** no Rust, no PyPI — and this supersedes the io_uring-watchdog hypothesis for THIS symptom.
+
+**VERDICT 2026-12-04: FIXED IN CODE, NOT YET PROVEN ON DEVICE.** The whole-branch review was approve-with-fixes and found the
+code sound. **This row stays `[~]`, not `[x]`:** none of the four wall-clock PASS criteria below is settled, because no live
+`systemctl stop` has been run against the fix.
+
+**THE FIX, in one sentence:** one cancel poll as the first statement of the layer-loop body in `VaayuBaseModel.forward` — the
+single point both of `_chunked_prefill`'s branches and an unchunked long prefill all pass through — gated to multi-position
+forwards so decode pays only a pointer comparison, raising `PrefillCancelled(BaseException)`, plumbed as `cancel_check=` through
+`cancel_poll_installed` from the server's `build_generate_kwargs` as a bound `cancel._event.is_set`.
+
+**Tasks (all code merged to the branch, none to `main` yet):**
+- [x] **Baseline + ledger** — `6c57cc9`, `6782eec` (row opened, premises corrected, superseded fix marked, stale loop pointer noted).
+- [x] **The poll** — `4d67389`, `b9c3da1` (layer-loop poll, `PrefillCancelled`, review round 1: a docstring claim and three tests).
+- [x] **Plumbing** — `696b9f5` (`cancel_check=` from the server to the forward).
+- [x] **The `cancel_honoured_at_s` field** — `f0c692d`, `9cd5293`, `37bce68` (recorded in `requests.jsonl`; stamped in `generate` even when the bridge read raises; meter writes guarded, null case documented).
+- [x] **The cancelled row** — `3d05bdb` (a prefill cancel files `finish: cancelled`, not an error, on both `generate` and `stream`).
+- [x] **Measurement** — no commit (nothing tracked changed); numbers below.
+- [ ] **ON-DEVICE ACCEPTANCE (user)** — the four criteria below.
+
+**MEASURED, each labelled with what produced it:**
+- **Poll cost 11.1 ns** net per call (20M iterations x 5; probe `docs/probes/2026-12-04-poll-cost.py`). 65 polls per MiniMax forward = **1.2 us** against the **76.6 s** prefill = **1.6e-8** of it. The legacy per-chunk branch: 26 x 65 = 1,690 polls = **~31 us**. Decode is gated off: **~514 ns/token** against the **4.727 ms/token** host cost = **1.1e-4**.
+- **Suite 4651 passed, 94 skipped, 0 failed** (447.16 s) against a base of 4617/94. Reconciles as 4617 + 34 = 4651, where the branch adds 30 test functions of which 4 are parametrized x2; `--collect-only` **4745** = 4651 + 94, so **skips unchanged at 94**.
+- **Gates**, each perplexity read from its own `-s` output: prefix bitwise **3 passed**; dense Llama-3.2-1B **8 passed**, ppl **11.90**; dense Llama-3.3-70B-exl3 **8 passed**, ppl **8.87**, printing `pinned=20/80, streamed=60`; fused-EXL3 Qwen3.6-35B **3 passed**, ppl **5.98**. Each ppl is ONE 256-token draw with sd 0.5-0.7 pp, so none of those moved.
+
+**§8's four answers:**
+1. **Knob: none.** Honouring a cancel is correctness, not a tunable; nothing was added to `vaayu/server/config.py`.
+2. **Plumbed** on both generation entry points (`generate`, `speculative_generate`), and it reaches `stream_generate` because `cancel_check` is not in `STREAM_GENERATE_OWNS`.
+3. **Reachable at N=1**, the server's only mode, on BOTH routes — verified by tracing `_run_serial` -> `app.py`: exactly one row is written and it is the engine's.
+4. **One banked edge:** `run_batch` never stamps `cancel_honoured_at_s`, so its rows carry the key as null. N>1 only, worth zero today because `batched_generate` is not wired in.
+
+**PASS CRITERIA STILL PENDING (these close the row):**
+- [ ] Whole `systemctl stop` in single-digit seconds against the **41 s** baseline, with `Result=success` / `ExecMainStatus=0`, not `9/KILL`.
+- [ ] `cancel_honoured_at_s` − `cancel_detected_at_s` ≤ ~3 s on the in-flight row.
+- [ ] `arrivals.jsonl` still reconciles against `requests.jsonl`, and the row reads `finish: cancelled`, `cancel_reason: shutdown`.
+- [ ] No TTFT regression against the **76.6 s** / 13,064-token step.
+
+**WARNING for whoever runs it: `cancel_detected_at_s` ALONE IS NOT A CRITERION.** It records when the operator pressed stop, measured from request arrival, and it will NOT move when this fix lands. Misreading it as a detection time is why `cancel_honoured_at_s` was added.
+
+**The load driver is NOT fully on disk:** `load3.py` does not exist. Only `docs/2026-12-04-sustained-load-driver.py` survives, and it is the load2 config, so the command sheet's load3 settings are a reconstruction awaiting the user's confirmation.
+
+**Detail only, never the only copy:** `docs/2026-12-04-PREFILL-CANCEL-DESIGN.md`, `docs/2026-12-04-PREFILL-CANCEL-RESULTS.md`.
+
 
 ## [bug] RUDRA-RUN-TELEMETRY — two small holes found while reading `run-2026-11-24T03-22-54Z`; neither affects serving
 

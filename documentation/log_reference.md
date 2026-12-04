@@ -23,7 +23,7 @@ telemetry. `finish` is one of:
 | `stop` | EOS or a stop string |
 | `length` | the token cap was hit — **output is truncated** |
 | `tool_calls` | the model called a tool |
-| `cancelled` | the client disconnected before the stream finished |
+| `cancelled` | the request was cancelled before it finished, for any cancel reason — a client disconnect or a server shutdown |
 | `error` | the request raised |
 | `refused` | rejected before generation started — an oversized prompt, a missing `session_id`, a full queue, a request the model cannot render (no chat template, or `tools` it cannot take) |
 

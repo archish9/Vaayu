@@ -7340,8 +7340,10 @@ class VaayuBaseModel(GenerationMixin):
     def generate(self, *args, session_id=None, cancel_check=None, **kwargs):
         # Row 27: hold the CPU package out of deep idle for the whole
         # generation, prefill included -- prefill is read-heavy too.
-        # The poll stays installed for the whole call: transformers' own decode
-        # forwards present one position, which forward's gate already excludes.
+        # The poll stays installed for the whole call: the decode forwards the
+        # server builds present one position, which forward's gate already
+        # excludes. (A library caller passing both `assistant_model` and
+        # `cancel_check` can get multi-position verify forwards, which poll.)
         with keepawake_for(self), cancel_poll_installed(self, cancel_check):
             self._batch_decode_active = False
             self._batch_n = 1
