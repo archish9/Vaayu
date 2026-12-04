@@ -439,6 +439,23 @@ the opposite direction). This row is about CONTEXT, not about the tier.
 **BUILD DOC (self-contained, build it cold):** `docs/superpowers/specs/2026-11-25-D3-signal-stop-and-orphan-hang-design.md` — **D3 of 8**, now carrying §5b (the decision gate, written 2026-12-03). `py-spy` and every ptrace profiler stay FORBIDDEN here (`io_uring_cqe_overflow_bug`) — `faulthandler` only, and that is what shipped. **Every `file:line` that doc and this row ever carried DRIFTS: `_install_signal_cancel` moved 275 -> 276 -> `app.py:323` inside one day, and then to `app.py:326` when the whole-branch fix wave inserted lines above it. Re-read anchors, never inherit them -- including the ones in THIS row.**
 
 **VERDICT 2026-12-03 — NON-REPRODUCTION.** D3 ran **instrument-first at the USER's decision**: 19 commits `fa71d87..6e8b798` on branch **`d3-signal-stop-instrument`** (cut from `main` `1e38c34`; `fa71d87` is this row's own fact re-audit, so the branch is 19 commits from `main`). **MERGED INTO `main` 2026-12-04** at the user's choice: a fast-forward, so `main` is now `6e8b798` and the merged tree is bit-identical to the tree the floor was measured on; the branch was deleted (`git branch -d`) and **`main` was PUSHED by the user the same day — `origin/main` = `f58d3f4`, 0 ahead / 0 behind, verified by `git fetch`**. Three instruments shipped and are reachable through the real server at the shipped defaults; **the hang itself never happened in any arm, so NO FIX BRANCH WAS BUILT** and the USER's **decision 4 (a Rust-side `vaayu_rust` io_uring completion watchdog) is UNSPENT** — it stays the ruled fix for the day a dump names that frame. Each of the design's three fault branches is ruled out **against evidence**, not guessed: no loop missing a cancel check (SIGINT honoured), no uninterruptible native call (nothing stalled), no io_uring wait observed (the parked `[bug] HARD-HANG` row in `todo-backlog.md` keeps that hypothesis alive on its own kernel evidence).
+**INSTRUMENT CONFIRMED LIVE ON DEVICE 2026-12-04, as a by-product of re-running the dense gate on `main`:**
+three real server boots (`logs/run-2026-12-04T02-30-56Z`, `02-31-22Z`, `02-34-26Z`), 6 requests each, and every
+one of the **18** wrote `stallwatch armed request_id=... prefill_gap_s=600.0 decode_gap_s=60.0` into
+`<run>/stalls.log` with **ZERO dumps** — the arm is on at the shipped defaults and silent on healthy traffic,
+which is the flood case the derivation exists to prevent. `arrivals.jsonl` reconciled 6/6 against
+`requests.jsonl` in all three (no orphan). **TRAP for whoever reads a future run: `stalls.log` PRESENT is NOT a
+stall** — one `armed` line per request is normal; a DUMP is any line that is not `^stallwatch armed`. The
+2026-12-04 runbook carries the correct grep; an earlier draft of that sheet had this exact false positive.
+**Step 4 (memory pressure) is now SAFE TO RUN and has a command sheet** —
+`docs/2026-12-04-ONE-RUN-RUNBOOK.md`. The held risk was oomd killing the **gnome-terminal scope** (the user's
+desktop session) because a hand-started Vaayu lands in `user.slice`; under `vaayu.service` it lands in
+`system.slice/vaayu.service` with its own `MemoryMax=28G`, so a runaway cgroup-OOM-kills only Vaayu and
+`Restart=always` relaunches it (on record twice, 2026-11-21 14:39 + 15:55 IST,
+`oom_memcg=/system.slice/vaayu.service`). **No synthetic memory bomb is needed: MiniMax under that unit IS the
+pressure**, at the same 28 GiB cap the orphan-era run recorded. One run serves Step 4, `OOMD-KILL` item 3,
+`SVC-REGRESSION` Bug 2 and `SSE-PREFILL-HEARTBEAT`.
+
 **Gates, all FOREGROUND, one model at a time. SUITE FLOOR AT THIS BRANCH'S HEAD `30b4fb2`: `4615 passed, 94 skipped, 25 warnings in 374.02s`, 0 failed** (re-run by the controller at row-close, because the gate wave below was measured at `94798bc` and the last two commits landed after it). Reconciles exactly: `pytest --collect-only -q` = **4709** = 4615 + 94 = (4606 + 94 at `94798bc`) + the **9** tests of the new `tests/test_signal_shutdown.py`. The gate wave itself, at `94798bc`: full suite **`4606 passed, 94 skipped, 0 failed`** (379.02 s) = D6's `main` floor **4535 + 71**, every one of the 71 this branch's own new tests, **skips unchanged at 94** (so no new skipped-by-default test); dense gate **`8 passed`** on Llama-3.2-1B (6.43 s, **ppl 11.90**) and **`8 passed`** on Llama-3.3-70B-exl3 (172.04 s, **ppl 8.87**, printing `pinned=20/80, streamed=60`, so the streamed-dense path really ran); fused-EXL3 gate **`3 passed`** on Qwen3.6-35B-A3B-EXL3 (24.50 s, **ppl 5.98**, `forward_names={'_make_fused_sparse_forward_exl3'}`). Every ppl was re-run under `-s` and READ, not copied from this file. Four distinct suite runs are on record with distinct wall times (4604/381.69 s, 4606/380.95 s, 4606/379.02 s, 4615/374.02 s), so no wall time was reused (`verify_subagent_evidence_lines`). **The three on-device gates were NOT re-run at `30b4fb2`, and the reason is a reachability argument from the diff, not an assumption:** `git diff --name-only 94798bc..30b4fb2` is exactly two paths — a 23-line lifespan WARNING helper in `vaayu/server/app.py` and the new test file — and the three gates are library-mode model loads that never enter the server's lifespan, so no gate can reach that code. Evidence: `docs/2026-12-03-D3-instrument-RESULTS.md` and `.superpowers/sdd/2026-12-03-D3-signal-stop-and-orphan-hang/` (both untracked — **this row is the durable copy**).
 
 **THE SIGNAL HALF DID NOT REPRODUCE.** On dense (Llama-3.2-1B, `flash_attention_2`, shipped stall defaults) **SIGINT is honoured in both states: rc=0 0.516 s after a mid-stream signal, rc=0 0.501 s at idle**; `arrivals.jsonl`/`requests.jsonl` 3/3 and 1/1, **zero orphans**; SIGTERM on MiniMax honoured in 1.1 s. **A mid-stream kill is not an orphan generator:** `engine.cancel_all()` is a COOPERATIVE cancel, so the stopping criteria return True, generation returns normally and the request writes a COMPLETE row — `finish: "cancelled"`, `cancel_reason: "shutdown"`, `cancel_detected_at_s` 1.0024 (only the session DONE line says `length`; an earlier write-up of this work said `length`, and that was **wrong**). **Caveat that keeps this row open on its own:** Llama-3.2-1B is resident (19 pinned layers, `expert_disk=0.0 s`, `gb_tok=0.00`), so there is **no streamed-weight native call for the main thread to block in** — a clean result here tests the SIGNAL path, not the HANG. The rc and signal-to-exit latencies are DRIVER-side stdout and are **not re-countable from the run folders**; every other number in this row is.
@@ -625,6 +642,10 @@ not `config.py`. **§9:** no Rust change, no PyPI release needed.
 3. [ ] **Reproduce the failure condition:** a sustained multi-call Rudra run (the bug only appeared after ~50 min of
    load). Confirm no oomd kill in `journalctl -u systemd-oomd`, and if the cap is ever hit, that `Restart=always` recovers.
    **Carries SVC-REGRESSION Bug 2's cgroup probe — do them in one run.** Blocked until Bug 1's unit is applied.
+   **COMMAND SHEET WRITTEN 2026-12-04: `docs/2026-12-04-ONE-RUN-RUNBOOK.md`** — ONE sustained MiniMax run under
+   the unit closes this item, Bug 2's remaining criterion, `SSE-PREFILL-HEARTBEAT` acceptance AND D3's Step 4
+   together, because all four ask for the same run. Includes the 10-s cgroup monitor whose samples are the
+   evidence (the cgroup directory dies with the unit, so it must be sampled live).
 4. [x] `sudo systemctl disable vaayu` — DONE (user ran it 2026-11-02); `systemctl status` reads `disabled`.
 5. [x] Committed as `296cecd` ("fix(deploy): make vaayu.service manual-start, not boot-start") — this row was stale.
 
@@ -653,9 +674,21 @@ cgroup OOM, peak 12.7 G vs `MemoryMax=28G`.
   AST guard · `[x]` T3 wire O_DIRECT `_should_use_direct_io` + flip test · `[x]` T4 envinfo `host.cgroup_memory_cap_bytes`
   + `host.effective_available_bytes` + shared `cgroup_cap_bytes()` · `[x]` fix wave: dense RAM layer cache
   (`vaayu_base:~2995`) also routed through the basis (final-review Important), O_DIRECT log prints effective basis.
-  **STILL OPEN (user drives, under the capped `vaayu.service`):** no cgroup OOM over a sustained Rudra run ·
-  generated ids identical to a pre-fix run · dense gate `tests/test_dense_gate.py` FOREGROUND both Llama ckpts ·
-  full suite floor. This removes the OOM + over-commit; it does NOT change MiniMax's 130 s/token (model floor —
+  **STILL OPEN (user drives, under the capped `vaayu.service`):** no cgroup OOM over a sustained Rudra run.
+  **TWO of the four closed off-device 2026-12-04 by Claude** (command sheet: `docs/2026-12-04-ONE-RUN-RUNBOOK.md`):
+  dense gate `tests/test_dense_gate.py` FOREGROUND **both** Llama ckpts — 1B `8 passed in 6.65s` **ppl 11.90**
+  `pinned=16/16 streamed=0`, 70B-exl3 `8 passed in 172.02s` **ppl 8.87** `attn=flash_attention_2`
+  `pinned=20/80 streamed=60` (streamed-dense really ran; guards the O_DIRECT flip) · full suite floor
+  `4617 passed, 94 skipped, 0 failed` at `6e8b798` = `main`.
+  **TWO DEFECTS IN THIS ACCEPTANCE LIST, found 2026-12-04 — do not score the run against it as written.**
+  (a) *"no token above ~2 s" CANNOT be met on MiniMax and never could*: it was written 2026-11-02 against a
+  `MemoryHigh` reclaim throttle, `MemoryHigh` was removed from the unit 2026-11-19, and MiniMax decodes at
+  **130-200 s/token at rss ~10.78 GB, far UNDER the cap** (`logs/run-2026-11-21T10-26-17Z`) — the model's
+  streaming floor, not a stall. Restated: `memory.events` `oom_kill` delta **0** and `memory.current` clear of
+  `MemoryMax=28G`. A 130 s token is a PASS. (b) *"generated ids identical to a pre-fix run" is NOT checkable from
+  any run folder*: by the support-artifact rule a folder carries no completion text, and `requests.jsonl` has no
+  token-id or hash field (`reqlog.write_row` — checked). It needs a fixed-prompt greedy A/B against a
+  pre-`801dcd0` checkout, a second MiniMax boot of hours. **Recommend deciding it separately, not bundling it.** This removes the OOM + over-commit; it does NOT change MiniMax's 130 s/token (model floor —
   separate, see `docs/handoff/2026-11-22-vaayu-rudra-slow-decode-handoff.md`).
   **[bug] RESIDUAL (tracked, NOT fixed — pre-existing, out of plan scope):** the pinned expert buffer pool
   (`vaayu/persist/safetensor_model_persister.py:~504`) sizes from HOST `available − 27GB`, not the cgroup basis. On
@@ -747,7 +780,10 @@ app.py dataclass + README); `[x]` dropped a now-racy keepalive-timeout warning t
 
 **STILL OPEN (user drives, under `vaayu.service`; needs ONE restart to load the merged code):** a Rudra run shows
 `heartbeats_sent > 0`, keepalive `comments_sent = 0`, no `abandoned_queued` for a chunk-honoring client with a raised
-timeout; ids identical to a pre-fix run; full-suite floor. Rudra-side (in the handoff): serialize to concurrency 1
+timeout; ids identical to a pre-fix run; full-suite floor (floor is green: `4617 passed, 94 skipped, 0 failed` at
+`main` `6e8b798`). **Runs inside the single sustained run of `docs/2026-12-04-ONE-RUN-RUNBOOK.md` — no separate
+boot needed.** NOTE for reading the result: `heartbeats_sent`/`comments_sent` are **NESTED under `wire`**, and
+`wire` is `null` on a non-streaming row, so a top-level grep reads nothing; the sheet carries the correct reader. Rudra-side (in the handoff): serialize to concurrency 1
 (`recommended_client_concurrency=1`; streamed-MoE batching is a net loss), raise the chunk/read timeout minutes-safe,
 keep stream=true. Does NOT change MiniMax's 130 s/token (model floor).
 
