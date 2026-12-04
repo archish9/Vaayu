@@ -893,8 +893,13 @@ class EngineHandle:
             finally:
                 # After `_running` has joined the worker, on the raising path
                 # too (a cancelled handler task is the shutdown case).
+                # Guarded: a raise here would displace the propagating
+                # exception, or file itself as the request's error.
                 if meter is not None:
-                    meter.note_cancel_honoured()
+                    try:
+                        meter.note_cancel_honoured()
+                    except Exception:           # noqa: BLE001 -- logging only
+                        pass
             if kind == "error":
                 raise payload
             out = payload
@@ -1110,7 +1115,12 @@ class EngineHandle:
                 try:
                     thread.join()
                     if meter is not None:
-                        meter.note_cancel_honoured()
+                        # Guarded: a raise here would displace the propagating
+                        # GeneratorExit.
+                        try:
+                            meter.note_cancel_honoured()
+                        except Exception:       # noqa: BLE001 -- logging only
+                            pass
                 finally:
                     self._live_cancels = []
                     self._live_thread = None

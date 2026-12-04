@@ -197,7 +197,9 @@ boundaries.
 alongside `cancel_detected_at_s` (arrival → the moment the cancel was ISSUED,
 not when the generation noticed it), `cancel_honoured_at_s` (arrival → the moment
 the generation worker actually exited; read the two together, as
-`cancel_honoured_at_s - cancel_detected_at_s` is how long the cancel waited) and
+`cancel_honoured_at_s - cancel_detected_at_s` is how long the cancel waited;
+`cancel_honoured_at_s` is `null` when no worker had started, as on an
+`abandoned_queued` row) and
 `s_since_last_chunk` (how long the wire had been quiet at that moment: "it timed
 out" and "someone pressed stop" differ by exactly this). First write wins, so
 the teardown that a disconnect causes cannot relabel the real reason. All four
