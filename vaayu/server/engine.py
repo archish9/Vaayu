@@ -883,14 +883,18 @@ class EngineHandle:
             # will serve is not known until the forward runs, and over-stating
             # it can only widen the gap (a late dump, never a false one). The
             # estimator is fed the REAL figure afterwards, from the row.
-            async with self._running(cancel, thread,
-                                     request_id=(meter.id if meter is not None
-                                                 else None),
-                                     new_positions=len(prompt_ids)):
-                thread.start()
-                kind, payload = await loop.run_in_executor(None, bridge.get)
-            if meter is not None:
-                meter.note_cancel_honoured()
+            try:
+                async with self._running(cancel, thread,
+                                         request_id=(meter.id if meter is not None
+                                                     else None),
+                                         new_positions=len(prompt_ids)):
+                    thread.start()
+                    kind, payload = await loop.run_in_executor(None, bridge.get)
+            finally:
+                # After `_running` has joined the worker, on the raising path
+                # too (a cancelled handler task is the shutdown case).
+                if meter is not None:
+                    meter.note_cancel_honoured()
             if kind == "error":
                 raise payload
             out = payload

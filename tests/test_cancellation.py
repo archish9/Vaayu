@@ -12,6 +12,8 @@ a StoppingCriteria (transformers path) and by the while-loop condition
 (speculative path, which has no criteria support of its own).
 """
 import asyncio
+import threading
+import time
 
 import pytest
 import torch
@@ -125,6 +127,60 @@ def test_generate_stops_early_once_the_token_is_cancelled():
     result = asyncio.run(main())
     assert model.steps > 0, "premise: it was generating"
     assert result.completion_tokens < 8000, "it stopped short of the cap"
+
+
+def _run_generate_cancelled_mid_flight(cancel_reason):
+    """Cancel the handler task while the worker is inside model.generate, so the
+    awaited bridge read RAISES. Returns the meter after the worker has exited."""
+    from vaayu.server.wire import WireMeter
+
+    class SpinningModel(FakeModel):
+        def __init__(self):
+            super().__init__()
+            self.tokenizer.decode = lambda ids, **kw: "x" * len(ids)
+            self.config = type("C", (), {"eos_token_id": 2})()
+            self.entered = threading.Event()
+
+        def generate(self, **kw):
+            crit = kw["stopping_criteria"]
+            ids = kw["input_ids"]
+            self.entered.set()
+            n = 0
+            while not bool(crit(ids, None).any()):
+                n += 1
+                if n > 1_000_000:                    # test-only runaway guard
+                    raise AssertionError("criteria never fired")
+                time.sleep(0.001)
+            return ids
+
+    model = SpinningModel()
+    e = EngineHandle(model)
+    meter = WireMeter("chatcmpl-x")
+    if cancel_reason is not None:
+        meter.note_cancel(cancel_reason)
+
+    async def main():
+        task = asyncio.create_task(
+            e.generate(_req(max_tokens=8000), cancel=CancelToken(meter),
+                       meter=meter))
+        while not model.entered.is_set():
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(main())
+    return meter
+
+
+def test_generate_stamps_cancel_honoured_even_when_the_bridge_read_raises():
+    meter = _run_generate_cancelled_mid_flight("shutdown")
+    assert meter.cancel_honoured_at_s is not None
+
+
+def test_generate_does_not_stamp_an_uncancelled_request_on_the_error_path():
+    meter = _run_generate_cancelled_mid_flight(None)
+    assert meter.cancel_honoured_at_s is None
 
 
 # ── the speculative path (its own loop, no criteria support) ─────────────────
