@@ -1847,6 +1847,16 @@ def cache_config_if_non_uniform(config):
     return None
 
 
+class PrefillCancelled(BaseException):
+    """A cancel was observed between two layers of a multi-position forward.
+
+    A BaseException on purpose: every handler between the layer loop and the
+    server bridge catches BaseException, so this costs nothing on that path, and
+    it cannot be swallowed by an incidental `except Exception` that would let the
+    prefill run on -- the same reason `asyncio.CancelledError` is one.
+    """
+
+
 class FP8DynamicCache(DynamicCache):
     """
     DynamicCache variant that stores K/V tensors in torch.float8_e4m3fn.
@@ -6774,11 +6784,28 @@ class VaayuBaseModel(GenerationMixin):
             # device and not yet taken off it -- (layer, moved_layers), or None.
             # A request that dies mid-layer must hand it back (see the except below).
             _held = None
+            # Cancel poll, gated ONCE here: it is the callable only when one is set
+            # AND this forward presents more than one query position, else None. A
+            # decode token (one position) therefore pays one pointer comparison per
+            # layer and no call. The `1` is the definition of a decode step, not a
+            # model constant. The poll is a plain callable returning a bool.
+            _cancel_poll = getattr(self, "_cancel_check", None)
+            if int(_seq_total) <= 1:
+                _cancel_poll = None
             try:
                 for i, (layer_name, layer) in tqdm(enumerate(zip(self.layer_names, self.layers)),
                                                    desc=f'running layers({self.running_device})',
                                                    total=len(self.layers),
                                                    disable=(self._token_count > 0)):
+
+                    # Loop top is the cleanest abort point: `_held` is still None
+                    # (assigned further down), so no weights of this layer are on the
+                    # device and no chunk of this layer has written KV. No clock is
+                    # read, nothing is counted or allocated on this hot path.
+                    if _cancel_poll is not None and _cancel_poll():
+                        raise PrefillCancelled(
+                            f"prefill cancelled before layer {layer_name} "
+                            f"({int(_seq_total)} positions)")
 
                     _lt_file_bytes = 0
                     _lt_cache_hit = False
