@@ -547,7 +547,9 @@ when the signal arrived. Whole stop 41 s.
 
 **CONFIRMED IN CODE, not inferred:** `cancel_criteria` (`vaayu/server/engine.py:128`) is a transformers
 **StoppingCriteria**, and its own docstring says the call "ALREADY happens once per generated token". The
-chunked prefill loop — `vaayu/vaayu_base.py:6098`, `for start in range(0, total_len, chunk_size)` — contains
+chunked prefill loop — `vaayu/vaayu_base.py:6150` (`:6098` as first written, a STALE pointer:
+at `2976229` that line is `chunk_size = self.prefill_chunk_size`), `for start in range(0, total_len,
+chunk_size)` — contains
 **NO cancel or stopping check**; the only `stopping_criteria` consultations in that file are `:7757-7758` and
 `:7780`, inside the decode/verify loop, and the file's 7 `cancel` hits are `CancelledError`/future handling.
 
@@ -595,7 +597,10 @@ staged slabs, `:7359-7365` restores the popped prefix entry, `_persist_and_store
 on success, and `restore_on_abort` already crops or refuses a ragged cache (I4). `vram_plan.py:288`
 replays chunk token counts and capacity growth only, NOT control flow, so it is unaffected.
 
-**INDICATED FIX (not built, not designed):** consult the cancel token between prefill chunks in that loop, so a
+**INDICATED FIX AS FIRST WRITTEN — SUPERSEDED, DO NOT BUILD THIS.** It names the wrong loop (see
+correction (1) above: that loop never ran on the measured model) and the wrong granularity (~2.9 s per
+chunk, against ~1.24 s per layer for what was actually chosen). Kept verbatim as the record of what the
+finding session indicated: consult the cancel token between prefill chunks in that loop, so a
 cancel is honoured within one chunk (**~2.9 s** measured: 76.6 s over 26 chunks) instead of one whole prefill
 (up to **159.6 s** measured). Turns a 41 s stop into ~3 s and removes the path to the 120 s SIGKILL.
 **Guardrails:** the loop is the hottest prefill path so the check must be cheap; logits must not move; and a
