@@ -721,6 +721,11 @@ class EngineHandle:
             # has no criteria machinery of its own and checks this per round.
             kwargs["stopping_criteria"] = cancel_criteria(
                 cancel, clock=first_token_clock, watch=stall_watch)
+            # The prefill poll (forward calls it once per layer). A bound
+            # Event.is_set on purpose: it reads no clock and allocates nothing,
+            # whereas `lambda: cancel.cancelled` adds a Python frame per call
+            # (`cancelled` is a property) on the hottest prefill path.
+            kwargs["cancel_check"] = cancel._event.is_set
         return kwargs
 
     @asynccontextmanager

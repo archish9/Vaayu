@@ -1300,6 +1300,20 @@ def keepawake_for(model):
     return ctx() if ctx is not None else contextlib.nullcontext()
 
 
+@contextlib.contextmanager
+def cancel_poll_installed(model, cancel_check):
+    """Hold `cancel_check` on `model._cancel_check` for the block, and clear it on
+    the way out -- including a raise -- so no poll leaks into a later call.
+
+    `forward` reads it (PREFILL-CANCEL); a None poll leaves that path untouched.
+    """
+    model._cancel_check = cancel_check
+    try:
+        yield
+    finally:
+        model._cancel_check = None
+
+
 def choose_speculative_target(model, temperature, kwargs):
     """The generate callable this ONE request should run on.
 
@@ -7323,10 +7337,12 @@ class VaayuBaseModel(GenerationMixin):
             self._keepawake_obj = ka
         return ka
 
-    def generate(self, *args, session_id=None, **kwargs):
+    def generate(self, *args, session_id=None, cancel_check=None, **kwargs):
         # Row 27: hold the CPU package out of deep idle for the whole
         # generation, prefill included -- prefill is read-heavy too.
-        with keepawake_for(self):
+        # The poll stays installed for the whole call: transformers' own decode
+        # forwards present one position, which forward's gate already excludes.
+        with keepawake_for(self), cancel_poll_installed(self, cancel_check):
             self._batch_decode_active = False
             self._batch_n = 1
 
@@ -7584,6 +7600,7 @@ class VaayuBaseModel(GenerationMixin):
         temperature: float = 0.0,
         session_id=None,
         stopping_criteria=None,
+        cancel_check=None,
         **kwargs,
     ) -> torch.LongTensor:
         """
@@ -7750,12 +7767,18 @@ class VaayuBaseModel(GenerationMixin):
                 prefill_ids = input_ids[:, kv.get_seq_length():] if kv is not None else input_ids
 
                 # Step 1: Prefill — forward() auto-chunks if prefill_chunk_size > 0
-                prefill_out = self.forward(
-                    input_ids=prefill_ids,
-                    past_key_values=kv,
-                    use_cache=True,
-                    return_dict=True,
-                )
+                # The cancel poll covers THIS forward only. The verify forwards below
+                # present k+1 positions, so they would pass forward's one-position
+                # gate: every drafting step would pay a poll per layer, and a cancel
+                # would raise out of the loop instead of taking the cooperative
+                # stopping_criteria stop it already has.
+                with cancel_poll_installed(self, cancel_check):
+                    prefill_out = self.forward(
+                        input_ids=prefill_ids,
+                        past_key_values=kv,
+                        use_cache=True,
+                        return_dict=True,
+                    )
                 past_key_values = prefill_out.past_key_values
                 # Seed the first new token from prefill logits
                 first_token = prefill_out.logits[:, -1].argmax(dim=-1, keepdim=True)

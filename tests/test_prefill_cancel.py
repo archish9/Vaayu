@@ -146,3 +146,136 @@ def test_a_cancelled_forward_wrote_kv_only_for_the_layers_that_ran(geometry):
     assert [d.calls for d in m.dec] == [1, 1, 0]
     assert cache._seq_len[0] == 7 and cache._seq_len[1] == 7
     assert len(cache._seq_len) == 2      # no slot was ever allocated for the layer that never ran
+
+
+# ── task 3: plumbing the poll from the server to the model ───────────────────────
+
+import inspect
+
+from transformers.generation.utils import GenerationMixin
+
+from vaayu.prefix_cache import PrefixCacheStore
+from vaayu.server.engine import CancelToken, EngineHandle
+from tests.test_cancellation import _req
+from tests.test_server_engine import FakeModel
+from tests.test_speculative_prefix_reuse import _FakeSpecModel
+
+
+def _generate_model():
+    """A bare VaayuBaseModel on the prefix-off path of the REAL `generate`."""
+    model = vb.VaayuBaseModel.__new__(vb.VaayuBaseModel)
+    model.running_device = "cpu"
+    model._prefix_cache = None
+    model._assert_context_fits = lambda *a, **k: None
+    model._create_kv_cache = lambda: None
+    return model
+
+
+def _poll_fn():
+    return False
+
+
+def test_generate_sets_and_clears_the_cancel_check(monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        GenerationMixin, "generate",
+        lambda self, *a, **k: seen.append(getattr(self, "_cancel_check", None)) or [[0]])
+    model = _generate_model()
+    vb.VaayuBaseModel.generate(model, input_ids=torch.zeros((1, 3), dtype=torch.long),
+                               max_new_tokens=2, cancel_check=_poll_fn)
+    assert seen == [_poll_fn]
+    assert model._cancel_check is None
+
+
+def test_generate_clears_the_cancel_check_when_the_generation_raises(monkeypatch):
+    def boom(self, *a, **k):
+        raise RuntimeError("boom")
+    monkeypatch.setattr(GenerationMixin, "generate", boom)
+    model = _generate_model()
+    with pytest.raises(RuntimeError):
+        vb.VaayuBaseModel.generate(model, input_ids=torch.zeros((1, 3), dtype=torch.long),
+                                   max_new_tokens=2, cancel_check=_poll_fn)
+    assert model._cancel_check is None
+
+
+def test_cancel_check_is_not_forwarded_to_super_generate(monkeypatch):
+    seen = []
+    monkeypatch.setattr(GenerationMixin, "generate",
+                        lambda self, *a, **k: seen.append(dict(k)) or [[0]])
+    vb.VaayuBaseModel.generate(_generate_model(),
+                               input_ids=torch.zeros((1, 3), dtype=torch.long),
+                               max_new_tokens=2, cancel_check=_poll_fn)
+    assert len(seen) == 1 and "cancel_check" not in seen[0]
+
+
+class _SpyForwardSpecModel(_FakeSpecModel):
+    """Records, at each forward call, whether the poll is installed and how wide it is."""
+
+    def __init__(self, pc):
+        super().__init__(pc)
+        self.polls_seen = []   # (n_positions, getattr(self, "_cancel_check", None))
+
+    def forward(self, input_ids, **kw):
+        self.polls_seen.append((input_ids.shape[1], getattr(self, "_cancel_check", None)))
+        return super().forward(input_ids, **kw)
+
+
+def test_speculative_generate_scopes_the_cancel_check_to_the_prefill_forward():
+    model = _SpyForwardSpecModel(PrefixCacheStore(budget_bytes=10 ** 9))
+    prompt = torch.tensor([[1, 2, 3, 4, 5]])
+    vb.VaayuBaseModel.speculative_generate(model, prompt, max_new_tokens=3,
+                                           cancel_check=_poll_fn)
+    assert model.polls_seen[0] == (5, _poll_fn), "the prefill forward must see the poll"
+    assert len(model.polls_seen) > 1, "premise: a decode loop ran"
+    assert getattr(model, "_cancel_check", None) is None
+
+
+def test_a_speculative_verify_forward_never_sees_the_poll():
+    model = _SpyForwardSpecModel(PrefixCacheStore(budget_bytes=10 ** 9))
+    prompt = torch.tensor([[1, 2, 3, 4, 5]])
+    vb.VaayuBaseModel.speculative_generate(model, prompt, max_new_tokens=4,
+                                           cancel_check=_poll_fn)
+    verifies = model.polls_seen[1:]
+    assert verifies, "premise: at least one verify forward ran"
+    assert all(p is None for _, p in verifies)
+
+
+def test_speculative_generate_clears_the_cancel_check_when_prefill_raises():
+    class Dying(_SpyForwardSpecModel):
+        def forward(self, input_ids, **kw):
+            raise vb.PrefillCancelled("layers.0")
+
+    model = Dying(PrefixCacheStore(budget_bytes=10 ** 9))
+    with pytest.raises(vb.PrefillCancelled):
+        vb.VaayuBaseModel.speculative_generate(
+            model, torch.tensor([[1, 2, 3]]), max_new_tokens=3, cancel_check=_poll_fn)
+    assert getattr(model, "_cancel_check", None) is None
+
+
+def test_build_generate_kwargs_installs_the_cancel_check_beside_the_criteria():
+    t = CancelToken()
+    kw = EngineHandle(FakeModel()).build_generate_kwargs(_req(), [1, 2, 3], cancel=t)
+    assert "stopping_criteria" in kw
+    assert kw["cancel_check"]() is False
+    t.cancel()
+    assert kw["cancel_check"]() is True
+
+
+def test_build_generate_kwargs_omits_it_with_no_cancel():
+    kw = EngineHandle(FakeModel()).build_generate_kwargs(_req(), [1, 2, 3])
+    assert "cancel_check" not in kw
+
+
+def test_cancel_check_is_a_bound_event_method_not_a_lambda_frame():
+    t = CancelToken()
+    kw = EngineHandle(FakeModel()).build_generate_kwargs(_req(), [1, 2, 3], cancel=t)
+    assert kw["cancel_check"] == t._event.is_set
+
+
+def test_batched_generate_never_receives_a_cancel_check():
+    # run_batch reads only .get(...) keys out of build_generate_kwargs and never splats it.
+    from vaayu.batch import BatchRequest
+    assert "cancel_check" not in {f.name for f in __import__("dataclasses").fields(BatchRequest)}
+    src = inspect.getsource(EngineHandle.run_batch)
+    assert "**kwargs" not in src
+    assert "cancel_check" not in src
