@@ -338,3 +338,93 @@ def test_criteria_without_a_watch_behave_exactly_as_before():
     assert out.shape == (2,) and bool(out.any()) is False
     token.cancel()
     assert bool(crit(torch.tensor([[1, 2]]), None).any()) is True
+
+
+# ── a prefill cancel files a `cancelled` row, not an error ───────────────────
+
+def _prefill_cancel_rows(tmp_path, route, exc, cancel_reason="shutdown"):
+    """Run one request whose worker raises `exc`, with the cancel already set
+    (as it is when a forward raises PrefillCancelled). Returns (rows, raised)."""
+    import json
+
+    from vaayu.server.wire import WireMeter
+
+    from .test_reqlog_engine import M
+
+    e = EngineHandle(M(raise_on_generate=exc), log_dir=tmp_path)
+    meter = WireMeter("chatcmpl-x")
+    token = CancelToken(meter)
+    if cancel_reason is not None:
+        meter.note_cancel(cancel_reason)
+        token.cancel()
+    raised = []
+
+    async def main():
+        try:
+            if route == "generate":
+                await e.generate(_req(max_tokens=16), cancel=token, meter=meter)
+            else:
+                async for _ in e.stream(_req(max_tokens=16), cancel=token,
+                                        meter=meter):
+                    pass
+        except BaseException as ex:             # noqa: BLE001 -- recorded
+            raised.append(ex)
+
+    asyncio.run(main())
+    p = tmp_path / "requests.jsonl"
+    rows = [json.loads(l) for l in p.read_text().splitlines()] if p.exists() else []
+    return rows, raised
+
+
+def test_a_prefill_cancel_files_a_cancelled_row_not_an_error_non_streaming(tmp_path):
+    from vaayu.vaayu_base import PrefillCancelled
+
+    rows, raised = _prefill_cancel_rows(tmp_path, "generate", PrefillCancelled())
+    assert len(rows) == 1
+    assert rows[0]["finish"] == "cancelled"
+    assert rows[0]["error"] is None
+    assert len(raised) == 1 and isinstance(raised[0], PrefillCancelled), \
+        "the exception still propagates -- no fabricated completion"
+
+
+def test_a_prefill_cancel_files_a_cancelled_row_not_an_error_streaming(tmp_path):
+    from vaayu.vaayu_base import PrefillCancelled
+
+    rows, raised = _prefill_cancel_rows(tmp_path, "stream", PrefillCancelled())
+    assert len(rows) == 1
+    assert rows[0]["stream"] is True
+    assert rows[0]["finish"] == "cancelled"
+    assert rows[0]["error"] is None
+    assert len(raised) == 1 and isinstance(raised[0], PrefillCancelled)
+
+
+@pytest.mark.parametrize("route", ["generate", "stream"])
+def test_a_cancel_set_before_the_first_token_leaves_ttft_null(tmp_path, route):
+    # ttft_s is stamped by the stopping criteria (generate) or the first delta
+    # (stream); a request cancelled in prefill reaches neither.
+    from vaayu.vaayu_base import PrefillCancelled
+
+    rows, _ = _prefill_cancel_rows(tmp_path, route, PrefillCancelled())
+    assert rows[0]["finish"] == "cancelled"
+    assert rows[0]["ttft_s"] is None
+
+
+@pytest.mark.parametrize("route", ["generate", "stream"])
+def test_an_ordinary_error_is_still_filed_as_an_error(tmp_path, route):
+    rows, raised = _prefill_cancel_rows(
+        tmp_path, route, RuntimeError("CUDA OOM"), cancel_reason=None)
+    assert len(rows) == 1
+    assert rows[0]["finish"] == "error"
+    assert rows[0]["error"]["type"] == "RuntimeError"
+    assert len(raised) == 1 and isinstance(raised[0], RuntimeError)
+
+
+@pytest.mark.parametrize("route", ["generate", "stream"])
+def test_the_row_reports_how_long_the_cancel_waited(tmp_path, route):
+    from vaayu.vaayu_base import PrefillCancelled
+
+    cancelled, _ = _prefill_cancel_rows(tmp_path / "a", route, PrefillCancelled())
+    assert cancelled[0]["cancel_honoured_at_s"] is not None
+    clean, _ = _prefill_cancel_rows(tmp_path / "b", route,
+                                    RuntimeError("x"), cancel_reason=None)
+    assert clean[0]["cancel_honoured_at_s"] is None

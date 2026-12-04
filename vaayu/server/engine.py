@@ -946,6 +946,17 @@ class EngineHandle:
                 # call with no route in front of it -- and is the sole writer
                 # of the row in that case.
                 row["finish"] = "refused"
+            else:
+                from ..vaayu_base import PrefillCancelled
+                if isinstance(ex, PrefillCancelled):
+                    # The forward honoured a cancel mid-prefill. Every reason
+                    # that can reach a running prefill means nobody is
+                    # listening (shutdown, stream_closed; abandoned_queued is
+                    # pre-generation) and slot() has no production caller, so
+                    # the exception still propagates -- but the row says what
+                    # happened, as the `if cancel.cancelled:` tail does above.
+                    row["finish"] = "cancelled"
+                    row["error"] = None
             raise
         finally:
             self._write_request_row(
@@ -1192,6 +1203,16 @@ class EngineHandle:
                     # but the vocabulary must not depend on which method you
                     # called any more than on which path you took (V1).
                     row["finish"] = "refused"
+                else:
+                    from ..vaayu_base import PrefillCancelled
+                    if isinstance(ex, PrefillCancelled):
+                        # The worker's forward honoured a cancel mid-prefill
+                        # and `raise error` above brought it here. This net
+                        # runs after that site and would re-set `error`, so
+                        # the row is decided HERE. Nobody is listening
+                        # (shutdown / stream_closed), so it still propagates.
+                        row["finish"] = "cancelled"
+                        row["error"] = None
             raise
         finally:
             # Before the row: this method's inner `finally` has already joined
