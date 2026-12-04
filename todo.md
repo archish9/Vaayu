@@ -447,7 +447,17 @@ which is the flood case the derivation exists to prevent. `arrivals.jsonl` recon
 `requests.jsonl` in all three (no orphan). **TRAP for whoever reads a future run: `stalls.log` PRESENT is NOT a
 stall** — one `armed` line per request is normal; a DUMP is any line that is not `^stallwatch armed`. The
 2026-12-04 runbook carries the correct grep; an earlier draft of that sheet had this exact false positive.
-**Step 4 (memory pressure) is now SAFE TO RUN and has a command sheet** —
+**STEP 4 HALF-ANSWERED 2026-12-04 (results `docs/2026-12-04-sustained-run-RESULTS.md`).** A sustained
+three-session MiniMax run under the capped unit was driven to a **cgroup OOM kill** (14:34:36 IST,
+`status=9/KILL`). What it settles: **`arrivals.jsonl` 23 = `requests.jsonl` 23, so NO ORPHAN even across a
+SIGKILL**, and `stalls.log` held 23 `armed` lines with **0 dumps** — which is CORRECT, not a miss: the 156.2 s
+token (`compute=146.2s expert_disk=10.0s io_wait=0.0s`) was a PREFILL token on a 27,725-token full prefill
+(`ttft_s` 159.6) and the prefill floor is 600 s, while the 60 s decode floor was never crossed. **What it does
+NOT settle: a SIGKILL says nothing about SIGINT.** "Is `systemctl stop` honoured under memory pressure, well
+inside `TimeoutStopSec=120`" is UNANSWERED and still needs an in-flight stop at high `memory.current`.
+**Also measured, and it corrects the handoff's framing: MiniMax's "130-200 s/token" is a PREFILL cost, not
+decode** — a 43-token probe on the same boot had `ttft_s` 10.43 and its second token 0.25 s later.
+**Step 4 is SAFE TO RUN and has a command sheet** —
 `docs/2026-12-04-ONE-RUN-RUNBOOK.md`. The held risk was oomd killing the **gnome-terminal scope** (the user's
 desktop session) because a hand-started Vaayu lands in `user.slice`; under `vaayu.service` it lands in
 `system.slice/vaayu.service` with its own `MemoryMax=28G`, so a runaway cgroup-OOM-kills only Vaayu and
@@ -603,7 +613,7 @@ expert-cache-creation time rather than at pin time — **~2.9 GB off**.
 **Also:** CUPTI **OOMs on MiniMax** under the 28 GiB cap — run CUPTI-off and trust `journalctl`
 (`minimax-h2d-census-cupti-oom`); a CUPTI window poisons later arms in-process (replay 4.6×, `TEARDOWN_CUPTI=1`).
 
-## [~] OOMD-KILL — Vaayu SIGKILLed mid-session by systemd-oomd; ship it as a systemd service — DEPLOYED + installer made manual-start 2026-11-01; sustained-load verify still open
+## [x] OOMD-KILL — Vaayu SIGKILLed mid-session by systemd-oomd; shipped as a systemd service — **CLOSED 2026-12-04, all five items verified.** Verdict: the service holds. Under ~16 min of three-session MiniMax load the unit hit its own `MemoryMax=28G` and was cgroup-OOM-killed (`CONSTRAINT_MEMCG`, `oom_memcg=/system.slice/vaayu.service`, `status=9/KILL`, anon 16.75 GiB + pinned shmem 10.12 GiB = 26.95 GiB of 28 GiB), **`systemd-oomd` killed nothing, no `user.slice` process died, and `Restart=always` was serving again 12 s later.** The remaining over-commit is `SVC-REGRESSION` Bug 2's, not this row's. Full text moves to `todo-backlog.md`
 
 **Update 2026-11-01:** the service IS installed and running (`/etc/systemd/system/vaayu.service`,
 `system.slice`, `Restart=always`, caps `MemoryHigh=26G`/`MemoryMax=28G` from `/proc/meminfo`). But the
@@ -643,13 +653,18 @@ not `config.py`. **§9:** no Rust change, no PyPI release needed.
 **What's left to call this DONE (per §4 — verify, don't assert):**
 1. [x] Installer run on the box — service installed, loaded, ran (pid 21806 serving on 9999, VRAM fine).
 2. [x] Verified: `systemctl status` active, listening on 9999, `system.slice` (out of oomd's `user.slice` watch).
-3. [ ] **Reproduce the failure condition:** a sustained multi-call Rudra run (the bug only appeared after ~50 min of
-   load). Confirm no oomd kill in `journalctl -u systemd-oomd`, and if the cap is ever hit, that `Restart=always` recovers.
-   **Carries SVC-REGRESSION Bug 2's cgroup probe — do them in one run.** Blocked until Bug 1's unit is applied.
-   **COMMAND SHEET WRITTEN 2026-12-04: `docs/2026-12-04-ONE-RUN-RUNBOOK.md`** — ONE sustained MiniMax run under
-   the unit closes this item, Bug 2's remaining criterion, `SSE-PREFILL-HEARTBEAT` acceptance AND D3's Step 4
-   together, because all four ask for the same run. Includes the 10-s cgroup monitor whose samples are the
-   evidence (the cgroup directory dies with the unit, so it must be sampled live).
+3. [x] **Reproduce the failure condition — DONE 2026-12-04, BOTH halves verified** (sheet
+   `docs/2026-12-04-ONE-RUN-RUNBOOK.md`, driver `docs/2026-12-04-sustained-load-driver.py` because Rudra was
+   down, results `docs/2026-12-04-sustained-run-RESULTS.md`; run folders `logs/run-2026-12-04T08-38-15Z` died,
+   `…T09-04-48Z` is the restart). (a) **`systemd-oomd` killed NOTHING** — no entry for the window, and the kill
+   that did occur was `CONSTRAINT_MEMCG` with `oom_memcg=/system.slice/vaayu.service`, so the desktop session,
+   the terminal and every other process survived. That is what moving into `system.slice` was for, now
+   demonstrated rather than argued. (b) **the cap WAS hit and `Restart=always` recovered**: kill 14:34:36 IST
+   (`code=killed, status=9/KILL`, `Failed with result 'oom-kill'`), restart scheduled 14:34:43 (counter 1), new
+   server process 14:34:48 — **12 s total outage**. Kernel at the kill: `anon-rss` 16.75 GiB + `shmem-rss`
+   10.12 GiB + `file-rss` 80 MiB = **26.95 GiB against the 28 GiB cap**, `total-vm` 154 GiB (the mmapped
+   135 GB checkpoint, not a leak). **The cgroup OOM itself is NOT this row's bug — it is `SVC-REGRESSION`
+   Bug 2, which this same run falsifies; this row only ever claimed oomd containment + recovery.**
 4. [x] `sudo systemctl disable vaayu` — DONE (user ran it 2026-11-02); `systemctl status` reads `disabled`.
 5. [x] Committed as `296cecd` ("fix(deploy): make vaayu.service manual-start, not boot-start") — this row was stale.
 
@@ -678,7 +693,19 @@ cgroup OOM, peak 12.7 G vs `MemoryMax=28G`.
   AST guard · `[x]` T3 wire O_DIRECT `_should_use_direct_io` + flip test · `[x]` T4 envinfo `host.cgroup_memory_cap_bytes`
   + `host.effective_available_bytes` + shared `cgroup_cap_bytes()` · `[x]` fix wave: dense RAM layer cache
   (`vaayu_base:~2995`) also routed through the basis (final-review Important), O_DIRECT log prints effective basis.
-  **STILL OPEN (user drives, under the capped `vaayu.service`):** no cgroup OOM over a sustained Rudra run.
+  **ACCEPTANCE FAILED 2026-12-04 — THE BUG IS REPRODUCED ON DEMAND, in ~16 min.** Criterion was "no cgroup OOM
+  over a sustained run"; a cgroup OOM kill happened, kernel-named `oom_memcg=/system.slice/vaayu.service`,
+  `CONSTRAINT_MEMCG`, `code=killed, status=9/KILL`, 14:34:36 IST. **At the kill: `anon-rss` 16.75 GiB +
+  `shmem-rss` 10.12 GiB + `file-rss` 80 MiB = 26.95 GiB against the 28 GiB cap**, then an order-0 `GFP_KERNEL`
+  charge failed. `shmem-rss` 10.12 GiB IS the pinned expert arena, resident **~1.75 GB above its own 9.12 GB
+  budget**, and pinned shmem is unreclaimable with no swap. Planned budgets that boot summed ~22.4 GB
+  (expert 9.12 + prefix pool 12.82 + non-expert 0.5). **WHY THE MERGED FIX DID NOT HOLD:**
+  `effective_available_bytes()` works — `env.json` recorded `cgroup_memory_cap_bytes` 28.00 GiB and
+  `effective_available_bytes` 15.44 GiB — but it is consulted **ONCE, AT LOAD**, when `cap − unreclaimable` was
+  looser than host-free, so it returned the host value; nothing re-checks the cap as the pinned arena and the
+  prefix pool grow into it later. That is exactly the "make it dynamic/elastic" generalisation the user asked
+  for 2026-11-22, and it is now a measured requirement rather than a design preference.
+  Evidence: `docs/2026-12-04-sustained-run-RESULTS.md`, `logs/run-2026-12-04T08-38-15Z`.
   **TWO of the four closed off-device 2026-12-04 by Claude** (command sheet: `docs/2026-12-04-ONE-RUN-RUNBOOK.md`):
   dense gate `tests/test_dense_gate.py` FOREGROUND **both** Llama ckpts — 1B `8 passed in 6.65s` **ppl 11.90**
   `pinned=16/16 streamed=0`, 70B-exl3 `8 passed in 172.02s` **ppl 8.87** `attn=flash_attention_2`
@@ -782,10 +809,21 @@ both silent windows on the chunk heartbeat (`vaayu/server/app.py`); `[x]` `SSE_K
 app.py dataclass + README); `[x]` dropped a now-racy keepalive-timeout warning test; `[x]` docstring/byte-cost accuracy.
 135 server-suite tests pass off-device; ids unchanged by construction (empty content).
 
-**STILL OPEN (user drives, under `vaayu.service`; needs ONE restart to load the merged code):** a Rudra run shows
-`heartbeats_sent > 0`, keepalive `comments_sent = 0`, no `abandoned_queued` for a chunk-honoring client with a raised
-timeout; ids identical to a pre-fix run; full-suite floor (floor is green: `4617 passed, 94 skipped, 0 failed` at
-`main` `6e8b798`). **Runs inside the single sustained run of `docs/2026-12-04-ONE-RUN-RUNBOOK.md` — no separate
+**SERVER SIDE PASSES, MEASURED ON DEVICE 2026-12-04** under `vaayu.service` on MiniMax
+(`logs/run-2026-12-04T08-38-15Z`, results `docs/2026-12-04-sustained-run-RESULTS.md`). The request that preceded
+the cgroup OOM kill: `prompt_tokens` **27,725**, `ttft_s` **159.6**, `wire.heartbeats_sent` **15**,
+`wire.max_silence_s` **10.079** at `max_silence_at_s` 150.08, `chunks_sent` 17. **Without this fix that client
+sees 159 s of unbroken silence; with it the worst gap is 10.08 s**, under `SSE_KEEPALIVE_S=10`. Shorter turns
+showed 2-3 heartbeats per 30 s turn on the same cadence; a 43-token probe showed one heartbeat at exactly
++10.000 s bridging a 10.43 s prefill. No `abandoned_queued` on any row. Floor green (`4617 passed, 94 skipped,
+0 failed` at `main` `6e8b798`).
+**A DEFECT IN THIS ROW'S OWN CRITERION, found by the run:** it demands keepalive `comments_sent = 0`, but every
+row reads `comments_sent: 1` — and that one comment is `: vaayu queue position 0` at t=0.028 s, a queue-position
+notice, **NOT** a keepalive. A literal `== 0` check FAILS a passing run. Restate as: the keepalive is a DATA
+chunk (`heartbeats_sent > 0`) and no keepalive is emitted as a comment.
+**STILL OPEN (needs Rudra, which was down 2026-12-04):** that Rudra's own client accepts an empty-content DATA
+chunk instead of abandoning — a local `urllib` client proves the server emits them, not that Rudra honours them.
+Plus ids identical to a pre-fix run. **Runs inside the single sustained run of `docs/2026-12-04-ONE-RUN-RUNBOOK.md` — no separate
 boot needed.** NOTE for reading the result: `heartbeats_sent`/`comments_sent` are **NESTED under `wire`**, and
 `wire` is `null` on a non-streaming row, so a top-level grep reads nothing; the sheet carries the correct reader. Rudra-side (in the handoff): serialize to concurrency 1
 (`recommended_client_concurrency=1`; streamed-MoE batching is a net loss), raise the chunk/read timeout minutes-safe,
