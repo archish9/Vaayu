@@ -101,8 +101,11 @@ both Llama checkpoints for any change to shared infra.
 `/home/a/code/ai-ml/models/archish9--Llama-3.3-70B-Instruct-exl3-4.5bpw` —
 Llama-3.3-70B-Instruct, EXL3 4.5 bpw (head 6 bits), 80 layers, 39 GB on disk, so
 it exercises the real streamed-dense path (~37 GB read per token). This is the
-streamed case of `tests/test_dense_gate.py` (read via `DENSE_CKPT=`; ppl 8.85
-under flash_attention_2, 2026-10-03).
+streamed case of `tests/test_dense_gate.py` (read via `DENSE_CKPT=`; ppl **8.87**
+under flash_attention_2, 2026-12-03 — ONE 256-token draw, not a constant: a null
+bit moves this metric sd 0.5-0.7 pp, so the 8.85 of 2026-10-03 and the 8.78 in the
+dispatch table below are the SAME number inside its own noise. Never read a
+sub-0.5 pp move here as a regression).
 `models/Llama-3.2-1B-Instruct` is the small unquantized dense checkpoint (and the
 README's suggested speculative-decoding drafter) — use it when you need a dense
 run in seconds rather than minutes.
@@ -119,7 +122,7 @@ FOUR MoE forwards (row 47 A3 added the whole-layer one on 2026-09-21):**
 | fused (experts module with `num_experts`) | EXL3 | CUDA-only (kernel-forced) | `_make_fused_sparse_forward_exl3` | **Qwen3.6-35B-A3B EXL3 6bpw** (`darkbit1001--Qwen3.6-35B-A3B-EXL3-6.00bpw-hb6`, 52 G) — COVERED AGAIN since 2026-10-16, after being uncovered from 2026-09-20 when Qwen3-235B was retired and deleted. Standing gate `tests/test_fused_exl3_gate.py` (`FUSED_EXL3_CKPT=`, 3/3, ~24 s, ppl 5.98) exists because that coverage gap let a chunk-major prefill bug sit latent until a user-found crash (fixed `a0ba81c`). COVERAGE CAVEAT: it is recurrent (gated-delta linear attention) + multimodal (loaded text-only, `model.visual.*` dropped with a WARNING), so it does not prove a PLAIN non-recurrent fused-EXL3. Perf, 2026-11-17: decode ~66 ms/token, and it re-streams **24.44 GB on every request's first forward at ~4.9 GB/s even on a prefix HIT**. |
 | fused | non-EXL3 | CUDA or CPU (`device=` chooses) | `_make_fused_sparse_forward` | **NO MODEL ON DISK since the 2026-11-17 audit** — Qwen3-Next-80B-A3B int4 (AWQ) is gone. This forward is UNCOVERED on device. Its perf history (rows 30/30-P/44/42-B, once the most perf-tuned path and the fastest model on this box) stands as HISTORY only — do not cite it as a live capability or claim an on-device result here. Note for a future non-EXL3 fused checkpoint: Qwen3-Next's module ALSO reported fused parameters while its checkpoint stored one tensor per expert, which is why it landed here and not on the whole-layer row. |
 | module-list (`nn.ModuleList` of experts) | either, incl. EXL3 | as loaded | `_make_modulelist_sparse_forward` | **MiniMax-M2.7 (EXL3)** — actively tested, the only MoE model still exercised on disk besides Qwen3.6-35B. **DeepSeek-V4-Flash (non-EXL3: fp4 experts + fp8) is ABSENT since the 2026-11-17 audit**, so the non-EXL3 side of this forward is UNCOVERED; its history stands (ran 2026-09-25, served 2026-09-26, 1.78 tok/s at S15 L-b 2026-10-01, 0.632 at S9) but nothing re-tests it. |
-| dense | either | as configured | non-MoE forward | **Llama-3.3-70B-exl3** (path below), ppl 8.78 — a first-class test target, re-confirmed on disk by the 2026-11-17 audit (39 G); tied-`lm_head` checkpoints (Llama-3.2-1B, 12 G, also present) fixed 2026-08-09, ppl 11.94. **Dense is now HALF of everything still testable here**, so the dense gate is no longer a secondary check |
+| dense | either | as configured | non-MoE forward | **Llama-3.3-70B-exl3** (path below), ppl **8.87** (2026-12-03) — a first-class test target, re-confirmed on disk by the 2026-11-17 audit (39 G); tied-`lm_head` checkpoints (Llama-3.2-1B, 12 G, also present) fixed 2026-08-09, ppl **11.90** (2026-12-03). Both are ONE draw each, sd 0.5-0.7 pp (see the dense reference checkpoint above). **Dense is now HALF of everything still testable here**, so the dense gate is no longer a secondary check |
 
 **An EXL3 model does NOT imply the EXL3 fused forward.** `detect_moe_blocks`
 reads the layout off the module tree: an experts module exposing `num_experts`
@@ -343,12 +346,12 @@ Status keys: `[ ]` pending · `[~]` in progress · `[x]` done · `[!]` blocked �
 ## 7. Where Written Work Goes (NON-NEGOTIABLE)
 
 **Every planning, investigation, design, spec, handoff and RESULTS document goes in `docs/`.**
-No exceptions, and the fact that `docs/` is gitignored (`.gitignore:28`) is not one — that is a
+No exceptions, and the fact that `docs/` is gitignored (`.gitignore:32`) is not one — that is a
 deliberate choice, not an oversight to route around.
 
 | Directory | Holds | Tracked? |
 |---|---|---|
-| `docs/` | plans, specs, investigations, RESULTS, verdicts, handoffs, probe notes | **no** (`.gitignore:28`) |
+| `docs/` | plans, specs, investigations, RESULTS, verdicts, handoffs, probe notes | **no** (`.gitignore:32`) |
 | `documentation/` | Vaayu's own product documentation — what the engine is and how to use it (`architecture.md`, `server.md`, `TUNING.md`, …) | yes |
 | `todo.md` | the task ledger (§6) | yes |
 | `todo-backlog.md` | the ledger's backlog (§6): open items parked with a re-open condition, plus the ARCHIVE of every closed row and the SETTLED list. Part of the ledger, not a new doc | yes |
