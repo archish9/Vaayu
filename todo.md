@@ -448,6 +448,15 @@ which is the flood case the derivation exists to prevent. `arrivals.jsonl` recon
 stall** — one `armed` line per request is normal; a DUMP is any line that is not `^stallwatch armed`. The
 2026-12-04 runbook carries the correct grep; an earlier draft of that sheet had this exact false positive.
 **STEP 4 COMPLETE 2026-12-04, AND THE ROOT CAUSE IS NAMED — `[bug] PREFILL-IGNORES-CANCEL` (below).**
+
+**UPDATE 2026-12-04: THAT ROOT CAUSE IS NOW FIXED AND PROVEN ON DEVICE** — `[bug] PREFILL-IGNORES-CANCEL` is
+CLOSED (whole stop 1.299 s against 41 s; cancel honoured 0.284 s after issue; the cancel caught between layers
+at `model.layers.51`). **This row is therefore a CANDIDATE FOR CLOSING, but it is NOT closed here, and that is
+deliberate — it needs the USER's call.** Two reasons to be careful: (1) this row's OWN symptom, a server
+surviving both SIGINT and SIGTERM, **never reproduced** under D3's instrument, so what was fixed is the
+41 s / `TimeoutStopSec=120` SIGKILL path that explains the 2026-11-24 orphan, not a confirmed hang; (2) the
+PREFILL-IGNORES-CANCEL run proved the N=1 path only — one request was ever in flight. If a future stop hangs
+with no long prefill in flight, this row is still the right place for it.
 Second arm, 15:36:33 IST, pressure rebuilt to `memory.current` **23.79 GiB = 84.9 % of the 28 GiB cap**
 (systemd: `25.3G memory peak`) with a 13,064-token prefill IN FLIGHT (`arrivals.jsonl` 219 vs
 `requests.jsonl` 218). **SIGINT IS HONOURED: `Stopping` 15:36:33 -> `Deactivated successfully` 15:37:14 =
@@ -538,38 +547,7 @@ not "no rows"; check each pid's `cmd` before calling it a failure.
 - [x] **The pump cannot die on a logging error — FIXED 2026-12-04** (`b1a85fc`): `pump()`'s `_emit` calls are wrapped, counted and reported once through the console fd. This closed **both** `[bug]`s this row carried — `_session_write`'s narrow `except` and the recovery `print` on the pump thread — at the CLASS level rather than one instance at a time: no exception out of `_emit` can kill the pump, so none can hang every writer on fd 1/2. What survives of the first one is the SESSION sink's own two missing fixes, re-filed as a `[bug]` above (lost lines now, not a hang).
 - [x] **Seventeen review minors parked** (was thirteen; the whole-branch review's M6–M9 were added 2026-12-04, and its M5 was confirmed as the already-parked #2; cosmetic, test-coverage, N>1-only — nothing that can cost a user a silent failure, which is why the ones that can are `[bug]` items above), each with its own re-open condition, in `todo-backlog.md`'s "PARKED — D3 instrument minors (2026-12-03)". Two more were resolved in flight and need no row: the per-check cost comment (fixed in the sink's fix round) and `note_token`'s stale "fire window gap..1.25 gap" docstring (now correctly `0.75 x gap .. gap`, re-read at `stallwatch.py:279`).
 
-## [bug] PREFILL-IGNORES-CANCEL — a cancel raised during PREFILL is invisible until the prefill step ENDS, so `systemctl stop` takes one whole prefill and can blow past `TimeoutStopSec=120` into a SIGKILL. **FOUND 2026-12-04 by D3 Step 4; MEASURED + CONFIRMED IN CODE; NOT FIXED. This is the mechanism `[bug] SIGNAL-STOP-IGNORED` was opened for.**
-
-**MEASURED** (`logs/run-2026-12-04T09-04-48Z`, results `docs/2026-12-04-sustained-run-RESULTS.md`): SIGINT
-landed ~37.8 s into a **76.6 s** prefill step (`compute=67.8s expert_disk=8.8s io_wait=0.0s`, 13,064 tokens,
-26 chunks of 512) and was detected at **`cancel_detected_at_s` 38.798** — i.e. when the step finished, not
-when the signal arrived. Whole stop 41 s.
-
-**CONFIRMED IN CODE, not inferred:** `cancel_criteria` (`vaayu/server/engine.py:128`) is a transformers
-**StoppingCriteria**, and its own docstring says the call "ALREADY happens once per generated token". The
-chunked prefill loop — `vaayu/vaayu_base.py:6098`, `for start in range(0, total_len, chunk_size)` — contains
-**NO cancel or stopping check**; the only `stopping_criteria` consultations in that file are `:7757-7758` and
-`:7780`, inside the decode/verify loop, and the file's 7 `cancel` hits are `CancelledError`/future handling.
-
-**WHY IT IS THE ORPHAN.** The same boot measured a **159.6 s** prefill (`prompt_tokens` 27,725, prefix restore
-DECLINED, 55 chunks). A stop landing near the start of such a step is detected ~160 s later, **past the unit's
-`TimeoutStopSec=120`**, so systemd escalates to SIGKILL and the request dies mid-flight with no row — the exact
-signature of the 2026-11-24 event. **No io_uring stall, no kernel bug and no memory mystery is needed; one long
-prefill step suffices.** Memory pressure is an aggravator (it lengthens the step), not the cause.
-
-**INPUTS PRE-GATHERED 2026-12-04 for a cold start: `docs/2026-12-04-PREFILL-CANCEL-INPUTS.md`.** Headline from
-it, because it sizes the work: **`_chunked_prefill` (`vaayu_base.py:6088-6097`) takes no `stopping_criteria`, no
-cancel handle and no `**kwargs`, so the fix needs PLUMBING, not a one-line check.** Its only real caller is
-`vaayu_base.py:6472`; every other mention of the name is a comment or a replay — and one of those replays,
-`vram_plan.py:288`, re-runs this loop's shape to plan VRAM, so it must be read if the loop changes.
-
-**INDICATED FIX (not built, not designed):** consult the cancel token between prefill chunks in that loop, so a
-cancel is honoured within one chunk (**~2.9 s** measured: 76.6 s over 26 chunks) instead of one whole prefill
-(up to **159.6 s** measured). Turns a 41 s stop into ~3 s and removes the path to the 120 s SIGKILL.
-**Guardrails:** the loop is the hottest prefill path so the check must be cheap; logits must not move; and a
-partially-prefilled cache must not be left adopted (`layer-forward-not-idempotent`, I4 / `f54a799`).
-**§8:** no knob (honouring a cancel is correctness, not policy); reaches the server at N=1, its only mode.
-**§9:** no Rust, no PyPI — and this supersedes the io_uring-watchdog hypothesis for THIS symptom.
+## [x] [bug] PREFILL-IGNORES-CANCEL — Closed 2026-12-04. A cancel raised during PREFILL was invisible until the prefill step ENDED, so `systemctl stop` took one whole prefill (41 s measured) and a 159.6 s step could blow past the unit's `TimeoutStopSec=120` into a SIGKILL that killed a live request with no row. **FIXED and PROVEN ON DEVICE: whole stop **1.299 s** (31.6x), `cancel_honoured_at_s - cancel_detected_at_s` **0.284 s**, `arrivals` 2 = `requests` 2, in-flight row `finish: cancelled` / `cancel_reason: shutdown`, TTFT 78.067 s at 13,033 tokens vs 76.6 s / 13,064 — all four PASS criteria met in one in-flight `sudo systemctl stop vaayu` on MiniMax-M2.7 EXL3 (`logs/run-2026-12-04T16-33-35Z`).** The cancel was caught between two layers: `PrefillCancelled: prefill cancelled before layer model.layers.51 (13000 positions)`. **The fix:** one poll (**11.1 ns**, measured) as the first statement of the layer-loop body in `VaayuBaseModel.forward` — the single point both `_chunked_prefill` branches and an unchunked long prefill all pass through — gated to multi-position forwards so decode pays only a pointer compare, raising `PrefillCancelled(BaseException)`, plumbed as `cancel_check=` via `cancel_poll_installed` from `build_generate_kwargs` as a bound `cancel._event.is_set`; plus `cancel_honoured_at_s` on the row and `finish: cancelled` on both routes. Branch `prefill-cancel`, 11 commits. Suite 4651 passed / 94 skipped / 0 failed, collect-only 4745; gates prefix-bitwise 3, dense 1B 8 (ppl 11.90), dense 70B-exl3 8 (ppl 8.87, `pinned=20/80 streamed=60`), fused-EXL3 Qwen3.6-35B 3 (ppl 5.98). **§8:** no knob (correctness, not policy); plumbed on both generation entry points; reachable at N=1 on both routes, the server's only mode; `run_batch` never stamps `cancel_honoured_at_s` (N>1 only, so worth zero today) is the one banked edge. **Expected, not a defect:** `PrefillCancelled` is a `BaseException` and Starlette catches only `Exception`, so each in-flight request on a stop logs an uvicorn ASGI traceback plus a dispatcher WARNING; the dispatcher survives. **This is the mechanism `[bug] SIGNAL-STOP-IGNORED` was opened for — see the cross-reference in that row.** Full text: `todo-backlog.md`, "ARCHIVE — rows closed 2026-12-04".
 
 ## [bug] RUDRA-RUN-TELEMETRY — two small holes found while reading `run-2026-11-24T03-22-54Z`; neither affects serving
 

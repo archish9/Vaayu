@@ -721,6 +721,11 @@ class EngineHandle:
             # has no criteria machinery of its own and checks this per round.
             kwargs["stopping_criteria"] = cancel_criteria(
                 cancel, clock=first_token_clock, watch=stall_watch)
+            # The prefill poll (forward calls it once per layer). A bound
+            # Event.is_set on purpose: it reads no clock and allocates nothing,
+            # whereas `lambda: cancel.cancelled` adds a Python frame per call
+            # (`cancelled` is a property) on the hottest prefill path.
+            kwargs["cancel_check"] = cancel._event.is_set
         return kwargs
 
     @asynccontextmanager
@@ -878,12 +883,23 @@ class EngineHandle:
             # will serve is not known until the forward runs, and over-stating
             # it can only widen the gap (a late dump, never a false one). The
             # estimator is fed the REAL figure afterwards, from the row.
-            async with self._running(cancel, thread,
-                                     request_id=(meter.id if meter is not None
-                                                 else None),
-                                     new_positions=len(prompt_ids)):
-                thread.start()
-                kind, payload = await loop.run_in_executor(None, bridge.get)
+            try:
+                async with self._running(cancel, thread,
+                                         request_id=(meter.id if meter is not None
+                                                     else None),
+                                         new_positions=len(prompt_ids)):
+                    thread.start()
+                    kind, payload = await loop.run_in_executor(None, bridge.get)
+            finally:
+                # After `_running` has joined the worker, on the raising path
+                # too (a cancelled handler task is the shutdown case).
+                # Guarded: a raise here would displace the propagating
+                # exception, or file itself as the request's error.
+                if meter is not None:
+                    try:
+                        meter.note_cancel_honoured()
+                    except Exception:           # noqa: BLE001 -- logging only
+                        pass
             if kind == "error":
                 raise payload
             out = payload
@@ -930,6 +946,18 @@ class EngineHandle:
                 # call with no route in front of it -- and is the sole writer
                 # of the row in that case.
                 row["finish"] = "refused"
+            else:
+                from ..vaayu_base import PrefillCancelled
+                if isinstance(ex, PrefillCancelled):
+                    # The forward honoured a cancel mid-prefill. Every reason
+                    # that can reach a running prefill means nobody is
+                    # listening (shutdown, stream_closed, client_disconnected;
+                    # abandoned_queued is pre-generation) and slot() has no
+                    # production caller, so the exception still propagates --
+                    # but the row says what happened, as the
+                    # `if cancel.cancelled:` tail does above.
+                    row["finish"] = "cancelled"
+                    row["error"] = None
             raise
         finally:
             self._write_request_row(
@@ -1098,6 +1126,13 @@ class EngineHandle:
                 # `slot()`'s `quiesce()` cancels through (B4).
                 try:
                     thread.join()
+                    if meter is not None:
+                        # Guarded: a raise here would displace the propagating
+                        # GeneratorExit.
+                        try:
+                            meter.note_cancel_honoured()
+                        except Exception:       # noqa: BLE001 -- logging only
+                            pass
                 finally:
                     self._live_cancels = []
                     self._live_thread = None
@@ -1169,6 +1204,17 @@ class EngineHandle:
                     # but the vocabulary must not depend on which method you
                     # called any more than on which path you took (V1).
                     row["finish"] = "refused"
+                else:
+                    from ..vaayu_base import PrefillCancelled
+                    if isinstance(ex, PrefillCancelled):
+                        # The worker's forward honoured a cancel mid-prefill
+                        # and `raise error` above brought it here. This net
+                        # runs after that site and would re-set `error`, so
+                        # the row is decided HERE. Nobody is listening
+                        # (shutdown / stream_closed / client_disconnected), so it
+                        # still propagates.
+                        row["finish"] = "cancelled"
+                        row["error"] = None
             raise
         finally:
             # Before the row: this method's inner `finally` has already joined

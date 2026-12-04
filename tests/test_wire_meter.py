@@ -278,6 +278,38 @@ def test_note_cancel_is_first_write_wins_and_measures_at_cancel_time():
     assert m.s_since_last_chunk == 7.0
 
 
+def test_note_cancel_honoured_measures_from_arrival_like_its_sibling():
+    # arrival 1, cancel ISSUED at 3, worker exited at 9: the latency the cancel
+    # cost is the difference of the two fields, not either alone.
+    t = [1.0]
+    m = WireMeter("chatcmpl-x", clock=lambda: t[0])
+    t[0] = 3.0
+    m.note_cancel("shutdown")
+    t[0] = 9.0
+    m.note_cancel_honoured()
+    assert m.cancel_detected_at_s == 2.0
+    assert m.cancel_honoured_at_s == 8.0
+
+
+def test_note_cancel_honoured_is_first_write_wins():
+    t = [0.0]
+    m = WireMeter("chatcmpl-x", clock=lambda: t[0])
+    m.note_cancel("shutdown")
+    t[0] = 4.0
+    m.note_cancel_honoured()
+    t[0] = 40.0
+    m.note_cancel_honoured()
+    assert m.cancel_honoured_at_s == 4.0
+
+
+def test_note_cancel_honoured_without_a_cancel_is_a_no_op():
+    t = [0.0]
+    m = WireMeter("chatcmpl-x", clock=lambda: t[0])
+    t[0] = 5.0
+    m.note_cancel_honoured()
+    assert m.cancel_honoured_at_s is None
+
+
 def test_note_cancel_alone_keeps_the_wire_block_null():
     m = WireMeter("chatcmpl-x")
     m.note_cancel("client_disconnected")

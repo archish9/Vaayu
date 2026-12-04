@@ -207,6 +207,150 @@ back to `todo.md`.**
 
 ## ARCHIVE — rows closed 2026-12-04 (moved from `todo.md`)
 
+## [x] [bug] PREFILL-IGNORES-CANCEL — a cancel raised during PREFILL is invisible until the prefill step ENDS, so `systemctl stop` takes one whole prefill and can blow past `TimeoutStopSec=120` into a SIGKILL. **FOUND 2026-12-04 by D3 Step 4; MEASURED + CONFIRMED IN CODE; CODE COMPLETE on branch `prefill-cancel` (read its tip with `git log --oneline main..prefill-cancel`; a sha written here cannot include the commit that writes it, which is why none is quoted); ON-DEVICE ACCEPTANCE PASSED 2026-12-04. This is the mechanism `[bug] SIGNAL-STOP-IGNORED` was opened for.**
+
+**MEASURED** (`logs/run-2026-12-04T09-04-48Z`, results `docs/2026-12-04-sustained-run-RESULTS.md`): SIGINT
+landed ~37.8 s into a **76.6 s** prefill step (`compute=67.8s expert_disk=8.8s io_wait=0.0s`, 13,064 tokens,
+26 chunks of 512) and was detected at **`cancel_detected_at_s` 38.798** — i.e. when the step finished, not
+when the signal arrived. Whole stop 41 s.
+
+**CONFIRMED IN CODE, not inferred:** `cancel_criteria` (`vaayu/server/engine.py:128`) is a transformers
+**StoppingCriteria**, and its own docstring says the call "ALREADY happens once per generated token". The
+chunked prefill loop — `vaayu/vaayu_base.py:6150` (`:6098` as first written, a STALE pointer:
+at `2976229` that line is `chunk_size = self.prefill_chunk_size`), `for start in range(0, total_len,
+chunk_size)` — contains
+**NO cancel or stopping check**; the only `stopping_criteria` consultations in that file are `:7757-7758` and
+`:7780`, inside the decode/verify loop, and the file's 7 `cancel` hits are `CancelledError`/future handling.
+
+**WHY IT IS THE ORPHAN.** The same boot measured a **159.6 s** prefill (`prompt_tokens` 27,725, prefix restore
+DECLINED, 55 chunks). A stop landing near the start of such a step is detected ~160 s later, **past the unit's
+`TimeoutStopSec=120`**, so systemd escalates to SIGKILL and the request dies mid-flight with no row — the exact
+signature of the 2026-11-24 event. **No io_uring stall, no kernel bug and no memory mystery is needed; one long
+prefill step suffices.** Memory pressure is an aggravator (it lengthens the step), not the cause.
+
+**INPUTS PRE-GATHERED 2026-12-04 for a cold start: `docs/2026-12-04-PREFILL-CANCEL-INPUTS.md`.** Headline from
+it, because it sizes the work: **`_chunked_prefill` (`vaayu_base.py:6088-6097`) takes no `stopping_criteria`, no
+cancel handle and no `**kwargs`, so the fix needs PLUMBING, not a one-line check.** Its only real caller is
+`vaayu_base.py:6472`; every other mention of the name is a comment or a replay — and one of those replays,
+`vram_plan.py:288`, re-runs this loop's shape to plan VRAM, so it must be read if the loop changes.
+
+**DESIGN (built as approved, 2026-12-04): `docs/2026-12-04-PREFILL-CANCEL-DESIGN.md`
+(uncommitted, per CLAUDE.md §7 — this row stays the durable copy). TWO PREMISES IN THE
+PARAGRAPHS BELOW ARE WRONG AND THE DESIGN CORRECTS THEM, both verified against `main`
+`2976229`:**
+**(1) `vaayu_base.py:6150` IS NOT THE LOOP THAT RAN.** `_chunked_prefill` has TWO branches, and
+MiniMax (`is_moe` + `flash_attention_2`) took the **chunk-major one at `:6114-6143`**, where the
+26 chunks are batch elements of ONE `self.forward()` call. Positive evidence:
+`logs/run-2026-12-04T09-04-48Z/server.log` holds the `Chunked prefill: … 26 chunks` line and
+**ZERO** `[Vaayu] Chunk [a:b] done` lines, which only the legacy loop prints (`:6179`). A check at
+`:6150` would not have fired on the measured 76.6 s prefill at all. The fix therefore goes at the
+**layer loop, `vaayu_base.py:6778`** — the one point both branches pass, which also covers an
+UNCHUNKED long prefill (`prefill_chunk_size = 0`) and makes `n_chunks == 1` moot (the check is per
+LAYER, so granularity never depends on the chunk count). Granularity: 76.6 s / 62 layers ≈ **1.24 s**,
+159.6 s / 62 ≈ **2.6 s**.
+**(2) `cancel_detected_at_s` MEASURES CANCEL ISSUE, NOT DETECTION.** `note_cancel`
+(`wire.py:218`) is called from `CancelToken.cancel` (`engine.py:104`) BEFORE `_event.set()`, and
+`wire.py:65`'s own comment says "Seconds from arrival to the FIRST note_cancel". So **38.798 = SIGINT
+arrived 38.8 s after that request arrived**, and the number WILL NOT MOVE when the fix lands. The
+sentence below reading it as a detection time is wrong. New field **`cancel_honoured_at_s`** (arrival
+-> the generation worker actually exited after a cancel, same basis) carries the real quantity;
+PASS is now **whole stop in single-digit seconds** (vs **41 s**) plus
+**`cancel_honoured_at_s − cancel_detected_at_s` ≤ ~3 s**, never `cancel_detected_at_s` alone.
+**Chosen shape: B + P1** — raise `PrefillCancelled(BaseException)` at the top of the layer loop,
+gated on a multi-query forward (`_seq_total > 1`, so decode pays one pointer compare per layer and
+decode graphs are untouched); the poll is plumbed as an explicit `cancel_check=` parameter on
+`generate` (`:7296`) and `speculative_generate` (`:7549`), stored on `self._cancel_check` under
+try/finally, installed by `engine.py:719-723` beside the stopping criteria. The abort machinery
+ALREADY EXISTS and is not being rebuilt: `:7053-7069` releases the held layer, `:7070-7097` returns
+staged slabs, `:7359-7365` restores the popped prefix entry, `_persist_and_store` (`:7368`) runs only
+on success, and `restore_on_abort` already crops or refuses a ragged cache (I4). `vram_plan.py:288`
+replays chunk token counts and capacity growth only, NOT control flow, so it is unaffected.
+
+**INDICATED FIX AS FIRST WRITTEN — SUPERSEDED, DO NOT BUILD THIS.** It names the wrong loop (see
+correction (1) above: that loop never ran on the measured model) and the wrong granularity (~2.9 s per
+chunk, against ~1.24 s per layer for what was actually chosen). Kept verbatim as the record of what the
+finding session indicated: consult the cancel token between prefill chunks in that loop, so a
+cancel is honoured within one chunk (**~2.9 s** measured: 76.6 s over 26 chunks) instead of one whole prefill
+(up to **159.6 s** measured). Turns a 41 s stop into ~3 s and removes the path to the 120 s SIGKILL.
+**Guardrails:** the loop is the hottest prefill path so the check must be cheap; logits must not move; and a
+partially-prefilled cache must not be left adopted (`layer-forward-not-idempotent`, I4 / `f54a799`).
+**§8:** no knob (honouring a cancel is correctness, not policy); reaches the server at N=1, its only mode.
+**§9:** no Rust, no PyPI — and this supersedes the io_uring-watchdog hypothesis for THIS symptom.
+
+**VERDICT 2026-12-04: FIXED, AND PROVEN ON DEVICE — ALL FOUR PASS CRITERIA MET.** One in-flight
+`sudo systemctl stop vaayu` against MiniMax-M2.7 EXL3 (`logs/run-2026-12-04T16-33-35Z`, load `docs/load3.py`:
+3 sessions, 13,033-token prompts, a unique head per REQUEST). The whole-branch review was approve-with-fixes
+and found the code sound.
+
+**THE CANCEL WAS CAUGHT IN THE ACT, BETWEEN TWO LAYERS** (`logs/run-2026-12-04T16-33-35Z/server.log:443-446` of that run):
+`vaayu.vaayu_base.PrefillCancelled: prefill cancelled before layer model.layers.51 (13000 positions)`, then
+`[Vaayu-Server] WARNING: the dispatcher caught PrefillCancelled ... running a batch of 1; its members were
+notified and the dispatcher keeps running.` Layer **51 of 62** is 82 % of the way through a prefill that would
+have taken ~78 s, which agrees with `cancel_detected_at_s` 61.719.
+
+**MEASURED, all four:**
+1. **Whole stop 1.299 s** — the operator's own `date +%s.%N` either side of the stop, 1796402178.256859 ->
+   1796402179.555953 — **against 41 s before the fix, 31.6x**, with `Result=success`, `ExecMainStatus=0`, NOT
+   `9/KILL`. Journal `Stopping` 22:06:18 -> `Deactivated successfully` 22:06:19 (local +0530; run folders UTC).
+   **The path to the `TimeoutStopSec=120` SIGKILL is gone:** the stop no longer waits on a prefill step at all.
+2. **`cancel_honoured_at_s` - `cancel_detected_at_s` = 0.284 s** (62.00320 - 61.71897) against a ~3 s bar, and
+   against ONE WHOLE PREFILL STEP (up to 159.6 s) before. The row carries `ttft_s: null`, `tokens: 0` — no token
+   ever existed, exactly as designed.
+3. **`arrivals.jsonl` 2 = `requests.jsonl` 2** — reconciled, no orphan — and the in-flight row reads
+   `finish: cancelled`, `cancel_reason: shutdown`, the vocabulary Task 5 built.
+4. **No TTFT regression: 78.067 s at 13,033 prompt tokens** against the 76.6 s / 13,064-token step on record
+   (+1.9 % on 0.2 % fewer tokens; ONE draw each and the pre-fix figure came from a different boot, so read this
+   as "did not blow up", not as a 1.9 % cost).
+
+**TWO CAVEATS KEPT HONESTLY.** (a) The cancelled row shows `prefix_hit: True` with `prefix_match_tokens: 34`:
+only the shared chat-template header matched, so 13,000 of 13,034 positions were still prefilled — and the
+error message's own "13000 positions" is the independent confirmation. A full prefill, not a pool hit. (b) Only
+ONE request was ever in flight, because the driver is single-threaded across its three sessions. So this proves
+the N=1 path the server actually runs (§8's only reachable mode) and says NOTHING about a concurrent fan-out.
+
+**ONE EXPECTED LOG ARTEFACT, NOT A DEFECT:** `PrefillCancelled` is a `BaseException` and Starlette's
+`ServerErrorMiddleware` catches only `Exception`, so each in-flight request on a stop logs an uvicorn
+`ERROR: Exception in ASGI application` traceback plus the dispatcher WARNING above. Both appeared in this run.
+The dispatcher survives and keeps running, which the WARNING itself states.
+
+**THE FIX, in one sentence:** one cancel poll as the first statement of the layer-loop body in `VaayuBaseModel.forward` — the
+single point both of `_chunked_prefill`'s branches and an unchunked long prefill all pass through — gated to multi-position
+forwards so decode pays only a pointer comparison, raising `PrefillCancelled(BaseException)`, plumbed as `cancel_check=` through
+`cancel_poll_installed` from the server's `build_generate_kwargs` as a bound `cancel._event.is_set`.
+
+**Tasks (all code merged to the branch, none to `main` yet):**
+- [x] **Baseline + ledger** — `6c57cc9`, `6782eec` (row opened, premises corrected, superseded fix marked, stale loop pointer noted).
+- [x] **The poll** — `4d67389`, `b9c3da1` (layer-loop poll, `PrefillCancelled`, review round 1: a docstring claim and three tests).
+- [x] **Plumbing** — `696b9f5` (`cancel_check=` from the server to the forward).
+- [x] **The `cancel_honoured_at_s` field** — `f0c692d`, `9cd5293`, `37bce68` (recorded in `requests.jsonl`; stamped in `generate` even when the bridge read raises; meter writes guarded, null case documented).
+- [x] **The cancelled row** — `3d05bdb` (a prefill cancel files `finish: cancelled`, not an error, on both `generate` and `stream`).
+- [x] **Measurement** — no commit (nothing tracked changed); numbers below.
+- [x] **ON-DEVICE ACCEPTANCE (user)** — PASSED 2026-12-04, all four criteria; run `logs/run-2026-12-04T16-33-35Z`.
+
+**MEASURED, each labelled with what produced it:**
+- **Poll cost 11.1 ns** net per call (20M iterations x 5; probe `docs/probes/2026-12-04-poll-cost.py`). 65 polls per MiniMax forward = **1.2 us** against the **76.6 s** prefill = **1.6e-8** of it. The legacy per-chunk branch: 26 x 65 = 1,690 polls = **~31 us**. Decode is gated off: **~514 ns/token** against the **4.727 ms/token** host cost = **1.1e-4**.
+- **Suite 4651 passed, 94 skipped, 0 failed** (447.16 s) against a base of 4617/94. Reconciles as 4617 + 34 = 4651, where the branch adds 30 test functions of which 4 are parametrized x2; `--collect-only` **4745** = 4651 + 94, so **skips unchanged at 94**.
+- **Gates**, each perplexity read from its own `-s` output: prefix bitwise **3 passed**; dense Llama-3.2-1B **8 passed**, ppl **11.90**; dense Llama-3.3-70B-exl3 **8 passed**, ppl **8.87**, printing `pinned=20/80, streamed=60`; fused-EXL3 Qwen3.6-35B **3 passed**, ppl **5.98**. Each ppl is ONE 256-token draw with sd 0.5-0.7 pp, so none of those moved.
+
+**§8's four answers:**
+1. **Knob: none.** Honouring a cancel is correctness, not a tunable; nothing was added to `vaayu/server/config.py`.
+2. **Plumbed** on both generation entry points (`generate`, `speculative_generate`), and it reaches `stream_generate` because `cancel_check` is not in `STREAM_GENERATE_OWNS`.
+3. **Reachable at N=1**, the server's only mode, on BOTH routes — verified by tracing `_run_serial` -> `app.py`: exactly one row is written and it is the engine's.
+4. **One banked edge:** `run_batch` never stamps `cancel_honoured_at_s`, so its rows carry the key as null. N>1 only, worth zero today because `batched_generate` is not wired in.
+
+**PASS CRITERIA — ALL MET 2026-12-04 (this closed the row):**
+- [x] Whole `systemctl stop` in single-digit seconds against the **41 s** baseline, with `Result=success` / `ExecMainStatus=0`, not `9/KILL`. **MET: 1.299 s, success, 0.**
+- [x] `cancel_honoured_at_s` − `cancel_detected_at_s` ≤ ~3 s on the in-flight row. **MET: 0.284 s.**
+- [x] `arrivals.jsonl` still reconciles against `requests.jsonl`, and the row reads `finish: cancelled`, `cancel_reason: shutdown`. **MET: 2 = 2, both fields as specified.**
+- [x] No TTFT regression against the **76.6 s** / 13,064-token step. **MET: 78.067 s at 13,033 tokens.**
+
+**WARNING for whoever runs it: `cancel_detected_at_s` ALONE IS NOT A CRITERION.** It records when the operator pressed stop, measured from request arrival, and it will NOT move when this fix lands. Misreading it as a detection time is why `cancel_honoured_at_s` was added.
+
+**The load driver is NOT fully on disk:** `load3.py` does not exist. Only `docs/2026-12-04-sustained-load-driver.py` survives, and it is the load2 config, so the command sheet's load3 settings are a reconstruction awaiting the user's confirmation.
+
+**Detail only, never the only copy:** `docs/2026-12-04-PREFILL-CANCEL-DESIGN.md`, `docs/2026-12-04-PREFILL-CANCEL-RESULTS.md`.
+
+
 ## [x] OOMD-KILL — Vaayu SIGKILLed mid-session by systemd-oomd; shipped as a systemd service — **CLOSED 2026-12-04, all five items verified.** Verdict: the service holds. Under ~16 min of three-session MiniMax load the unit hit its own `MemoryMax=28G` and was cgroup-OOM-killed (`CONSTRAINT_MEMCG`, `oom_memcg=/system.slice/vaayu.service`, `status=9/KILL`, anon 16.75 GiB + pinned shmem 10.12 GiB = 26.95 GiB of 28 GiB), **`systemd-oomd` killed nothing, no `user.slice` process died, and `Restart=always` was serving again 12 s later.** The remaining over-commit is `SVC-REGRESSION` Bug 2's, not this row's. Full text moves to `todo-backlog.md`
 
 **Update 2026-11-01:** the service IS installed and running (`/etc/systemd/system/vaayu.service`,

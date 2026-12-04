@@ -1300,6 +1300,20 @@ def keepawake_for(model):
     return ctx() if ctx is not None else contextlib.nullcontext()
 
 
+@contextlib.contextmanager
+def cancel_poll_installed(model, cancel_check):
+    """Hold `cancel_check` on `model._cancel_check` for the block, and clear it on
+    the way out -- including a raise -- so no poll leaks into a later call.
+
+    `forward` reads it (PREFILL-CANCEL); a None poll leaves that path untouched.
+    """
+    model._cancel_check = cancel_check
+    try:
+        yield
+    finally:
+        model._cancel_check = None
+
+
 def choose_speculative_target(model, temperature, kwargs):
     """The generate callable this ONE request should run on.
 
@@ -1845,6 +1859,19 @@ def cache_config_if_non_uniform(config):
     if window is not None or (types and types != {"full_attention"}):
         return config
     return None
+
+
+class PrefillCancelled(BaseException):
+    """A cancel was observed between two layers of a multi-position forward.
+
+    A BaseException on purpose: it cannot be swallowed by an incidental
+    `except Exception` that would let the prefill run on -- the same reason
+    `asyncio.CancelledError` is one. It is not free on the scheduler path:
+    `_run_serial` reports it to the job and then re-raises it (it only swallows a
+    plain `Exception`), so `_dispatch_loop` also sends each member a
+    `dispatch_error` plus a sentinel and logs a WARNING. Client-harmless (a job's
+    contract is stop at the first sentinel) and the dispatcher keeps running.
+    """
 
 
 class FP8DynamicCache(DynamicCache):
@@ -6774,11 +6801,28 @@ class VaayuBaseModel(GenerationMixin):
             # device and not yet taken off it -- (layer, moved_layers), or None.
             # A request that dies mid-layer must hand it back (see the except below).
             _held = None
+            # Cancel poll, gated ONCE here: it is the callable only when one is set
+            # AND this forward presents more than one query position, else None. A
+            # decode token (one position) therefore pays one pointer comparison per
+            # layer and no call. The `1` is the definition of a decode step, not a
+            # model constant. The poll is a plain callable returning a bool.
+            _cancel_poll = getattr(self, "_cancel_check", None)
+            if int(_seq_total) <= 1:
+                _cancel_poll = None
             try:
                 for i, (layer_name, layer) in tqdm(enumerate(zip(self.layer_names, self.layers)),
                                                    desc=f'running layers({self.running_device})',
                                                    total=len(self.layers),
                                                    disable=(self._token_count > 0)):
+
+                    # Loop top is the cleanest abort point: `_held` is still None
+                    # (assigned further down), so no weights of this layer are on the
+                    # device and no chunk of this layer has written KV. No clock is
+                    # read, nothing is counted or allocated on this hot path.
+                    if _cancel_poll is not None and _cancel_poll():
+                        raise PrefillCancelled(
+                            f"prefill cancelled before layer {layer_name} "
+                            f"({int(_seq_total)} positions)")
 
                     _lt_file_bytes = 0
                     _lt_cache_hit = False
@@ -7293,10 +7337,14 @@ class VaayuBaseModel(GenerationMixin):
             self._keepawake_obj = ka
         return ka
 
-    def generate(self, *args, session_id=None, **kwargs):
+    def generate(self, *args, session_id=None, cancel_check=None, **kwargs):
         # Row 27: hold the CPU package out of deep idle for the whole
         # generation, prefill included -- prefill is read-heavy too.
-        with keepawake_for(self):
+        # The poll stays installed for the whole call: the decode forwards the
+        # server builds present one position, which forward's gate already
+        # excludes. (A library caller passing both `assistant_model` and
+        # `cancel_check` can get multi-position verify forwards, which poll.)
+        with keepawake_for(self), cancel_poll_installed(self, cancel_check):
             self._batch_decode_active = False
             self._batch_n = 1
 
@@ -7554,6 +7602,7 @@ class VaayuBaseModel(GenerationMixin):
         temperature: float = 0.0,
         session_id=None,
         stopping_criteria=None,
+        cancel_check=None,
         **kwargs,
     ) -> torch.LongTensor:
         """
@@ -7720,12 +7769,18 @@ class VaayuBaseModel(GenerationMixin):
                 prefill_ids = input_ids[:, kv.get_seq_length():] if kv is not None else input_ids
 
                 # Step 1: Prefill — forward() auto-chunks if prefill_chunk_size > 0
-                prefill_out = self.forward(
-                    input_ids=prefill_ids,
-                    past_key_values=kv,
-                    use_cache=True,
-                    return_dict=True,
-                )
+                # The cancel poll covers THIS forward only. The verify forwards below
+                # present k+1 positions, so they would pass forward's one-position
+                # gate: every drafting step would pay a poll per layer, and a cancel
+                # would raise out of the loop instead of taking the cooperative
+                # stopping_criteria stop it already has.
+                with cancel_poll_installed(self, cancel_check):
+                    prefill_out = self.forward(
+                        input_ids=prefill_ids,
+                        past_key_values=kv,
+                        use_cache=True,
+                        return_dict=True,
+                    )
                 past_key_values = prefill_out.past_key_values
                 # Seed the first new token from prefill logits
                 first_token = prefill_out.logits[:, -1].argmax(dim=-1, keepdim=True)
