@@ -538,7 +538,7 @@ not "no rows"; check each pid's `cmd` before calling it a failure.
 - [x] **The pump cannot die on a logging error — FIXED 2026-12-04** (`b1a85fc`): `pump()`'s `_emit` calls are wrapped, counted and reported once through the console fd. This closed **both** `[bug]`s this row carried — `_session_write`'s narrow `except` and the recovery `print` on the pump thread — at the CLASS level rather than one instance at a time: no exception out of `_emit` can kill the pump, so none can hang every writer on fd 1/2. What survives of the first one is the SESSION sink's own two missing fixes, re-filed as a `[bug]` above (lost lines now, not a hang).
 - [x] **Seventeen review minors parked** (was thirteen; the whole-branch review's M6–M9 were added 2026-12-04, and its M5 was confirmed as the already-parked #2; cosmetic, test-coverage, N>1-only — nothing that can cost a user a silent failure, which is why the ones that can are `[bug]` items above), each with its own re-open condition, in `todo-backlog.md`'s "PARKED — D3 instrument minors (2026-12-03)". Two more were resolved in flight and need no row: the per-check cost comment (fixed in the sink's fix round) and `note_token`'s stale "fire window gap..1.25 gap" docstring (now correctly `0.75 x gap .. gap`, re-read at `stallwatch.py:279`).
 
-## [bug] PREFILL-IGNORES-CANCEL — a cancel raised during PREFILL is invisible until the prefill step ENDS, so `systemctl stop` takes one whole prefill and can blow past `TimeoutStopSec=120` into a SIGKILL. **FOUND 2026-12-04 by D3 Step 4; MEASURED + CONFIRMED IN CODE; NOT FIXED. This is the mechanism `[bug] SIGNAL-STOP-IGNORED` was opened for.**
+## [~] [bug] PREFILL-IGNORES-CANCEL — a cancel raised during PREFILL is invisible until the prefill step ENDS, so `systemctl stop` takes one whole prefill and can blow past `TimeoutStopSec=120` into a SIGKILL. **FOUND 2026-12-04 by D3 Step 4; MEASURED + CONFIRMED IN CODE; NOT FIXED. This is the mechanism `[bug] SIGNAL-STOP-IGNORED` was opened for.**
 
 **MEASURED** (`logs/run-2026-12-04T09-04-48Z`, results `docs/2026-12-04-sustained-run-RESULTS.md`): SIGINT
 landed ~37.8 s into a **76.6 s** prefill step (`compute=67.8s expert_disk=8.8s io_wait=0.0s`, 13,064 tokens,
@@ -562,6 +562,38 @@ it, because it sizes the work: **`_chunked_prefill` (`vaayu_base.py:6088-6097`) 
 cancel handle and no `**kwargs`, so the fix needs PLUMBING, not a one-line check.** Its only real caller is
 `vaayu_base.py:6472`; every other mention of the name is a comment or a replay — and one of those replays,
 `vram_plan.py:288`, re-runs this loop's shape to plan VRAM, so it must be read if the loop changes.
+
+**IN PROGRESS 2026-12-04. DESIGN APPROVED-PENDING: `docs/2026-12-04-PREFILL-CANCEL-DESIGN.md`
+(uncommitted, per CLAUDE.md §7 — this row stays the durable copy). TWO PREMISES IN THE
+PARAGRAPHS BELOW ARE WRONG AND THE DESIGN CORRECTS THEM, both verified against `main`
+`2976229`:**
+**(1) `vaayu_base.py:6150` IS NOT THE LOOP THAT RAN.** `_chunked_prefill` has TWO branches, and
+MiniMax (`is_moe` + `flash_attention_2`) took the **chunk-major one at `:6114-6143`**, where the
+26 chunks are batch elements of ONE `self.forward()` call. Positive evidence:
+`logs/run-2026-12-04T09-04-48Z/server.log` holds the `Chunked prefill: … 26 chunks` line and
+**ZERO** `[Vaayu] Chunk [a:b] done` lines, which only the legacy loop prints (`:6179`). A check at
+`:6150` would not have fired on the measured 76.6 s prefill at all. The fix therefore goes at the
+**layer loop, `vaayu_base.py:6778`** — the one point both branches pass, which also covers an
+UNCHUNKED long prefill (`prefill_chunk_size = 0`) and makes `n_chunks == 1` moot (the check is per
+LAYER, so granularity never depends on the chunk count). Granularity: 76.6 s / 62 layers ≈ **1.24 s**,
+159.6 s / 62 ≈ **2.6 s**.
+**(2) `cancel_detected_at_s` MEASURES CANCEL ISSUE, NOT DETECTION.** `note_cancel`
+(`wire.py:218`) is called from `CancelToken.cancel` (`engine.py:104`) BEFORE `_event.set()`, and
+`wire.py:65`'s own comment says "Seconds from arrival to the FIRST note_cancel". So **38.798 = SIGINT
+arrived 38.8 s after that request arrived**, and the number WILL NOT MOVE when the fix lands. The
+sentence below reading it as a detection time is wrong. New field **`cancel_honoured_at_s`** (arrival
+-> the generation worker actually exited after a cancel, same basis) carries the real quantity;
+PASS is now **whole stop in single-digit seconds** (vs **41 s**) plus
+**`cancel_honoured_at_s − cancel_detected_at_s` ≤ ~3 s**, never `cancel_detected_at_s` alone.
+**Chosen shape: B + P1** — raise `PrefillCancelled(BaseException)` at the top of the layer loop,
+gated on a multi-query forward (`_seq_total > 1`, so decode pays one pointer compare per layer and
+decode graphs are untouched); the poll is plumbed as an explicit `cancel_check=` parameter on
+`generate` (`:7296`) and `speculative_generate` (`:7549`), stored on `self._cancel_check` under
+try/finally, installed by `engine.py:719-723` beside the stopping criteria. The abort machinery
+ALREADY EXISTS and is not being rebuilt: `:7053-7069` releases the held layer, `:7070-7097` returns
+staged slabs, `:7359-7365` restores the popped prefix entry, `_persist_and_store` (`:7368`) runs only
+on success, and `restore_on_abort` already crops or refuses a ragged cache (I4). `vram_plan.py:288`
+replays chunk token counts and capacity growth only, NOT control flow, so it is unaffected.
 
 **INDICATED FIX (not built, not designed):** consult the cancel token between prefill chunks in that loop, so a
 cancel is honoured within one chunk (**~2.9 s** measured: 76.6 s over 26 chunks) instead of one whole prefill
