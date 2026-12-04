@@ -7,7 +7,7 @@ import pytest
 import torch
 
 import vaayu.vaayu_base as vb
-from tests.test_s33_host_edits import make, run
+from tests.test_s33_host_edits import _Cache, make, run
 
 
 class _Poll:
@@ -78,15 +78,38 @@ def test_no_cancel_check_leaves_the_forward_bit_identical():
     assert [len(d.calls) for d in absent.dec] == [len(d.calls) for d in explicit.dec] == [1, 1, 1]
 
 
-def test_the_dying_forward_hands_back_what_it_held():
+def test_a_cancel_on_a_chunk_major_prefill_is_honoured():
+    # The shape the measured 76.6 s MiniMax prefill ran: `input_ids` is a LIST of
+    # 1-D chunk tensors and `_seq_total` comes from `_chunk_major_lens`, set as
+    # `_chunked_prefill` sets them. NOTE: a list with `_chunk_major_lens` None
+    # falls to `_seq_total`'s `else 0` branch and silently disables the poll; that
+    # is not production-reachable (`_chunked_prefill` sets the lens before it calls
+    # `forward`, and the batched paths pass tensors), so no code handles it.
     m = make(n_dec=3)
+    chunks = [torch.zeros(4, dtype=torch.long), torch.zeros(3, dtype=torch.long)]
+    m._chunk_major_lens = [int(c.shape[0]) for c in chunks]
+    m._chunk_major_n = len(chunks)
+    m._cancel_check = _Poll(true_at=3)
+    with pytest.raises(vb.PrefillCancelled) as err:
+        vb.VaayuBaseModel.forward(
+            m, input_ids=chunks, past_key_values=_Cache(0), use_cache=True,
+            return_dict=True)
+    assert len(m.dec[0].calls) == len(chunks)   # layers.0 ran once per chunk element
+    assert m.dec[1].calls == [] and m.dec[2].calls == []
+    assert "layers.1" in str(err.value)
+    assert "7 positions" in str(err.value)
+
+
+def test_the_dying_forward_hands_back_what_it_held():
+    m = make(n_dec=3, pinned=[])         # nothing pinned: every layer is streamed, so `_held` can be set
     m._cancel_check = _Poll(true_at=3)
     seen = []
     m._release_failed_forward = lambda held, batch, exc=None: seen.append((held, exc))
     with pytest.raises(vb.PrefillCancelled) as err:
         run(m, new=7)
     assert len(seen) == 1
-    assert seen[0][0] is None            # loop top: nothing streamed is on the device
+    assert seen[0][0] is None            # the abort point holds nothing, though layers.0 streamed one before it
+    assert len(m.dec[0].calls) == 1 and m.dec[1].calls == []   # streamed layers did run before the cancel
     assert seen[0][1] is err.value       # the original exception, unchanged
 
 
@@ -122,4 +145,4 @@ def test_a_cancelled_forward_wrote_kv_only_for_the_layers_that_ran(geometry):
             past_key_values=cache, use_cache=True)
     assert [d.calls for d in m.dec] == [1, 1, 0]
     assert cache._seq_len[0] == 7 and cache._seq_len[1] == 7
-    assert len(cache._seq_len) < 3 or cache._seq_len[2] == 0
+    assert len(cache._seq_len) == 2      # no slot was ever allocated for the layer that never ran

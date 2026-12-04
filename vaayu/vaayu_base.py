@@ -1850,10 +1850,13 @@ def cache_config_if_non_uniform(config):
 class PrefillCancelled(BaseException):
     """A cancel was observed between two layers of a multi-position forward.
 
-    A BaseException on purpose: every handler between the layer loop and the
-    server bridge catches BaseException, so this costs nothing on that path, and
-    it cannot be swallowed by an incidental `except Exception` that would let the
-    prefill run on -- the same reason `asyncio.CancelledError` is one.
+    A BaseException on purpose: it cannot be swallowed by an incidental
+    `except Exception` that would let the prefill run on -- the same reason
+    `asyncio.CancelledError` is one. It is not free on the scheduler path:
+    `_run_serial` reports it to the job and then re-raises it (it only swallows a
+    plain `Exception`), so `_dispatch_loop` also sends each member a
+    `dispatch_error` plus a sentinel and logs a WARNING. Client-harmless (a job's
+    contract is stop at the first sentinel) and the dispatcher keeps running.
     """
 
 
