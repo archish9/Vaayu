@@ -229,6 +229,29 @@ see, a `finish` the client is obliged to read, or both, decided with Rudra since
 does with an SSE error frame (`cached_tokens` was already measured as zero-parse there), and whether
 Rudra reads `finish`. No code until that is known.
 
+**NEXT SESSION'S GATHER IS DONE (2026-12-07) — START FROM THE ENUMERATION, DO NOT RE-DERIVE IT.**
+`docs/2026-12-07-MIDSTREAM-ERROR-INPUTS.md` carries it in full; the durable summary, read at `c44239c`:
+the response starts at `app.py:1417-1431` (queue comment, warning line, role chunk) before the engine is
+ever awaited, so **everything after `:1431` is post-header**, and the raises land in FOUR places —
+**(A)** a plain `Exception` inside the try (`except Exception`, `app.py:1593`) → error frame + `[DONE]`,
+HTTP 200; this is the row's own measured instance, and a frame-parsing client DOES raise (measured above),
+so the gap here is status-only clients; **(B)** a `BaseException` inside the try (`:1601`) →
+`GeneratorExit`/`CancelledError` re-raised with the socket already gone, `PrefillCancelled` answered with a
+frame since `4c271bc`; **(C) the TAIL, `app.py:1665-1720`, is OUTSIDE the try** — the leftover-content
+chunks, the tool-call chunk, the `Usage` construction and the final `finish_reason` chunk have NO `except`
+above them, so a raise there is a bare transport close with no frame, after the `finally` has already
+written the row; UNMEASURED, and this row never mentioned it; **(D)** the sentinel with no `final` (loop
+exit `:1480`, tail `:1712-1716`) → `finish_reason` falls back to **`"length"`** plus `[DONE]`, the only
+genuinely SILENT shape. The loop has exactly two exits (`:1480`, `:1505`) and both error kinds
+`raise payload` (`:1501`, `:1504`), and `EngineHandle.stream` raises before its `("final", ...)` on every
+error path — **so the hypothesis to test FIRST is that (D) is unreachable with a listening client (only a
+`_form`-dropped job gets there) and (C) is the only post-header shape that reaches a reader with no error
+signal at all.** If that holds this row is a small fix (wrap or move the tail) plus a documented caveat,
+not the redesign it anticipated; if it does not, the counter-example is the row's real subject. Floor to
+beat: **4662 / 94 / 0**, collect-only **4756**. Tests: `tests/test_server_app.py` + `tests/test_cancellation.py`
+(38 at `c44239c`). §8 prediction, to be stated from the code: no knob, reachable at N=1 on the streaming
+route, the server's only mode.
+
 **2026-12-07, ONE OF THE THREE IS NOW MEASURED, not reasoned: `langchain_openai` 1.4.2 (and the bare openai
 SDK 2.53.0 under it) DOES surface a mid-stream SSE `error` frame — as `openai.APIError`, carrying Vaayu's own
 message.** Measured against a real uvicorn-served stream while closing `PREFILL-CANCEL-SERVES-500`
@@ -486,15 +509,22 @@ surviving both SIGINT and SIGTERM, **never reproduced** under D3's instrument, s
 PREFILL-IGNORES-CANCEL run proved the N=1 path only — one request was ever in flight. If a future stop hangs
 with no long prefill in flight, this row is still the right place for it.
 
-**NEXT SESSION: DECIDE THIS ROW, DO NOT RE-INVESTIGATE IT.** The user asked (2026-12-04) for this and
-`[bug] PREFILL-CANCEL-SERVES-500` to be handled in a fresh session; **that one is CLOSED, FIXED, 2026-12-07
-(`4c271bc`) — this row is the half still owing a decision, and it is a DECISION, not a build.** The honest options are exactly two:
-**close it** as explained-by-PREFILL-IGNORES-CANCEL, or **keep it open with a concrete trigger** (e.g.
-"re-open on any stop over 10 s with no long prefill in flight"). Both are defensible; picking one and writing
-it down IS the work. What must not happen is a third session re-reading the same non-reproduction. If it
-closes, §6 moves its full text to `todo-backlog.md` — and the D3 archive heading at `todo-backlog.md:23`
-says "the row itself STAYS OPEN in `todo.md`", so that sentence needs correcting in the same edit.
-**Inputs:** `docs/2026-12-05-TWO-CANCEL-ROWS-INPUTS.md`.
+**DECIDED 2026-12-07 BY THE USER — THE INVESTIGATION IS CLOSED, THE ROW IS A TRIPWIRE. DO NOT
+RE-INVESTIGATE IT, AND DO NOT RE-OPEN THE NON-REPRODUCTION.** The question put to the user was: close it as
+explained-by-PREFILL-IGNORES-CANCEL, or keep it open with a concrete trigger. They chose **KEEP OPEN WITH A
+TRIGGER**, and the trigger is: **re-open on any stop that takes over 10 s with NO long prefill in flight.**
+Nothing else re-opens it. Rationale, in one line each: (1) the symptom — a server surviving SIGINT and
+SIGTERM — never reproduced under D3's instrument, so nothing proves a hang was ever the cause rather than
+the long prefill; (2) the 2026-12-04 proof covered **N=1 only** (one request was ever in flight, because
+`docs/load3.py` is single-threaded across its three sessions), so a stop with several requests queued is
+untested. The instrument that would catch it is already live at the shipped defaults (`stalls.log`, one
+`armed` line per request, zero dumps across 18 real requests), and the ruled fix for the day a dump names an
+io_uring frame — a `vaayu_rust` completion watchdog — stays UNSPENT.
+**Because the row stays open, the D3 archive heading in `todo-backlog.md` ("the row itself STAYS OPEN in
+`todo.md`") is CORRECT and needs no edit** — that correction was only owed if the row closed.
+**What a future session does here: nothing, unless the trigger fires.** If it does, the evidence to collect
+is named in the D3 design doc's §5b and in this row above.
+**Inputs:** `docs/2026-12-05-TWO-CANCEL-ROWS-INPUTS.md` (its Row A; Row B is closed).
 Second arm, 15:36:33 IST, pressure rebuilt to `memory.current` **23.79 GiB = 84.9 % of the 28 GiB cap**
 (systemd: `25.3G memory peak`) with a 13,064-token prefill IN FLIGHT (`arrivals.jsonl` 219 vs
 `requests.jsonl` 218). **SIGINT IS HONOURED: `Stopping` 15:36:33 -> `Deactivated successfully` 15:37:14 =
