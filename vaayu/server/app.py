@@ -1596,9 +1596,15 @@ async def _sse(engine, req, model_name, warning, cancel=None, session_id=None,
             # `shutdown` is the reason that reaches a client still reading.
             # TRADE-OFF, accepted deliberately (user's call, 2026-12-07): a
             # client that ignores an `error` frame now sees a clean, empty 200
-            # where it used to see a broken transfer. `finish: cancelled` on
-            # the engine's row is the other half of the answer, and the open
-            # `MIDSTREAM-ERROR-SERVES-HTTP-200` row owns the general case.
+            # where it used to see a broken transfer. MEASURED against the
+            # client Vaayu actually serves, and it does not ignore the frame:
+            # openai 2.53.0 and langchain-openai 1.4.2 both raise
+            # `openai.APIError` carrying this message -- where the old
+            # transport close reached them as `httpx.RemoteProtocolError`,
+            # outside the openai exception hierarchy entirely. `finish:
+            # cancelled` on the engine's row is the other half of the answer,
+            # and the open `MIDSTREAM-ERROR-SERVES-HTTP-200` row owns the
+            # general case.
             owed = (None, None, "cancelled")
             _, kind, message = _prefill_cancel_status(meter)
             ev = _message_event(message, kind)
