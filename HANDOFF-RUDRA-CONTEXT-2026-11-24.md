@@ -2154,3 +2154,48 @@ session, say so and that run happens next.
 **Evidence:** `logs/run-2026-12-07T05-53-38Z/` (`server.log`, `requests.jsonl`),
 `docs/2026-12-07-D8-C-ratchet-remeasure-RESULTS.md`, and the `todo.md` verdict line, which carries every
 number above.
+
+---
+
+## 24. A shutdown mid-request no longer looks like a server fault (2026-12-07). One thing is Rudra's to change, and it is one line.
+
+**What shipped (`4c271bc`, `f17a281`).** A prefill cancelled because Vaayu was told to stop used to escape as
+a `BaseException`, which starlette's error middleware does not catch, so uvicorn served **HTTP 500 with its
+own plain-text body** on `stream: false` and **cut the transport mid-stream** on `stream: true`, logging a
+crash traceback per in-flight request. Measured, not inferred. Now:
+
+| | before | after |
+|---|---|---|
+| `stream: false` | `500 Internal Server Error`, `text/plain`, no reason | **`503`** + `Retry-After: 5`, `{"error":{"message":"the server is shutting down (503); this request was cancelled during prefill, before any output","type":"server_shutting_down"}}` |
+| `stream: true` | 200, truncated stream, closed socket, no `[DONE]` | 200, one `error` frame with the same message and type, then `data: [DONE]` |
+| a client that had already left | the same 500 | **`499`** / `client_closed_request` (nobody is reading it; it is for the logs) |
+| `server.log` | one `ERROR: Exception in ASGI application` + traceback per request | none; the dispatcher's own WARNING still names the layer the prefill stopped at |
+
+**Measured against Rudra's own code, not against a guess.** With `RudraAnvil/.venv` (openai 2.53.0,
+langchain-openai 1.4.2) and `rudra/llm/retry.py`'s own `is_transient`:
+
+- `stream: false` -> `openai.InternalServerError`, `status_of` **503**, `retry_after_of` **5.0**,
+  `IS_TRANSIENT True`. Retried, and now with a server-directed wait instead of a bare 500.
+- `stream: true` -> `openai.APIError`, `status_of` **503**, `IS_TRANSIENT True`.
+
+**That second line took a second Vaayu commit, and this is the part Rudra should know.** `openai` raises a
+stream `error` frame as a **bare `openai.APIError`**: no `status_code`, and the body's `code` is coerced to a
+string, so `status_of`'s attribute pass skips it. With the first commit's wording the classifier fell through
+to the class-name hints, `"apierror"` is not among them, and a mid-stream shutdown came out
+**`IS_TRANSIENT False`** — i.e. Vaayu's cleaner stream would have ENDED a run that the old truncated stream
+survived (`"remoteprotocol"` is a hint, added on your side for exactly that drop). Vaayu fixed it by putting
+the status **inside the message text**, which is the only place an SSE frame can carry one, and `status_of`'s
+args scan finds it.
+
+**The ask, optional but durable: add `"apierror"` to `_TRANSIENT_NAME_HINTS`** (`rudra/llm/retry.py`). A bare
+`openai.APIError` with no status IS a mid-stream server drop, which is already the case that set holds
+`"remoteprotocol"` and `"readerror"` for. Vaayu's prose is a working contract today and is pinned by a test,
+but no client should have to read digits out of a sentence. Nothing breaks if you skip it.
+
+**Also measured while gathering this, and it answers an open Vaayu question:** `finish_reason` is read
+**nowhere** in Rudra's `src/` (`main` `cba6fff`; the only hits are `self._telemetry.finish(...)` and one
+`response_metadata` read for `model_name`). So Vaayu will not answer an abnormal end with a `finish` field
+and expect this client to see it — a status, or an error frame, or both.
+
+**Evidence:** `docs/2026-12-07-PREFILL-CANCEL-SERVES-500-RESULTS.md`, the `todo.md` verdict line, and
+`documentation/server.md` §6.7.

@@ -361,7 +361,9 @@ the server says so rather than reporting a fault of its own: `stream: false` get
 with `Retry-After` and `"type": "server_shutting_down"`** — retry it. `stream: true` cannot
 be given a status (the headers are already sent), so it gets a final error event carrying
 the same message, then `data: [DONE]`. The openai and langchain-openai clients raise on
-both. A request whose own client had already gone away gets `499` instead; nothing is
+both. **The message repeats the status in its text** — an SSE error event has no status of
+its own, and a client that classifies one (to decide whether to retry) has only the text to
+read. A request whose own client had already gone away gets `499` instead; nothing is
 listening on that socket by then.
 
 ## 7. Making it faster
