@@ -280,9 +280,19 @@ to the expert cache. It is **refused on MiniMax today**:
 
 ```
 [Vaayu-VRAM] elastic expert tier OFF: decode graphs are installed, and their memory pool
-             is not something this tier may return to the driver. 5.27 GiB of the reserve
+             is not something this tier may return to the driver. 5.06 GiB of the reserve
              stays unlent.
 ```
+
+**CORRECTED 2026-12-07.** This block said **5.27 GiB**, which no Vaayu boot has ever
+printed: `grep -rh "GiB of the reserve stays unlent" logs/` returns exactly two values,
+**5.06 GiB** (58 lines, `MAX_SEQ_LEN=32768`, reserve 8.56 GiB - the 3.50 GiB
+`_VRAM_RESERVE_FLOOR_BYTES`) and **1.19 GiB** (15 lines, `MAX_SEQ_LEN=16384`, reserve
+4.69 GiB). The boot this section was written from, `logs/run-2026-11-24T10-45-20Z`,
+printed 5.06. 5.27 is **gpt-oss-20b's** lendable figure (its S35 reserve 8.77 GiB - 3.50),
+so the number was carried across models, not measured here. The lendable figure is
+`plan.reserve_bytes - 3.50 GiB` and therefore moves with `MAX_SEQ_LEN`; quote it with the
+context it was taken at.
 
 On the one model where it does run it was worth a lot (decode 56.7 -> 39.6 ms/token at 2 k
 context, -24 % over an 8-turn session). **Unmeasured on MiniMax**, and it needs either the
