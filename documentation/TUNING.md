@@ -48,6 +48,9 @@ Use `9`; lower values fail the quality check and warn. Some architectures cannot
 (linear-attention layers, a cache allocated up front, windowed attention); on those it is
 ignored and the load log prints `prefix_compress ignored on this model`.
 
+A restore is admitted against VRAM before the packed entry is rebuilt, so a hit that does not fit
+falls back to a full prefill without having paid for the rebuild. There is no new setting for this.
+
 ## 3. `ENABLE_KV_PERSIST`
 
 **Default `False`.** Writes the cache to disk (`~/.cache/vaayu/kv`, or `KV_PERSIST_DIR`)
