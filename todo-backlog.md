@@ -22,6 +22,48 @@ it to `todo.md`.
 
 ## ARCHIVE — rows closed 2026-12-07 (moved from `todo.md`)
 
+### PREFILL-CANCEL-SERVES-500 — full pre-close text (closed FIXED 2026-12-07, commit `4c271bc`; the one-line verdict with every number is in `todo.md`, and the measurement is `docs/2026-12-07-PREFILL-CANCEL-SERVES-500-RESULTS.md`). **Kept VERBATIM, including one line now known to be wrong:** the chain below puts the non-streaming `raise` at `app.py:1144`; at `21e4397` the bare `raise` was at **1142** and the propagation ORIGINATED at `raise error`, `app.py:1097`. Every other link in the chain re-verified and HELD.
+
+## [bug] PREFILL-CANCEL-SERVES-500 — a prefill cancelled by shutdown escapes as a `BaseException`, so uvicorn logs a stack trace and, on the NON-STREAMING route, replies **HTTP 500**. A shutdown is not a server error. **Found 2026-12-04 verifying PREFILL-IGNORES-CANCEL's on-device run; filed, not fixed. NOT a defect in that fix** — it is the pre-existing propagation contract meeting a new exception type that now actually fires
+
+**THE CHAIN, each link READ at `726c74b` (re-verify; these drift):** `PrefillCancelled(BaseException)`
+(`vaayu/vaayu_base.py:1864` — BaseException **deliberately**, so an incidental `except Exception` cannot swallow
+it and let the prefill run on; its docstring argues this, so do not simply demote it) -> both routes re-raise it
+(`vaayu/server/app.py:1126` non-streaming, `:1530` streaming; `engine_owns_the_row` is already True so no second
+row is written) -> `starlette.middleware.errors.ServerErrorMiddleware.__call__` catches `except Exception`, so a
+BaseException walks past it (**starlette 1.6.0**, installed source read) ->
+`uvicorn.protocols.http.httptools_impl.RequestResponseCycle.run_asgi` catches `except BaseException`, logs
+`"Exception in ASGI application"` with `exc_info`, then `send_500_response()` **if the response has not started**,
+else `transport.close()` (**uvicorn 0.52.3**, installed source read).
+
+**SO THE BEHAVIOUR SPLITS BY ROUTE, AND ONLY ONE HALF HAS BEEN SEEN.** Streaming: the SSE prefill heartbeat has
+already started the response, so uvicorn closes the transport — **this is the half the on-device run covered**
+(`logs/run-2026-12-04T16-33-35Z/server.log:350`, one `ERROR: Exception in ASGI application`), noisy but clean.
+Non-streaming: nothing has been sent, `response_started` is False, so **the client gets HTTP 500 —
+NOT MEASURED, inferred from the two sources above. Confirming it is step 1.** (`wire.heartbeats` is null on
+non-streaming rows, so no earlier write starts the response.) **Matters for Rudra specifically:** it runs
+`stream: false` with uncapped waits, the exact shape that collects the 500.
+
+**DO NOT CONFLATE** with `[bug] MIDSTREAM-ERROR-SERVES-HTTP-200` above — same family (wrong status on an abnormal
+end), opposite direction. Read it first; one design may answer both.
+
+**OPEN DESIGN QUESTION:** the reasons that reach a running prefill (`shutdown`, `stream_closed`,
+`client_disconnected` at `app.py:215`) all mean **nobody is listening**, which is why propagating is currently
+acceptable. So the question is what the LOG should say and what status a socket nobody reads should get.
+Unpriced candidates: (a) catch at the two route boundaries and return a deliberate status (503 for shutdown,
+499 is the nginx convention for a client that left); (b) keep propagating but convert to `asyncio.CancelledError`
+so the log matches the rest of the shutdown path — note uvicorn catches BaseException either way, so this changes
+the traceback's TEXT, not whether one is logged; (c) leave it, document it. **(c) is legitimate and must be
+argued against, not assumed away.**
+
+**INVARIANT TO KEEP:** `arrivals.jsonl` count == `requests.jsonl` count, and exactly one `cancelled` row — that
+is what the PREFILL-IGNORES-CANCEL run proved (2 = 2). Do not create a second row or lose the first.
+**§8:** likely NO knob (a status code is not a tunable); reachable at N=1 on both routes — state it, do not
+assume it. Tests: `tests/test_cancellation.py` (27 at `726c74b`), `tests/test_server_app.py` for status codes.
+Suite floor **4651 passed, 94 skipped, 0 failed**, collect-only 4745.
+**Inputs:** `docs/2026-12-05-TWO-CANCEL-ROWS-INPUTS.md`.
+
+
 ### ELASTIC-TIER-MINIMAX — full pre-close text (closed REFUTED 2026-12-07; the one-line verdict with every number is in `todo.md`, and the measurement is `docs/2026-12-07-D8-C-ratchet-remeasure-RESULTS.md`)
 
 ## [~] ELASTIC-TIER-MINIMAX — can `elastic_tier.py` run on MiniMax at all? INVESTIGATION, real chance of refutation
