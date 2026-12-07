@@ -36,7 +36,7 @@ source on both sides. `subagents/build.py` and `loop/engine.py` line numbers in 
 | **D7** | verify the raised ceiling on a real Rudra run — **MEASURE ONLY, no engine code** | `2026-11-25-D7-verify-ceiling-design.md` | `[~] RUDRA-CTX-COMPACTION` 3rd task | **BLOCKED until Rudra ships R1** |
 | **D8** | elastic expert tier on MiniMax — INVESTIGATION, real chance of refutation | `2026-11-25-D8-elastic-tier-minimax-design.md` (+ step C: `2026-12-07-D8-C-ratchet-remeasure-design.md`) | `[x] ELASTIC-TIER-MINIMAX` (closed, verdict below) | none; **DONE 2026-12-07 — REFUTED**: 0 `capped its budget` events over 27 uncapped requests, tier at planned throughout, hit rate 29 %. D2's re-base had already closed the ratchet. Handoff §17 answers the deferred Q8-4 |
 
-**WHERE THE THREAD IS, 2026-12-07: ALL EIGHT Vaayu-side features are now done or refuted except D7, which is BLOCKED on Rudra. D8 closed 2026-12-07 as REFUTED** (step C: one boot, no engine code, 0 admission caps over 27 uncapped requests with the tier at a 29 % hit rate — D2's per-request re-base had already killed the ratchet D8 existed to stop; `docs/2026-12-07-D8-C-ratchet-remeasure-RESULTS.md`). **So there is NO unblocked Vaayu feature left in this thread.** What remains, for the user to pick from: **D7** once Rudra ships R1 (verified still unshipped 2026-12-07 — Rudra `main` `cba6fff`, `"max_output_tokens": None` at `config/schema.py:344`, zero hits for `max_seq_len` or `safe_prefix_chain` in their `src/`); the OPEN `[bug]` rows below (`PREFIX-HIT-DECOMPRESS-BEFORE-GUARD`, `CACHED-TOKENS-ONE-LENGTH-OVERREPORT`, `SAFE-PREFIX-CHAIN-UNCOMPRESSED-OPTIMISTIC`, `SIGNAL-STOP-IGNORED`, `RUDRA-RUN-TELEMETRY`); `[~] SVC-REGRESSION` Bug 2 and `[~] SSE-PREFILL-HEARTBEAT`'s pending on-device acceptance; `[ ] PINNED-PARK-BYTES`; or D8's own stated LIMIT — a full-length-generation re-run (~70 min GPU) that would close the uncapped-ratchet question for long replies too. **`MIDSTREAM-ERROR-SERVES-HTTP-200` also closed 2026-12-07, FIXED: the tail after `_sse`'s `finally` now has its own `except Exception` bridge (it had none, and a raise there served a truncated transport, curl exit 18), and every 5xx error frame carries the status its non-streaming twin returns in the MESSAGE text — measured, the `server_busy` and `internal_error` frames read NON-transient to Rudra's classifier while the same exception on `stream: false` read 500/transient, so the streaming route was making a retryable failure fatal. Class D (the silent `finish_reason: "length"` shape) is unreachable with a listening client, established from all six sentinel sites.** **`PREFILL-CANCEL-SERVES-500` closed 2026-12-07, FIXED (`4c271bc`): a cancelled prefill now serves 503 `server_shutting_down` + `Retry-After` (or 499 when the client had already left) instead of HTTP 500, and the streaming route sends an error frame plus `[DONE]` instead of a cut transport.**
+**WHERE THE THREAD IS, 2026-12-07: ALL EIGHT Vaayu-side features are now done or refuted except D7, which is BLOCKED on Rudra. D8 closed 2026-12-07 as REFUTED** (step C: one boot, no engine code, 0 admission caps over 27 uncapped requests with the tier at a 29 % hit rate — D2's per-request re-base had already killed the ratchet D8 existed to stop; `docs/2026-12-07-D8-C-ratchet-remeasure-RESULTS.md`). **So there is NO unblocked Vaayu feature left in this thread.** **NEXT ROW, PICKED BY THE USER 2026-12-07: `[bug] PREFIX-HIT-DECOMPRESS-BEFORE-GUARD`** — its gather is DONE and lives in the row itself plus `docs/2026-12-07-PREFIX-HIT-DECOMPRESS-INPUTS.md`; three of the row's five pointers had drifted and are corrected there. What else remains, for later: **D7** once Rudra ships R1 (verified still unshipped 2026-12-07 — Rudra `main` `cba6fff`, `"max_output_tokens": None` at `config/schema.py:344`, zero hits for `max_seq_len` or `safe_prefix_chain` in their `src/`); the OPEN `[bug]` rows below (`PREFIX-HIT-DECOMPRESS-BEFORE-GUARD`, `CACHED-TOKENS-ONE-LENGTH-OVERREPORT`, `SAFE-PREFIX-CHAIN-UNCOMPRESSED-OPTIMISTIC`, `SIGNAL-STOP-IGNORED`, `RUDRA-RUN-TELEMETRY`); `[~] SVC-REGRESSION` Bug 2 and `[~] SSE-PREFILL-HEARTBEAT`'s pending on-device acceptance; `[ ] PINNED-PARK-BYTES`; or D8's own stated LIMIT — a full-length-generation re-run (~70 min GPU) that would close the uncapped-ratchet question for long replies too. **`MIDSTREAM-ERROR-SERVES-HTTP-200` also closed 2026-12-07, FIXED: the tail after `_sse`'s `finally` now has its own `except Exception` bridge (it had none, and a raise there served a truncated transport, curl exit 18), and every 5xx error frame carries the status its non-streaming twin returns in the MESSAGE text — measured, the `server_busy` and `internal_error` frames read NON-transient to Rudra's classifier while the same exception on `stream: false` read 500/transient, so the streaming route was making a retryable failure fatal. Class D (the silent `finish_reason: "length"` shape) is unreachable with a listening client, established from all six sentinel sites.** **`PREFILL-CANCEL-SERVES-500` closed 2026-12-07, FIXED (`4c271bc`): a cancelled prefill now serves 503 `server_shutting_down` + `Retry-After` (or 499 when the client had already left) instead of HTTP 500, and the streaming route sends an error frame plus `[DONE]` instead of a cut transport.**
 
 **PREVIOUS STATUS LINE, for the record — 2026-12-02 (updated 2026-12-03, twice): D1, D2, D4, D5 and D6 are CLOSED (D6 shipped on branch `d6-ttft-nonstreaming`). D3 was RUN on 2026-12-03 — its instrument shipped on branch `d3-signal-stop-instrument` (19 commits, **MERGED to `main` 2026-12-04 at the user's choice, fast-forward, branch deleted**) but the hang did not reproduce, so `[bug] SIGNAL-STOP-IGNORED` STAYS OPEN with its own re-open condition and its Step 4 held at the user's risk boundary. D7 is BLOCKED until Rudra ships R1, so the next Vaayu feature with no dependency is D8 (`ELASTIC-TIER-MINIMAX`, gates nothing); D7 follows once R1 lands.** **D6's inputs were pre-gathered on D5's close — `docs/2026-12-02-D6-ttft-nonstreaming-INPUTS.md`, summarized in the `[bug] RUDRA-RUN-TELEMETRY` row; read it before the build doc, which has drifted on every Vaayu-side line number.**
 
@@ -203,16 +203,65 @@ Docs-only plus comment-only edits to `vaayu/server/config.py`; no knob or plumbi
 ## [bug] PREFIX-HIT-DECOMPRESS-BEFORE-GUARD — with `PREFIX_COMPRESS=9` (this box's `config_local.py:98`; the shipped default is `None`, `config.py:240`) a prefix-HIT's KV is decompressed into VRAM BEFORE the restore guard runs, so the guard cannot prevent that allocation. **Found 2026-11-28 while writing up PREFIX-HIT-RESTORE-OOM's fix; filed, not fixed**
 
 `PrefixCacheStore.lookup(device=cuda)` rebuilds the entry's full bf16 KV on the GPU (`prefix_cache.py:146-163`
--> `kv_compress.py:224-242`) and only then does `_adopt_prefix_hit` call `_admit_prefix_restore`
-(`vaayu_base.py:6196`). The guard stops the larger tail-prefill peak, but the decompression's own allocation
-(the whole resident KV) is outside its reach: on a card with no room for it the request
-can still CUDA-OOM inside `lookup`, the exact shape the guard was built to remove. The on-device arm of
-PREFIX-HIT-RESTORE-OOM runs `PREFIX_COMPRESS=None`, so nothing has measured this path.
+-> `kv_compress.py:261-279`) and only then does `_adopt_prefix_hit` (`vaayu_base.py:7502`) call
+`_admit_prefix_restore` (defined `vaayu_base.py:6279`, called `:7533`). The guard stops the larger
+tail-prefill peak, but the decompression's own allocation (the whole resident KV) is outside its reach: on a
+card with no room for it the request can still CUDA-OOM inside `lookup`, the exact shape the guard was built
+to remove. The on-device arm of PREFIX-HIT-RESTORE-OOM runs `PREFIX_COMPRESS=None`, so nothing has measured
+this path.
 
 **Fix shape:** make the guard run before the decompression - either `lookup` takes an admit callback / the
 entry's decompressed byte count is available up front and checked first, or decompress to host and let the
 restore move it. **Re-open condition / priority:** do it before `PREFIX_COMPRESS=9` is relied on at contexts
 whose KV approaches driver-free VRAM; measure with `PREFIX_COMPRESS=9` on the same 13.9 k cell.
+
+**NEXT SESSION'S GATHER IS DONE (2026-12-07, at `30e73be`) — USER PICKED THIS ROW. START FROM THE
+ENUMERATION, VERIFY IT, DO NOT RE-DERIVE IT.** Detail: `docs/2026-12-07-PREFIX-HIT-DECOMPRESS-INPUTS.md`;
+the durable summary follows. **THE MECHANISM HOLDS AS READ** (the four pointers above are the CORRECTED
+ones: `config.py:384` not `:240` for the shipped `PREFIX_COMPRESS = None`, `kv_compress.py:261-279` not
+`:224-242` — that range is `compress_cache`, the OPPOSITE direction — and the guard is `6279`/`7533`, not
+`6196`; `prefix_cache.py:146-163` and `config_local.py:98` are exact). **THIS IS THE BOX'S DEFAULT PATH, not
+an exotic setting:** live `config_local.py` (md5 `caae6ccf7fd13745458e96b3e3909b79`, unchanged since D8
+recorded it) is MiniMax-M2.7 EXL3 / `flash_attention_2` / `MAX_SEQ_LEN=32768` / **`PREFIX_COMPRESS = 9`**, so
+every MiniMax prefix HIT here already decompresses before the guard. **THREE `lookup(device=)` CALL SITES,
+not one:** `vaayu_base.py:7384` (`generate`) and `:7732` (`speculative_generate`) both go through
+`_adopt_prefix_hit` and so through the guard — **both N=1, the server's only mode** — while `:8152`
+(`batched_generate`) calls neither and so **has NO guard at all** (its own comment at `:8162-8163` says it
+handles decline/crop/truncate its own way); that third one is N>1, i.e. **worth zero today**, and is a stated
+banked gap, not a blind fix. **THE HYPOTHESIS TO TEST FIRST, which may make this much smaller than the fix
+shape above:** `_admit_prefix_restore` computes its need from `predict_peak_vram(replace(shape, N=1),
+prompt_len)` (`:6311`) and takes `kv` ONLY to print `kv.resident_bytes()` in its log line (`:6320-6322`,
+already inside a `try/except` that falls back to `"unknown"`) — **so the guard needs nothing but
+`prompt_len`**, and `PrefixCacheStore.peek_match` (`prefix_cache.py:172`) yields the match length
+NON-DESTRUCTIVELY, which is the only other value the decline path uses
+(`record_declined_restore`, `:7542`). **So the guard may simply HOIST above the `lookup`** — `peek_match` ->
+guard -> `lookup` — which is strictly better than declining after the fact, because the entry is never
+popped and `restore_on_abort` has nothing to put back. Verify that, do NOT inherit it: specifically whether
+`predict_peak_vram`'s `KV(cap)` term bounds the decompression's output AND its per-layer transient
+(`_reconstruct_split` builds a working set and `.to(device)`s the packed tensors, `kv_compress.py:268-277`),
+and whether `FP8DynamicCache.update` over-allocates during the rebuild — `_cap_ceiling` is set only AFTER,
+at `:7552`. **THREE SECOND-ORDER FINDINGS, none of them previously in this row:** (1) **a decline on the
+compressed path costs a DECOMPRESS PLUS A RECOMPRESS** — the decline calls `restore_on_abort`
+(`prefix_cache.py:371`), which crops and calls `store()` (`:426`), and `store()` re-packs whenever
+`compress_bits` is set (`:200-208`), so today's decline does the exact work the guard exists to avoid, twice;
+a hoisted guard removes both; (2) between `restore_on_abort` and that re-pack the pool briefly holds an
+UNCOMPRESSED, GPU-resident entry — confirm nothing reads it in between; (3) `batched_generate`'s missing
+guard, above. **FOUR THINGS MEASUREMENT MUST SETTLE BEFORE ANY DESIGN:** (a) does a HIT at the 13.9 k cell
+with `PREFIX_COMPRESS=9` actually OOM? The row's "can still CUDA-OOM" is INFERRED — the sibling row's
+inferred claim DID reproduce, so neither outcome is the default; (b) what is the decompression's true peak —
+read driver-free around `lookup`, not around `_adopt_prefix_hit`; (c) does
+`predict_peak_vram(prompt_len)` already bound it (if yes the hoist suffices; if no the guard needs a second
+term and this is a bigger job); (d) if it does NOT reproduce at 13.9 k, say so and name the context that
+would — a guard whose decline never fires has no true positive, the trap repo memory
+`guard_already_bounded_by_caller` records. **Floor to beat: `4669 passed, 94 skipped, 0 failed` in 394.78 s,
+collect-only `4763`**, at `30e73be`, FOREGROUND. Gates: dense is REQUIRED (this is shared infra) —
+`DENSE_CKPT=/home/a/code/ai-ml/models/Llama-3.2-1B-Instruct`, 8 passed, ppl 11.90, **ABSOLUTE path**; plus
+`tests/test_prefix_hit_bitwise_gate.py`, which cannot cover the fused-EXL3 prefix-HIT path (that gate runs
+`enable_prefix_cache=False` — the coverage hole already recorded in this ledger). Likely test homes:
+`tests/test_prefix_cache.py`, `test_prefix_restore_decline.py`, `test_admission_tier_eviction.py`,
+`test_fp8_prefix_cache_moves.py`. **§8 prediction, to be stated from the code, not inherited:** no knob (an
+allocation ORDER is not a tunable, and `PREFIX_COMPRESS` already exists and is not what is wrong), reachable
+at N=1 on both `generate` and `speculative_generate`, `batched_generate` banked.
 
 ## [bug] CACHED-TOKENS-ONE-LENGTH-OVERREPORT — on a one-length cache the wire `cached_tokens` (and `requests.jsonl` `prefix_match_tokens`, and the `[Vaayu-Prefix] HIT ... prefill only N new positions` line) over-report the positions actually served by EXACTLY 1 whenever the new prompt is strictly longer than the stored entry. **Found 2026-12-02 by the D4 final whole-branch review; filed, not fixed (fixing needs an on-device run). PRE-EXISTING, not introduced by D4: the counter and the log line carried the +1 before D4, which inherited it onto the wire.**
 
