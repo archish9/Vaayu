@@ -282,7 +282,9 @@ class VramShape:
     kv_constant_bytes: int = 0
 
 
-def _prefill_chunks(shape: VramShape, S: int) -> list[tuple[int, int, int]]:
+def _prefill_chunks(shape: VramShape, S: int, *, start_done: int = 0,
+                    start_cap: int = 0, cap_ceiling: int | None = None
+                    ) -> list[tuple[int, int, int]]:
     """(tokens, context-after, KV capacity) for each chunk of a prefill of S.
 
     Replays the loop `_chunked_prefill` actually runs and the growth rule
@@ -295,16 +297,25 @@ def _prefill_chunks(shape: VramShape, S: int) -> list[tuple[int, int, int]]:
 
     `buckets=False` (kv_cache_mode="fp16", a plain DynamicCache) holds
     exactly what it has been given, so capacity IS the context length.
+
+    `start_done` / `start_cap` resume the walk from a restored cache (a
+    prefix-cache HIT prefills only the tail, from the capacity it was restored
+    at); `cap_ceiling` is the clamp `_ensure_capacity` applies to the doubling
+    (`min(grown, ceiling)` only when `needed <= ceiling`). All three default to
+    a cold, unclamped prefill, which is what every other caller wants.
     """
     chunk = max(1, int(shape.chunk))
     out: list[tuple[int, int, int]] = []
-    cap, done = 0, 0
+    cap, done = int(start_cap), int(start_done)
     while done < int(S):
         tokens = min(chunk, int(S) - done)
         needed = done + tokens
         if shape.kv_capacity_buckets:
             if needed > cap:
-                cap = max(needed, max(1, cap) * int(shape.kv_growth_factor))
+                grown = max(1, cap) * int(shape.kv_growth_factor)
+                if cap_ceiling and needed <= int(cap_ceiling):
+                    grown = min(grown, int(cap_ceiling))
+                cap = max(needed, grown)
         else:
             cap = needed
         out.append((tokens, needed, cap))
@@ -392,7 +403,8 @@ def _peak_transient_bytes(shape: VramShape, S: int) -> float:
     return max(_peak_intercept_bytes(shape, S), float(shape.resident_expert_bytes))
 
 
-def predict_peak_vram(shape: VramShape, S: int) -> int:
+def predict_peak_vram(shape: VramShape, S: int, *, start_done: int = 0,
+                      start_cap: int = 0, cap_ceiling: int | None = None) -> int:
     """Predicted PEAK VRAM in bytes for a prefill of S tokens at this shape.
 
     A prefill is a sequence of chunks, and the peak is the MAX OVER THEM --
@@ -432,8 +444,16 @@ def predict_peak_vram(shape: VramShape, S: int) -> int:
     (test_no_chunk_is_ever_charged_more_than_the_old_flat_envelope): this only
     ever reserves LESS, so it cannot turn a load that fit into one that does
     not.
+
+    `start_done`, `start_cap` and `cap_ceiling` price a prefill that RESUMES
+    from a restored cache (S is then the total context, the walk covers only
+    the tail). They are for the prefix-restore guard alone: the sawtooth
+    monotonicity argument `solve_max_seq_len` relies on is stated for a cold
+    prefill and is not re-derived for a resumed one. Their defaults reproduce
+    the cold prediction exactly.
     """
-    chunks = _prefill_chunks(shape, int(S))
+    chunks = _prefill_chunks(shape, int(S), start_done=start_done,
+                             start_cap=start_cap, cap_ceiling=cap_ceiling)
     if not chunks:
         return 0
     if shape.layer_major_prefill:
