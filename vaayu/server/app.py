@@ -428,16 +428,30 @@ def _prefill_cancel_status(meter):
 
     One mapping, called from both routes, so the status a client acts on cannot
     differ from the reason the SSE frame reports.
+
+    THE STATUS IS IN THE MESSAGE TEXT ON PURPOSE, and it is load-bearing: an
+    SSE error frame carries no HTTP status (the headers are long gone), and a
+    client that sees only the frame has nothing else to classify by. Measured
+    2026-12-07: `openai` 2.53.0 raises the frame as a bare `openai.APIError`
+    with no `status_code` and `code=None` (it coerces the body's `code` to a
+    string, which a status reader skips), so Rudra's own classifier
+    (`rudra/llm/retry.py`: attributes first, then a scan of the exception's
+    args for a known transient status) called a mid-stream shutdown
+    NON-transient and would not have retried it -- where the truncated stream
+    it replaced raised `httpx.RemoteProtocolError`, which that classifier
+    retries by class name. With the status in the prose it reads 503 and
+    retries. So do not "tidy" the digits out of these strings.
     """
     reason = getattr(meter, "cancel_reason", None) if meter is not None else None
     if reason in _CANCEL_CLIENT_GONE:
-        # The code and the wording the dropped-job tail below already uses for
-        # a client that left (499 is nginx's convention; nobody reads it).
+        # The code the dropped-job tail below already returns for a client
+        # that left, and its wording plus the digits the docstring explains
+        # (499 is nginx's convention; nobody reads this one).
         return (499, "client_closed_request",
-                "client closed the connection; generation was stopped")
+                "client closed the connection (499); generation was stopped")
     return (503, "server_shutting_down",
-            "the server is shutting down; this request was cancelled during "
-            "prefill, before any output")
+            "the server is shutting down (503); this request was cancelled "
+            "during prefill, before any output")
 
 
 def _refusal_row(engine, req, exc_type, message, *, stream: bool,

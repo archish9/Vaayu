@@ -552,3 +552,21 @@ def test_both_routes_report_the_same_reason_the_same_way():
                           json=dict(BODY_CANCEL, stream=True)).text
     frame = json.loads(_sse_frames(streamed)[-2])
     assert frame["error"] == plain["error"]
+
+
+@pytest.mark.parametrize("reason,status", [("shutdown", 503),
+                                           ("client_disconnected", 499)])
+def test_the_status_travels_inside_the_message_too(reason, status):
+    # Load-bearing, not decoration. An SSE error frame carries no HTTP status,
+    # and MEASURED 2026-12-07: openai 2.53.0 raises such a frame as a bare
+    # `openai.APIError` with no `status_code`, so a client classifying it has
+    # only the text. Rudra's own classifier reads a known status out of the
+    # exception's args; without the digits it called a mid-stream shutdown
+    # non-transient and would not have retried it.
+    with _prefill_cancel_client(reason) as c:
+        plain = c.post("/v1/chat/completions",
+                       json=dict(BODY_CANCEL, stream=False))
+        streamed = c.post("/v1/chat/completions",
+                          json=dict(BODY_CANCEL, stream=True)).text
+    assert str(status) in plain.json()["error"]["message"]
+    assert str(status) in json.loads(_sse_frames(streamed)[-2])["error"]["message"]
