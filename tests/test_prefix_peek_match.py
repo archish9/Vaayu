@@ -119,14 +119,15 @@ def _three_pools(compress_bits=None):
 def test_peek_restore_agrees_with_lookup_on_entry_and_length(
         compress_bits, sid, ids):
     pool = _three_pools(compress_bits)
-    m, cap, n_layers = pool.peek_restore(sid, ids)
+    m, cap, n_layers, packed = pool.peek_restore(sid, ids)
     held = {k: e.token_ids for k, e in pool._pool.items()}
     cache, got_m = pool.lookup(sid, ids, device="cpu")
     assert m == got_m
     if cache is None:
-        assert (m, cap, n_layers) == (0, 0, 0)
+        assert (m, cap, n_layers, packed) == (0, 0, 0, False)
     else:
         assert len(cache.kv_layer_lengths()) == n_layers
+        assert packed == (compress_bits is not None)
         if any(len(t) == m and t[:m] == ids[:m] for t in held.values()):
             # Checked out whole: exactly the capacity the peek named.
             assert cache.get_seq_length() == cap
@@ -156,11 +157,11 @@ def test_peek_restore_refuses_a_one_length_entry_exactly_as_lookup_does():
     pool.store("a", [1, 2, 3, 4, 5], OneLength())
     # Does not consume the whole entry (token_ids has 5, prompt matches 3).
     prompt = [1, 2, 3, 9, 9, 9]
-    assert pool.peek_restore("a", prompt) == (0, 0, 0)
+    assert pool.peek_restore("a", prompt) == (0, 0, 0, False)
     assert pool.lookup("a", prompt) == (None, 0)
     # A prompt that consumes it all is served by both.
     whole = [1, 2, 3, 4, 5, 6]
-    assert pool.peek_restore("a", whole) == (5, 4, 1)
+    assert pool.peek_restore("a", whole) == (5, 4, 1, False)
     cache, m = pool.lookup("a", whole)
     assert cache is not None and m == 5
 
@@ -238,7 +239,7 @@ class _BareCache:
 def test_peek_restore_on_a_cache_with_no_layer_introspection_reports_zero_layers():
     pool = PrefixCacheStore(budget_bytes=10 ** 9)
     pool.store("a", [1, 2, 3, 4, 5], _BareCache())
-    assert pool.peek_restore("a", [1, 2, 3, 4, 5, 6]) == (5, 4, 0)
+    assert pool.peek_restore("a", [1, 2, 3, 4, 5, 6]) == (5, 4, 0, False)
 
 
 def test_peek_restore_falls_back_to_key_cache_for_the_layer_count():
@@ -249,4 +250,21 @@ def test_peek_restore_falls_back_to_key_cache_for_the_layer_count():
 
     pool = PrefixCacheStore(budget_bytes=10 ** 9)
     pool.store("a", [1, 2, 3, 4, 5], KeyCacheOnly())
-    assert pool.peek_restore("a", [1, 2, 3, 9]) == (3, 4, 2)
+    assert pool.peek_restore("a", [1, 2, 3, 9]) == (3, 4, 2, False)
+
+
+def test_peek_restore_reports_whether_the_entry_itself_is_packed():
+    """`compressed` is the ENTRY's state, not the store's setting: a store with
+    compression on still pools an entry it could not pack as a live cache."""
+    comp = PrefixCacheStore(budget_bytes=10 ** 9, compress_bits=8)
+    comp.store("a", [1, 2, 3, 4, 5], _kv_cache(6))
+    assert comp.peek_restore("a", [1, 2, 3, 4, 5, 6])[3] is True
+
+    live = PrefixCacheStore(budget_bytes=10 ** 9)
+    live.store("a", [1, 2, 3, 4, 5], _kv_cache(6))
+    assert live.peek_restore("a", [1, 2, 3, 4, 5, 6])[3] is False
+
+    # Setting ON, entry never packed (compression refused for it).
+    comp._pool["a"].cache = _kv_cache(6)
+    assert comp.compress_bits is not None
+    assert comp.peek_restore("a", [1, 2, 3, 4, 5, 6])[3] is False

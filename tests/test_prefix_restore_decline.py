@@ -317,3 +317,32 @@ def test_a_raising_peek_serves_a_full_prefill_not_a_crash(monkeypatch, capsys):
     assert seen == [_FRESH]
     assert "s1" in pc._pool
     assert "peek blew up" in capsys.readouterr().out
+
+
+def test_speculative_raising_peek_serves_a_full_prefill_not_a_crash(capsys):
+    from tests.test_speculative_prefix_reuse import _FakeSpecCache
+    pc = _parked_pool()
+
+    def peek(*a, **k):
+        raise RuntimeError("peek blew up")
+
+    pc.peek_restore = peek
+    _forbid_lookup(pc)
+    model = _FakeSpecModel(pc)
+    model._admit_prefix_restore = lambda *a, **k: True
+    fresh = _FakeSpecCache(seq_len=0)
+    model._create_kv_cache = lambda: fresh
+    forwards = []
+    real_forward = model.forward
+
+    def forward(input_ids, past_key_values=None, **k):
+        forwards.append((past_key_values, input_ids.shape[1]))
+        return real_forward(input_ids, past_key_values=past_key_values, **k)
+
+    model.forward = forward
+    VaayuBaseModel.speculative_generate(model, _PROMPT, max_new_tokens=2,
+                                        session_id="s1")
+    assert forwards[0][0] is fresh
+    assert forwards[0][1] == _PROMPT.shape[1], "full prefill, not a tail"
+    assert "s1" in pc._pool
+    assert "peek blew up" in capsys.readouterr().out

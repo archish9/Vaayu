@@ -774,6 +774,24 @@ def test_the_restore_is_priced_on_the_unmatched_tail(geo, gpu, cuda_reads):
     assert need < cold, "the cold figure is what the false declines were priced on"
 
 
+@pytest.mark.parametrize("geo", ALL)
+def test_a_full_prefix_match_is_priced_as_a_one_token_tail(geo, gpu, cuda_reads):
+    """`match_len == prompt_len` (an identical re-send) must not price to ZERO:
+    `_adopt_prefix_hit` clamps to prompt_len - 1 and runs a one-token tail, so
+    the guard prices exactly that."""
+    shape = shape_for(geo)
+    n_kv = GEOMETRIES[geo]["kv_layers"]
+    needs = []
+    for match_len in (HIT_PROMPT_LEN, HIT_PROMPT_LEN - 1):
+        tier = FakeTier(2 * GB, gpu)
+        m = _hit_model(shape, tier)
+        needs.append(_priced(m, tier, gpu, prompt_len=HIT_PROMPT_LEN,
+                             match_len=match_len, cap_start=HIT_PROMPT_LEN - 1,
+                             n_kv_layers=n_kv, compressed=False))
+    assert needs[0] > 0
+    assert needs[0] == needs[1]
+
+
 # Two cells for the rebuild term. The first is the design's §7.1b example -- a
 # one-token tail on an entry the size of the prompt, where the tail's own
 # doubling dominates. The second is a short match on a LONG entry, where the

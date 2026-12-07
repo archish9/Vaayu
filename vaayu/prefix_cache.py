@@ -75,10 +75,11 @@ class PrefixCacheStore:
     def _select_locked(self, session_id, input_ids: list):
         """The entry `lookup` would serve for `input_ids`, and at what length.
 
-        Called with `self._lock` held. Returns `(key, m,
-        refused_one_length)`; `key` is None when nothing is servable, and `refused_one_length` says that was because a one-length
-        entry was refused (`lookup` counts it as a recurrent partial miss,
-        not a plain miss). Moves NO counter and allocates nothing.
+        Called with `self._lock` held. Returns `(key, m, refused_one_length)`;
+        `key` is None when nothing is servable, and `refused_one_length` says
+        that was because a one-length entry was refused (`lookup` counts it as
+        a recurrent partial miss, not a plain miss). Moves NO counter and
+        allocates nothing.
         `lookup` and `peek_restore` both go through here, so they cannot
         disagree about which entry serves or at what length."""
         key = None
@@ -139,25 +140,30 @@ class PrefixCacheStore:
         except (AttributeError, TypeError, IndexError):
             return 0
 
-    def peek_restore(self, session_id, input_ids: list) -> tuple[int, int, int]:
+    def peek_restore(self, session_id, input_ids: list) -> tuple[int, int, int, bool]:
         """What `lookup` would serve, without serving it: `(match_len,
-        cap_start, n_kv_layers)`, or `(0, 0, 0)` when nothing is servable.
+        cap_start, n_kv_layers, compressed)`, or `(0, 0, 0, False)` when
+        nothing is servable.
 
         `cap_start` is the capacity a restore allocates (`max(seq_lens)` for a
         compressed entry, else the live cache's length) and `n_kv_layers` the
-        number of layers that store KV. Non-destructive: no pop, no counters,
-        no allocation -- a compressed entry is NOT rebuilt. Selection is
-        `_select_locked`, the same code `lookup` runs."""
+        number of layers that store KV. `cap_start` is exact for a checked-out
+        entry but an UPPER BOUND for a borrowed hit, where `lookup` copies only
+        the matched prefix. `compressed` is whether THIS entry is packed (it
+        needs a rebuild on restore), not whether the store would compress.
+        Non-destructive: no pop, no counters, no allocation -- a compressed
+        entry is NOT rebuilt. Selection is `_select_locked`, the same code
+        `lookup` runs."""
         with self._lock:
             key, m, _ = self._select_locked(session_id, input_ids)
             if key is None:
-                return 0, 0, 0
+                return 0, 0, 0, False
             cache = self._pool[key].cache
             from .kv_compress import CompressedKV
             if isinstance(cache, CompressedKV):
                 return (m, max(cache.seq_lens),
-                        len([s for s in cache.seq_lens if s > 0]))
-            return m, cache.get_seq_length(), self._kv_layer_count(cache)
+                        len([s for s in cache.seq_lens if s > 0]), True)
+            return m, cache.get_seq_length(), self._kv_layer_count(cache), False
 
     def lookup(self, session_id, input_ids: list, device=None):
         """Return (cache_or_None, match_len). A hit REMOVES the entry from the

@@ -6315,6 +6315,10 @@ class VaayuBaseModel(GenerationMixin):
         full re-prefill that follows needs its retention budget. The cut is added
         to `_rebase_cut` (relative, like `_rebase_expert_tier`) so the next
         boundary re-base or the refund hook hands it back."""
+        # `_adopt_prefix_hit` clamps the match to prompt_len - 1 AFTER admission
+        # (a tail of at least one token always runs), so price that: a full-prefix
+        # match would otherwise price an empty prefill, i.e. ZERO.
+        match_len = min(int(match_len), int(prompt_len) - 1)
         tier = getattr(self, "_expert_vram_cache", None)
         shape = getattr(self, "_vram_shape", None)
         if (tier is None or shape is None or not torch.cuda.is_available()
@@ -7452,7 +7456,11 @@ class VaayuBaseModel(GenerationMixin):
             kv, match_len, declined = None, 0, False
             prompt_len = input_ids.shape[1]
             try:
-                m, cap_start, n_kv_layers = pc.peek_restore(session_id, ids_list)
+                # The lock is released between peek_restore and lookup; safe only
+                # because the server serves one request at a time
+                # (BatchScheduler._run), so nothing mutates the pool in between.
+                m, cap_start, n_kv_layers, entry_packed = pc.peek_restore(
+                    session_id, ids_list)
             except Exception as exc:
                 # A prefix-cache optimisation failing is never a reason to fail
                 # the generation: serve it as a full prefill from a fresh cache.
@@ -7464,7 +7472,7 @@ class VaayuBaseModel(GenerationMixin):
             else:
                 if m > 0 and (prompt_len <= 1 or not self._admit_prefix_restore(
                         prompt_len, m, cap_start, n_kv_layers,
-                        compressed=pc.compress_bits is not None)):
+                        compressed=entry_packed)):
                     pc.record_declined_restore(m, counted_hit=False,
                                                prompt_len=prompt_len)
                     print(f"[Vaayu-Prefix] RESTORE DECLINED session={session_id} "
@@ -7808,7 +7816,10 @@ class VaayuBaseModel(GenerationMixin):
                     kv, match_len, declined = None, 0, False
                     prompt_len = input_ids.shape[1]
                     try:
-                        m, cap_start, n_kv_layers = pc.peek_restore(
+                        # Lock released between peek_restore and lookup; safe only
+                        # because the server serves one request at a time
+                        # (BatchScheduler._run).
+                        m, cap_start, n_kv_layers, entry_packed = pc.peek_restore(
                             session_id, ids_list)
                     except Exception as exc:
                         print(f"[Vaayu-Prefix] WARNING: peek_restore raised "
@@ -7821,7 +7832,7 @@ class VaayuBaseModel(GenerationMixin):
                         if m > 0 and (prompt_len <= 1
                                       or not self._admit_prefix_restore(
                                           prompt_len, m, cap_start, n_kv_layers,
-                                          compressed=pc.compress_bits is not None)):
+                                          compressed=entry_packed)):
                             pc.record_declined_restore(m, counted_hit=False,
                                                        prompt_len=prompt_len)
                             print(f"[Vaayu-Prefix] RESTORE DECLINED "
