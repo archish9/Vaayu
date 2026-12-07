@@ -2111,3 +2111,46 @@ of them at once; if you want only the compaction trigger to follow it, that is a
 re-confirm these locations against your current tree.
 
 **Nothing in §22 asks you for a config change.** It offers the field and a recommendation; adopting it is your call.
+
+---
+
+## 23. D8 is CLOSED (2026-12-07) as REFUTED — and that ANSWERS the deferred §11.4/Q8 item 4: **R6 drops from requirement to nicety.** No Vaayu change ships with this.
+
+**What was asked.** §11.4/Q8 item 4 asked Vaayu to advertise a recommended `max_tokens` ceiling and to
+sanity-check Rudra's proposed table (planner 1,500 / coder 2,000 / tester 1,500 / reviewer 800 /
+compaction 250 / probe 16) against admission. Vaayu **deferred** it, because admission reserves the worst
+case when `max_tokens` is omitted and Vaayu could not say what that costs until the elastic-tier question
+(§V2, built as D8) was settled.
+
+**It is now settled, by measurement, and the answer is "it costs nothing measurable".** One boot on `main`
+(`0485b88`), MiniMax-M2.7 EXL3, `MAX_SEQ_LEN=32768`, no engine code changed: **28 consecutive requests with
+`max_tokens` OMITTED — 25 at ~1,501 tokens and 3 at 21,552 — produced ZERO admission evictions of the
+expert VRAM tier.** The tier held its planned budget on every one of the 27 logged re-base events
+(`budget 2951 -> 2951 MiB (planned 2953 MiB)`), while actually serving 29 % of expert lookups
+(`expert_vram_hit_rate` 0.196-0.452, mean 0.293), so this is not an idle-tier artefact. Vaayu's own
+earlier claim — that an uncapped request ratchets the tier 3.21 -> 2.81 GB over 42 requests — was measured
+**before** the D2 work that shipped on 2026-11-27, and D2's per-request tier re-base is what closed it.
+
+**So, concretely, for Rudra:**
+
+1. **R6 (`max_tokens` on every request) is NO LONGER REQUIRED for Vaayu's sake.** Send it or not; the
+   expert cache is unaffected either way. It keeps one genuine, non-tier justification: with
+   `max_tokens` omitted Vaayu sets the cap to `max_seq_len - prompt_len`, which on a 1,500-token prompt is
+   **31,266** — so a runaway reply is bounded only by the window, not by Rudra's intent. If you want a
+   reply bounded at 2,000, send 2,000. That is a product decision on your side now, not a Vaayu constraint.
+2. **Vaayu will NOT advertise a recommended `max_tokens` ceiling.** There is nothing for it to protect:
+   admission at the full window costs the tier nothing measurable, and any number Vaayu published would be
+   a constant pinned at design time of exactly the kind §22 was built to avoid. Your proposed table needs
+   no sanity-check against admission; nothing in it stresses admission.
+3. **Nothing changes on the wire.** No new field, no new knob, no behaviour change. This section exists only
+   to close the deferral.
+
+**Limit of the result, stated plainly.** Every one of those 28 requests was cancelled by client disconnect
+after 10-21 tokens, so what is proven is: *no tier ratchet under uncapped admission with short generations,
+with the tier full*. A run of full-length replies would make the claim unconditional and is on Vaayu's list
+(~70 min of GPU). If Rudra sees anything that looks like a shrinking expert cache across a long uncapped
+session, say so and that run happens next.
+
+**Evidence:** `logs/run-2026-12-07T05-53-38Z/` (`server.log`, `requests.jsonl`),
+`docs/2026-12-07-D8-C-ratchet-remeasure-RESULTS.md`, and the `todo.md` verdict line, which carries every
+number above.

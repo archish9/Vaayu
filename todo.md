@@ -34,9 +34,11 @@ source on both sides. `subagents/build.py` and `loop/engine.py` line numbers in 
 | **D5** | advertise the derived SAFE window, so Rudra clamps to a number that cannot go stale | `2026-11-25-D5-safe-window-advert-design.md` | `[x] SAFE-WINDOW-ADVERT` (closed, one-paragraph verdict below) | none; **DONE 2026-12-02, handoff §22** (awaits Rudra) |
 | **D6** | `ttft_s: null` on non-streaming rows drops them out of every prefill fit | `2026-11-25-D6-ttft-nonstreaming-design.md` | `[bug] RUDRA-RUN-TELEMETRY` 1st bullet | must precede D7 — DONE 2026-12-03 |
 | **D7** | verify the raised ceiling on a real Rudra run — **MEASURE ONLY, no engine code** | `2026-11-25-D7-verify-ceiling-design.md` | `[~] RUDRA-CTX-COMPACTION` 3rd task | **BLOCKED until Rudra ships R1** |
-| **D8** | elastic expert tier on MiniMax — INVESTIGATION, real chance of refutation | `2026-11-25-D8-elastic-tier-minimax-design.md` | `[ ] ELASTIC-TIER-MINIMAX` | none; gates nothing |
+| **D8** | elastic expert tier on MiniMax — INVESTIGATION, real chance of refutation | `2026-11-25-D8-elastic-tier-minimax-design.md` (+ step C: `2026-12-07-D8-C-ratchet-remeasure-design.md`) | `[x] ELASTIC-TIER-MINIMAX` (closed, verdict below) | none; **DONE 2026-12-07 — REFUTED**: 0 `capped its budget` events over 27 uncapped requests, tier at planned throughout, hit rate 29 %. D2's re-base had already closed the ratchet. Handoff §17 answers the deferred Q8-4 |
 
-**WHERE THE THREAD IS, 2026-12-02 (updated 2026-12-03, twice): D1, D2, D4, D5 and D6 are CLOSED (D6 shipped on branch `d6-ttft-nonstreaming`). D3 was RUN on 2026-12-03 — its instrument shipped on branch `d3-signal-stop-instrument` (19 commits, **MERGED to `main` 2026-12-04 at the user's choice, fast-forward, branch deleted**) but the hang did not reproduce, so `[bug] SIGNAL-STOP-IGNORED` STAYS OPEN with its own re-open condition and its Step 4 held at the user's risk boundary. D7 is BLOCKED until Rudra ships R1, so the next Vaayu feature with no dependency is D8 (`ELASTIC-TIER-MINIMAX`, gates nothing); D7 follows once R1 lands.** **D6's inputs were pre-gathered on D5's close — `docs/2026-12-02-D6-ttft-nonstreaming-INPUTS.md`, summarized in the `[bug] RUDRA-RUN-TELEMETRY` row; read it before the build doc, which has drifted on every Vaayu-side line number.**
+**WHERE THE THREAD IS, 2026-12-07: ALL EIGHT Vaayu-side features are now done or refuted except D7, which is BLOCKED on Rudra. D8 closed 2026-12-07 as REFUTED** (step C: one boot, no engine code, 0 admission caps over 27 uncapped requests with the tier at a 29 % hit rate — D2's per-request re-base had already killed the ratchet D8 existed to stop; `docs/2026-12-07-D8-C-ratchet-remeasure-RESULTS.md`). **So there is NO unblocked Vaayu feature left in this thread.** What remains, for the user to pick from: **D7** once Rudra ships R1 (verified still unshipped 2026-12-07 — Rudra `main` `cba6fff`, `"max_output_tokens": None` at `config/schema.py:344`, zero hits for `max_seq_len` or `safe_prefix_chain` in their `src/`); the OPEN `[bug]` rows below (`PREFILL-CANCEL-SERVES-500`, `MIDSTREAM-ERROR-SERVES-HTTP-200`, `PREFIX-HIT-DECOMPRESS-BEFORE-GUARD`, `CACHED-TOKENS-ONE-LENGTH-OVERREPORT`, `SAFE-PREFIX-CHAIN-UNCOMPRESSED-OPTIMISTIC`, `SIGNAL-STOP-IGNORED`, `RUDRA-RUN-TELEMETRY`); `[~] SVC-REGRESSION` Bug 2 and `[~] SSE-PREFILL-HEARTBEAT`'s pending on-device acceptance; `[ ] PINNED-PARK-BYTES`; or D8's own stated LIMIT — a full-length-generation re-run (~70 min GPU) that would close the uncapped-ratchet question for long replies too.
+
+**PREVIOUS STATUS LINE, for the record — 2026-12-02 (updated 2026-12-03, twice): D1, D2, D4, D5 and D6 are CLOSED (D6 shipped on branch `d6-ttft-nonstreaming`). D3 was RUN on 2026-12-03 — its instrument shipped on branch `d3-signal-stop-instrument` (19 commits, **MERGED to `main` 2026-12-04 at the user's choice, fast-forward, branch deleted**) but the hang did not reproduce, so `[bug] SIGNAL-STOP-IGNORED` STAYS OPEN with its own re-open condition and its Step 4 held at the user's risk boundary. D7 is BLOCKED until Rudra ships R1, so the next Vaayu feature with no dependency is D8 (`ELASTIC-TIER-MINIMAX`, gates nothing); D7 follows once R1 lands.** **D6's inputs were pre-gathered on D5's close — `docs/2026-12-02-D6-ttft-nonstreaming-INPUTS.md`, summarized in the `[bug] RUDRA-RUN-TELEMETRY` row; read it before the build doc, which has drifted on every Vaayu-side line number.**
 
 **Joint order agreed with Rudra** (handoff §11.7, amended by §16.3). **Vaayu:** ~~D1~~ → ~~D2~~ (which released
 R1) → ~~D4~~ → ~~D5~~ → ~~D6~~ → D7 (blocked on R1) → D8, with D3 slotted where they fit. **Rudra:** **R6** (`max_tokens` on every request) and
@@ -643,80 +645,9 @@ Evidence: `docs/superpowers/specs/2026-12-02-D1-task4-hit-restore-RESULTS.md` (g
 ## [bug] SAFE-PREFIX-CHAIN-UNCOMPRESSED-OPTIMISTIC — on a pool where `_build_prefix_store` drops compression (recurrent / one-length / windowed caches), the `safe_prefix_chain` advert may EXCEED what the pool can hold; UNMEASURED. **Found 2026-12-02 by the D5 final whole-branch review; filed, not fixed.**
 `safe_prefix_chain_payload` (`vaayu/server/app.py`) trusts `measured_bytes_per_token()` only on a compressed pool, so on an uncompressed pool it uses `pooled_kv_bytes_per_token()` alone. But a pooled entry's `resident_bytes()` ALSO charges the recurrent/conv state (`vaayu/vaayu_base.py:2240-2241`), which `pooled_kv_bytes_per_token()` does NOT, and compression is dropped exactly on the recurrent models, so the analytic path omits a real fixed per-entry cost (three entries' worth at `PREFIX_SESSIONS=3`). Direction: OPTIMISTIC (advert above true capacity). Size: unknown, there is no on-device coverage of the uncompressed advert path. The guard's old rationale (ring-buffer capacity inflating `nbytes`) was FALSE and is replaced; this gap is the real one it uncovered. Would settle it: an on-device run on a model where compression is dropped (e.g. Qwen3.6-35B via `FUSED_EXL3_CKPT`), comparing the advertised `tokens` to the pool's actual capacity (`PrefixCacheStore` stats after filling `PREFIX_SESSIONS` entries).
 
-## [ ] ELASTIC-TIER-MINIMAX — can `elastic_tier.py` run on MiniMax at all? INVESTIGATION, real chance of refutation
+## [x] ELASTIC-TIER-MINIMAX — **CLOSED 2026-12-07, REFUTED on its own stated axis. D8 of 8 is DONE; the Rudra handoff build-out has no unblocked feature left (D7 waits on Rudra's R1).** The row existed to stop an **admission ratchet** (claimed pre-D2: tier 3.21 -> 2.81 GB over 42 requests, cached layers 45 -> 39 of 62) — not decode, which is SETTLED twice (H2D 31.5 % of a token, ceiling ~12 %; flash's 2.4x bigger tier moved `gb_tok` 0.08 %). **That ratchet does not happen on `main`: 28 consecutive requests with `max_tokens` OMITTED produced ZERO `capped its budget` events, and the expert VRAM tier sat at its planned budget on all 27 logged `tier re-base` lines — `budget 2951 -> 2951 MiB (planned 2953 MiB)`, first to last.** The constant −2 MiB is the decode-graph pool charged to the tier **by design** (`decode_graphs.py:821`, logged `pool 0.00 GB charged to the expert VRAM tier`; refunded only on disable, `:872`) — not a leak. **D2's per-request re-base (`vaayu_base.py:6219`) is what closed the ratchet**, and the only cap event anywhere in `logs/` is pre-D2 (`2026-11-24T10:52:51`, `3.17 -> 3.11 GB`; the log behind the 42-request figure, `run-2026-11-24T03-22-54Z`, is GONE from disk — that number was never re-verifiable). **The tier was full and working, so zero caps is not an empty-tier artifact:** `expert_vram_hit_rate` **0.196-0.452, mean 0.293** (arm 1), 0.279-0.292 (arm 2), `expert_ram_hit_rate` 0.186-0.298, `gb_per_token` 8.6-16.0, peak process VRAM 7.22-9.30 GB / **13.89 GB**. **Run:** one boot at `main` `0485b88`, `config_local.py` untouched (md5 `caae6ccf…` before AND after), MiniMax-M2.7 EXL3 / `flash_attention_2` / `MAX_SEQ_LEN=32768`; load tier **3.1 GB (~348 experts) restricted to the first 43/62 layers**, `5.06 GiB of the reserve stays unlent`. Arm 1 = 25 x ~1,501 tokens uncapped (server `cap` 31,266-31,267, so **32,768 admitted every time**), TTFT 24.6-26.9 s; arm 2 = 3 x 21,552 tokens uncapped (`cap` 11,216), TTFT 160.5 / 161.0 s; all cancelled after 8 content chunks (`finish: cancelled`, `cancel_reason: stream_closed`, 10-21 tokens). 27 of 28 rows logged — `d8c-l02` finished on the client (167.6 s) but was not flushed before teardown. The ONLY thing that zeroed the tier was the prefix-restore admission, refunded in the same millisecond (`need 8413 MiB … tier budget 2951 -> 0`, then `tier refund: 0 -> 2951`) — D2 working. **WHY THE PRIZE WAS NOT THERE EITHER (the mechanism, from the capped run `run-2026-11-27T11-32-46Z`): the elastic tier's premise is INVERTED on this model.** At 1,500-token prompts driver-free at the prefill->decode boundary is 3,084-8,562 MiB and the tier keeps its **full planned 2,703 MiB**; at 21,550 tokens driver-free is ~1.2 GB and the re-base cuts it to 989-1,057 MiB (**−63 %**). So the requests whose reserve is idle **already get the whole tier**, and the slow requests have **nothing to lend** — and `5.06 GiB` is an accounting figure, not a deliverable one: measured driver-free on a short request was **3.34 GB**, so a realisable lend is ~3.1 GB, inside the settled decode bound. **The decode-graph blocker is therefore never reached, which also means D2 KEEPS ITS SEAT** — an `ElasticTier` disables `_rebase_expert_tier` for every request (`vaayu_base.py:6238-6242`), i.e. it would have traded a released cold-OOM guard (R1) for a prize now measured at zero. **LIMIT, stated not hidden:** every request was cancelled after 10-21 tokens, so this proves *no ratchet under uncapped admission with SHORT generations, tier full*. **RE-OPEN CONDITION:** a run of FULL-LENGTH generations (no cancel, ~70 min GPU at 15 requests) showing a surviving cap — `_old` below `planned − pool charge` and falling. **§8:** no code changed, so no knob, nothing plumbed, nothing banked; the suite floor was deliberately NOT re-established (the rule binds before changing CODE) and stays `4617 passed, 94 skipped, 0 failed` at `6e8b798` = `main`. **SETTLED — DO NOT RE-OPEN:** *"enable the elastic expert tier on MiniMax to stop the admission ratchet"* — killed by **0 cap events over 27 uncapped requests at a 29 % tier hit rate**. **FOR RUDRA (answers the deferred §11.4/Q8-4):** on `main` an uncapped request costs the expert VRAM tier **nothing measurable**, so **R6 drops from requirement to nicety** for tier-stability reasons (it keeps its other justification: a cap is what leaves window for the reply, bounding `cap` at 31,266 rather than the client's intent). Vaayu need not advertise a recommended `max_tokens` ceiling to protect the tier. Evidence: `docs/2026-12-07-D8-C-ratchet-remeasure-RESULTS.md`, `logs/run-2026-12-07T05-53-38Z/`, probe + raw JSON in `docs/superpowers/specs/2026-12-07-D8-C-artifacts/`.
 
-**BUILD DOC (self-contained, build it cold):** `docs/superpowers/specs/2026-11-25-D8-elastic-tier-minimax-design.md`
-— **D8 of 8, LAST, gates nothing.** Filed 2026-11-25 from `HANDOFF-RUDRA-CONTEXT-2026-11-24.md` §V2, §11.6,
-§11.7 step 6. The handoff's own framing, keep it: *"an investigation with a real chance of being refuted, not a
-promise."* **A refutation written up with numbers is a COMPLETE result for this row.**
-
-**The refusal, verbatim, on MiniMax today** — `vaayu/elastic_tier.py:104`: *"elastic expert tier OFF: decode
-graphs are installed, and their memory pool is not something this tier may return to the driver. 5.06 GiB of the
-reserve stays unlent."* Sibling guards: `:109` (speculator), `:114` (pre-allocated KV). Before them, `:99-102`
-requires `lendable = reserve − base_floor >= expert_bytes` and `_lend_pays(...)`. All four line numbers
-re-verified on `main` 2026-12-07.
-
-**NUMBER CORRECTED 2026-12-07: the unlent reserve is 5.06 GiB, NOT the 5.27 GiB this row and the build doc both
-carried.** 5.27 has **never been printed by any Vaayu boot**: `grep -rh "GiB of the reserve stays unlent" logs/`
-returns exactly two values — **5.06 GiB** (58 lines, every `MAX_SEQ_LEN=32768` boot: reserve 8.56 GiB − the
-3.50 GiB `_VRAM_RESERVE_FLOOR_BYTES`, `vaayu_base.py:739`) and **1.19 GiB** (15 lines, `MAX_SEQ_LEN=16384`:
-reserve 4.69 GiB). Even the boot the build doc cites, `logs/run-2026-11-24T10-45-20Z`, printed 5.06. **5.27 is
-gpt-oss-20b's lendable figure** (S35's reserve 8.77 GiB − 3.50), carried across models from
-`HANDOFF-RUDRA-CONTEXT-2026-11-24.md` §V2 — **fixed there and in the build doc on 2026-12-07.** The prize is a
-function of `MAX_SEQ_LEN`, so quote it with its context; at 16 k the whole prize is 1.19 GiB.
-
-**PRE-FLIGHT VERIFICATION, 2026-12-07 (code + `logs/`, NOT an on-device run — the printed evaluation is still
-task 2's job).** (a) **The two cheap-refutation guards do NOT fire on MiniMax, so §5 step 1 will not refute
-this row:** `kv_cache_preallocated()` returns `False` (`vaayu_base.py:4829-4835`) and **nothing in `vaayu/`
-overrides it** — the overriding model it names, DeepSeek-V4, is ABSENT from disk; and no speculator is built
-(`logs/run-2026-12-04T16-33-35Z/env.json`: `speculative = {"requested": null, "active": false,
-"refused_because": null}`). `lendable` 5.06 GiB ≫ `expert_bytes` 8,875,020 B, and
-`_lend_pays`: `(3.32e9 + 5.43e9) × 0.94 = 8.22e9 > 3.32e9` — both pass. **Decode graphs are the only blocker,
-and the row survives to the oracle arm.** (b) **Live plan on `main`, `logs/run-2026-12-04T16-33-35Z` (MiniMax
-EXL3, 32768), which supersedes every figure the build doc's §0 carried:** reserve 8.56 GiB of which KV 7.75,
-**pinning budget 4.46 GiB** (doc said 4.12), protected pin demand 3.26 GiB, expert cache ceiling 6.40 GiB, tier
-margin 0.20 GiB, expert VRAM tier **3.32 GB restricted to the first 46 of 62 layers** (doc said 3.2 GB / 44),
-expert RAM cache 9.12 GB, prefix 12.88 GB, loaded 18.2 s. (c) **D2 NOW SITS IN THIS ROW'S SEAT — the build doc
-predates it by two days and did not know.** D2 shipped `_rebase_expert_tier` (`vaayu_base.py:6219`), a
-per-request boundary re-base + refund whose docstring says *"Sized against the PLANNED ceiling every time, so
-repeated requests never ratchet the tier down"* — and it **returns `None` whenever `_elastic_tier is not None`**
-(`:6238-6242`). So enabling the elastic tier here would **REPLACE a shipped, released cold-OOM guard (D2 / R1,
-`8a6a1f5..aa07ef8`), not add to it**, and the oracle arm (no `ElasticTier` object) keeps D2 live while the real
-implementation turns it off — **the oracle is OPTIMISTIC on admission stability, the very axis this row is
-judged on.** The ratchet MECHANISM does survive D2 (`cap_tier_after_admission_eviction`,
-`vaayu_base.py:983-1002`, sets `budget = min(budget, usage)` and nothing hands it back; D2's re-base refunds
-only its own `_rebase_cut`), but **the 3.21 → 2.81 GB / 45 → 39 layers magnitude below is a PRE-D2 measurement
-and must be re-measured on `main` before it motivates anything.** Written up in the build doc's new **§4a**.
-
-**JUDGE THIS ON ADMISSION STABILITY, NOT DECODE tok/s.** Growing the MiniMax expert VRAM tier is **SETTLED
-2026-10-16** — H2D is only **31.5 %** of a token and the ceiling is **~12 %** — and `ATTN-AB` reconfirmed it from
-the opposite direction: flash's **2.4× bigger** tier moved `gb_tok` by **0.08 %**. What is NOT settled is
-admission: Rudra sends no `max_tokens`, so admission reserves the worst case, and on the 16 k run that
-**ratcheted the tier 3.21 → 2.81 GB over 42 requests (cached layers 45 → 39 of 62)**. Live line:
-`admission: evicted 0.05 GiB of the expert VRAM tier to admit 32768 tokens (predicted peak 8.56 GiB) and capped
-its budget 3.17 -> 3.12 GB`. If this lands, Rudra's R6 becomes a nicety instead of a requirement, and Vaayu can
-answer the one thing it DEFERRED (§11.4/Q8-4: advertise a recommended `max_tokens` ceiling — Rudra wants their
-planner 1,500 / coder 2,000 / tester 1,500 / reviewer 800 / compaction 250 / probe 16 sanity-checked against
-admission).
-
-**Where it DOES run, for scale — and NOT re-verifiable on device:** gpt-oss-20b, S35-E (merged `5bd31c3`
-2026-10-11) decode **56.7 → 39.6 / 58.2 → 44.4 / 71.0 → 55.0 ms/token at 2 k / 8 k / 16 k**, 8-turn session
-**−24 %**, ids identical, cost **+1.6–3.9 s TTFT** on a request that empties the tier. **gpt-oss has NO
-checkpoint on this box** (2026-11-17 audit), so that figure is history and the whole-layer forward is uncovered.
-
-**ORDER THE WORK CHEAPEST-REFUTATION-FIRST.** (1) Evaluate the OTHER two guards against MiniMax's live plan — if
-`kv_preallocated` would also fire, the row is **refuted with no allocator work at all**. (2) Price the prize with
-a **bit-identical ORACLE arm** (wrap `plan_vram`'s `pinning_budget` BEFORE load so the tier gets the 5.06 GiB) and
-measure admission ratchet + ≥8-turn session wall clock. (3) **Only if the oracle pays**, touch the decode-graph /
-allocator blocker. **STOP RULE: if the oracle shows no benefit worth the +TTFT, refute and stop — the real
-implementation cannot beat its own oracle.**
-**Allocator facts that decide feasibility:** `expandable_segments` returns VRAM only in fully-free 20 MiB units,
-so a partial evict returns **13–78 %** — read driver-free AFTER `empty_cache()`, never infer it
-(`cuda-allocator-partial-free`); a **failed graph capture poisons the allocator and `empty_cache()` becomes a
-no-op** (S12, `cuda-graph-capture-traps`); and S42's trap was sizing the tier off the free-VRAM snapshot taken at
-expert-cache-creation time rather than at pin time — **~2.9 GB off**.
-**Also:** CUPTI **OOMs on MiniMax** under the 28 GiB cap — run CUPTI-off and trust `journalctl`
-(`minimax-h2d-census-cupti-oom`); a CUPTI window poisons later arms in-process (replay 4.6×, `TEARDOWN_CUPTI=1`).
+Full pre-close text: `todo-backlog.md`, "ARCHIVE — rows closed 2026-12-07".
 
 ## [x] OOMD-KILL — Vaayu SIGKILLed mid-session by systemd-oomd; shipped as a systemd service — **CLOSED 2026-12-04, all five items verified.** Verdict: the service holds. Under ~16 min of three-session MiniMax load the unit hit its own `MemoryMax=28G` and was cgroup-OOM-killed (`CONSTRAINT_MEMCG`, `oom_memcg=/system.slice/vaayu.service`, `status=9/KILL`, anon 16.75 GiB + pinned shmem 10.12 GiB = 26.95 GiB of 28 GiB), **`systemd-oomd` killed nothing, no `user.slice` process died, and `Restart=always` was serving again 12 s later.** The remaining over-commit is `SVC-REGRESSION` Bug 2's, not this row's. Full text moves to `todo-backlog.md`
 
