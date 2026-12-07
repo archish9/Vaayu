@@ -72,56 +72,91 @@ class PrefixCacheStore:
         # bury the first one.
         self._capacity_warned = False
 
+    def _select_locked(self, session_id, input_ids: list):
+        """The entry `lookup` would serve for `input_ids`, and at what length.
+
+        Called with `self._lock` held. Returns `(key, m,
+        refused_one_length)`; `key` is None when nothing is servable, and `refused_one_length` says that was because a one-length
+        entry was refused (`lookup` counts it as a recurrent partial miss,
+        not a plain miss). Moves NO counter and allocates nothing.
+        `lookup` and `peek_restore` both go through here, so they cannot
+        disagree about which entry serves or at what length."""
+        key = None
+        if session_id is not None and session_id in self._pool:
+            key = session_id
+        if key is None and self.auto_prefix_match:
+            # NOT gated on `session_id is None`. An explicit id that misses
+            # used to skip this branch entirely, so NAMING a session and
+            # missing was strictly worse than not naming it -- a full
+            # prefill where a usable prefix was sitting in the pool. Prefix
+            # reuse is this engine's largest measured lever (136-377x TTFT);
+            # a silent path to zero reuse is a defect, not a nuance.
+            best, best_m = None, 0
+            for k, e in self._pool.items():
+                m = longest_common_prefix(e.token_ids, input_ids)
+                if m > best_m:
+                    best, best_m = k, m
+            key = best
+        if key is None:
+            return None, 0, False
+        entry = self._pool[key]
+        m = longest_common_prefix(entry.token_ids, input_ids)
+        # A recurrent (linear-attention) entry is servable at exactly ONE
+        # length: the L positions its conv/recurrent state summarises. The
+        # KV half crops anywhere; the state half cannot be cropped at all,
+        # because it is a fixed-size summary with no per-token history. The
+        # caller's crop is min(m, prompt_len - 1) (_adopt_prefix_hit) and
+        # crop() itself takes a min, so the cache lands on L whenever that
+        # clamp is >= L. Refuse below it, and refuse any match that does not
+        # consume the WHOLE entry -- the latter is also what keeps `borrowed`
+        # False, so the raising copy_prefix stays unreachable. Stored entries
+        # always satisfy L == len(token_ids) - 1 (the last sampled token was
+        # never fed), so the second clause is an invariant guard: it fires
+        # only if some future store breaks that relationship.
+        # The same rule serves a cache that DECLARES itself one-length
+        # (DeepSeek-V4's preallocated window, S34): it cannot be cropped
+        # either, for a different reason, and `cache_is_one_length` is true
+        # for both.
+        from .batch import cache_is_one_length
+        if cache_is_one_length(entry.cache):
+            fed = entry.cache.get_seq_length()
+            if (m < len(entry.token_ids)
+                    or min(m, len(input_ids) - 1) < fed):
+                return None, 0, True
+        return key, m, False
+
+    def peek_restore(self, session_id, input_ids: list) -> tuple[int, int, int]:
+        """What `lookup` would serve, without serving it: `(match_len,
+        cap_start, n_kv_layers)`, or `(0, 0, 0)` when nothing is servable.
+
+        `cap_start` is the capacity a restore allocates (`max(seq_lens)` for a
+        compressed entry, else the live cache's length) and `n_kv_layers` the
+        number of layers that store KV. Non-destructive: no pop, no counters,
+        no allocation -- a compressed entry is NOT rebuilt. Selection is
+        `_select_locked`, the same code `lookup` runs."""
+        with self._lock:
+            key, m, _ = self._select_locked(session_id, input_ids)
+            if key is None:
+                return 0, 0, 0
+            cache = self._pool[key].cache
+            from .kv_compress import CompressedKV
+            if isinstance(cache, CompressedKV):
+                return (m, max(cache.seq_lens),
+                        len([s for s in cache.seq_lens if s > 0]))
+            return m, cache.get_seq_length(), len(cache.kv_layer_lengths())
+
     def lookup(self, session_id, input_ids: list, device=None):
         """Return (cache_or_None, match_len). A hit REMOVES the entry from the
         pool (checked out to the in-flight request); store() re-inserts it."""
         with self._lock:
             self.lookup_tokens += len(input_ids)
-            key = None
-            if session_id is not None and session_id in self._pool:
-                key = session_id
-            if key is None and self.auto_prefix_match:
-                # NOT gated on `session_id is None`. An explicit id that misses
-                # used to skip this branch entirely, so NAMING a session and
-                # missing was strictly worse than not naming it -- a full
-                # prefill where a usable prefix was sitting in the pool. Prefix
-                # reuse is this engine's largest measured lever (136-377x TTFT);
-                # a silent path to zero reuse is a defect, not a nuance.
-                best, best_m = None, 0
-                for k, e in self._pool.items():
-                    m = longest_common_prefix(e.token_ids, input_ids)
-                    if m > best_m:
-                        best, best_m = k, m
-                key = best
+            key, m, refused = self._select_locked(session_id, input_ids)
             if key is None:
                 self.misses += 1
+                if refused:
+                    self.recurrent_partial_misses += 1
                 return None, 0
             entry = self._pool[key]
-            m = longest_common_prefix(entry.token_ids, input_ids)
-            # A recurrent (linear-attention) entry is servable at exactly ONE
-            # length: the L positions its conv/recurrent state summarises. The
-            # KV half crops anywhere; the state half cannot be cropped at all,
-            # because it is a fixed-size summary with no per-token history. The
-            # caller's crop is min(m, prompt_len - 1) (_adopt_prefix_hit) and
-            # crop() itself takes a min, so the cache lands on L whenever that
-            # clamp is >= L. Refuse below it, and refuse any match that does not
-            # consume the WHOLE entry -- the latter is also what keeps `borrowed`
-            # False, so the raising copy_prefix stays unreachable. Stored entries
-            # always satisfy L == len(token_ids) - 1 (the last sampled token was
-            # never fed), so the second clause is an invariant guard: it fires
-            # only if some future store breaks that relationship.
-            # The same rule serves a cache that DECLARES itself one-length
-            # (DeepSeek-V4's preallocated window, S34): it cannot be cropped
-            # either, for a different reason, and `cache_is_one_length` is true
-            # for both.
-            from .batch import cache_is_one_length
-            if cache_is_one_length(entry.cache):
-                fed = entry.cache.get_seq_length()
-                if (m < len(entry.token_ids)
-                        or min(m, len(input_ids) - 1) < fed):
-                    self.misses += 1
-                    self.recurrent_partial_misses += 1
-                    return None, 0
             self.hits += 1
             self.matched_tokens += m
             # BORROWED, not checked out. A hit removes the entry because the
@@ -330,18 +365,28 @@ class PrefixCacheStore:
                         f"{self.compressions}pack/{self.decompressions}unpack")
             return out
 
-    def record_declined_restore(self, matched: int) -> None:
-        """Take back the HIT lookup() counted for a restore that was declined.
+    def record_declined_restore(self, matched: int, *, counted_hit: bool = True,
+                                prompt_len: int = 0) -> None:
+        """Account for a restore the caller's VRAM admission declined.
 
-        lookup() counts the hit before the caller's VRAM admission runs. A
-        declined restore prefills in full, so it is a MISS: leaving the hit in
-        place makes requests.jsonl claim `prefix_hit: true` with a full match
-        for a request that re-prefilled everything. `declines` keeps the signal
-        from being erased."""
+        With `counted_hit=True` (the default), lookup() already counted a HIT
+        before the caller's admission ran, so take it back: a declined restore
+        prefills in full, so it is a MISS, and leaving the hit in place makes
+        requests.jsonl claim `prefix_hit: true` with a full match for a request
+        that re-prefilled everything. `declines` keeps the signal from being
+        erased.
+
+        With `counted_hit=False` the decline came BEFORE lookup() ran, so
+        there is no hit to take back and no matched count to subtract; the
+        miss is simply counted, and `prompt_len` (the prompt's token count)
+        advances `lookup_tokens` as the skipped lookup() would have."""
         with self._lock:
-            self.hits -= 1
+            if counted_hit:
+                self.hits -= 1
+                self.matched_tokens -= matched
+            else:
+                self.lookup_tokens += prompt_len
             self.misses += 1
-            self.matched_tokens -= matched
             self.declines += 1
 
     def reset_stats(self) -> None:
