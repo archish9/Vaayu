@@ -6345,15 +6345,29 @@ class VaayuBaseModel(GenerationMixin):
                 cap_ceiling=planned_cap_ceiling(self)))
             # A compressed entry is rebuilt inside `lookup`, BEFORE the first tail
             # chunk -- so its peak is a MAX against the prefill's too, not a sum.
-            # It holds the entry's whole bf16 KV plus _reconstruct_split's K and V
-            # intermediates for the layer in hand: two layers' worth of the entry
-            # (kv_compress.py's reconstruction loop). An unreported layer count
-            # drops that refinement rather than dividing by it.
+            # It holds the entry's whole bf16 KV plus the transient of
+            # `turboquant.reconstruct` for the one K (or V) tensor in hand. Per
+            # ELEMENT of that tensor the buffers live at the peak are
+            # (turboquant.py): idx `unpack_codes(..).long()` int64 8 B (:198);
+            # `out` = codebook.float()[idx] @ rot.T float32 4 B (:199); the
+            # unpacked signs `s` float32 4 B (:201, :167-169); `s @ gauss.T`
+            # float32 4 B (:203); one more float32 temp for the add / norm
+            # product 4 B (:203-204) = 24 B, against bf16's 2 B per element.
+            # So the transient is 12x ONE tensor's bf16 size, and one tensor is
+            # entry / (2 * n_kv_layers) (K and V per layer). Rounded UP: an
+            # over-price declines a HIT that fits, an under-price OOMs one that
+            # does not. An unreported layer count drops the transient rather
+            # than dividing by it.
             rebuild_need = 0
             if compressed:
-                per_layer = 2.0 / int(n_kv_layers) if int(n_kv_layers) > 0 else 0.0
-                rebuild_need = int(shape.kv_per_token * int(cap_start)
-                                   * (1.0 + per_layer))
+                entry_bytes = int(shape.kv_per_token * int(cap_start))
+                transient = 0
+                if int(n_kv_layers) > 0:
+                    _bytes_per_elem_peak = 8 + 4 + 4 + 4 + 4   # turboquant.reconstruct
+                    _bf16_bytes_per_elem = 2
+                    transient = -(-entry_bytes * _bytes_per_elem_peak
+                                  // (_bf16_bytes_per_elem * 2 * int(n_kv_layers)))
+                rebuild_need = entry_bytes + transient
             need = max(prefill_need, rebuild_need)
             margin = int(getattr(self, "_expert_tier_margin_bytes", 0))
             target = need + margin

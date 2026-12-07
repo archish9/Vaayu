@@ -836,7 +836,7 @@ def test_retention_is_derived_from_the_tier_not_a_literal(geo, gpu, cuda_reads):
 def test_a_tiny_tail_on_a_huge_entry_is_priced_on_the_restore_not_the_tail(
         geo, cell, gpu, cuda_reads):
     """A compressed entry is rebuilt in VRAM inside `lookup`: its whole bf16 KV
-    plus two layers' worth of reconstruction intermediates. On a short tail that
+    plus the reconstruction transient of one tensor (12x its bf16 size). On a short tail that
     peak, not the tail prefill, is what the restore has to fit in."""
     call = RESTORE_CELLS[cell]
     shape = shape_for(geo)
@@ -849,7 +849,30 @@ def test_a_tiny_tail_on_a_huge_entry_is_priced_on_the_restore_not_the_tail(
                       call["cap_start"])
     if cell == "short_match_long_entry":
         assert need > tail, "premise: here the rebuild is the larger of the two"
-    assert need == max(need, tail)
+    assert need >= tail, "the rebuild is a max against the tail, never below it"
+    if cell == "one_token_tail":
+        assert need == tail, "premise: here the tail's own peak is the larger"
+
+
+@pytest.mark.parametrize("geo", ALL)
+def test_the_rebuild_peak_is_pinned_to_turboquant_reconstruct_widths(
+        geo, gpu, cuda_reads):
+    """Pins the exact byte figure. turboquant.reconstruct holds, per element of
+    ONE K (or V) tensor, an int64 idx (8) + float32 `out` (4) + float32 signs
+    (4) + float32 `s @ gauss` (4) + one float32 temp (4) = 24 B against bf16's
+    2 B -- 12x one tensor's bf16 size, and one tensor is entry/(2*n_kv_layers).
+    So rebuild = entry + ceil(entry * 6 / n_kv_layers). A change to the
+    multiplier has to change this number on purpose."""
+    call = RESTORE_CELLS["short_match_long_entry"]
+    shape = shape_for(geo)
+    n = GEOMETRIES[geo]["kv_layers"]
+    entry = int(shape.kv_per_token * call["cap_start"])
+    tier = FakeTier(2 * GB, gpu)
+    m = _hit_model(shape, tier)
+    need = _priced(m, tier, gpu, n_kv_layers=n, compressed=True, **call)
+    assert need == entry + -(-entry * 6 // n)
+    assert need > _tail_need(shape, m, call["prompt_len"], call["match_len"],
+                             call["cap_start"]), "premise: the rebuild dominates"
 
 
 @pytest.mark.parametrize("cell", list(RESTORE_CELLS))
