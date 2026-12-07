@@ -12,6 +12,7 @@ a StoppingCriteria (transformers path) and by the while-loop condition
 (speculative path, which has no criteria support of its own).
 """
 import asyncio
+import json
 import threading
 import time
 
@@ -428,3 +429,126 @@ def test_the_row_reports_how_long_the_cancel_waited(tmp_path, route):
     clean, _ = _prefill_cancel_rows(tmp_path / "b", route,
                                     RuntimeError("x"), cancel_reason=None)
     assert clean[0]["cancel_honoured_at_s"] is None
+
+
+# ── a cancelled prefill is not a server fault: the status at the route ───────
+#
+# MEASURED 2026-12-07 before this was fixed, through real uvicorn + real
+# starlette with only the engine faked: `stream: false` served
+# `HTTP/1.1 500 Internal Server Error` with uvicorn's own plain-text body (not
+# Vaayu's JSON error shape) and `connection: close`, because
+# `PrefillCancelled` is a BaseException -- starlette's ServerErrorMiddleware
+# catches only `Exception` (starlette 1.6.0, errors.py:165), so it reaches
+# uvicorn's `except BaseException` (0.52.3, httptools_impl.py:425) which sends
+# a 500 when the response has not started. A shutdown is not a server error.
+
+BODY_CANCEL = {"model": "vaayu", "messages": [{"role": "user", "content": "hi"}]}
+_CANCEL_MSG = "prefill cancelled before layer model.layers.51 (13000 positions)"
+
+
+def _prefill_cancel_client(reason):
+    """A TestClient over an engine that does exactly what a cancelled prefill
+    does: the reason is recorded on the request's meter (as `cancel_all` and
+    `_watch_disconnect` record it, through the route's own CancelToken) and the
+    forward then raises `PrefillCancelled` out of generate()/stream()."""
+    from fastapi.testclient import TestClient
+
+    from vaayu.server.app import ServerConfig, create_app
+    from vaayu.vaayu_base import PrefillCancelled
+
+    from .test_server_app import FakeEngine
+
+    class _Engine(FakeEngine):
+        async def generate(self, req, cancel=None, prepared=None, meter=None):
+            if reason is not None:
+                cancel.cancel(reason)
+            raise PrefillCancelled(_CANCEL_MSG)
+
+        async def stream(self, req, cancel=None, prepared=None, meter=None):
+            if reason is not None:
+                cancel.cancel(reason)
+            raise PrefillCancelled(_CANCEL_MSG)
+            yield ("delta", "")        # pragma: no cover -- makes this a generator
+
+    cfg = ServerConfig(model_path="unused", require_session_id=False,
+                       capture_stdio=False, sse_keepalive_s=0.0)
+    return TestClient(create_app(config=cfg, engine=_Engine()))
+
+
+# `shutdown` is the one reason with somebody still listening, so it is the one
+# whose status a client acts on. The other two mean the socket is already gone.
+@pytest.mark.parametrize("reason,status,kind", [
+    ("shutdown", 503, "server_shutting_down"),
+    ("client_disconnected", 499, "client_closed_request"),
+    ("stream_closed", 499, "client_closed_request"),
+    (None, 503, "server_shutting_down"),
+])
+def test_a_cancelled_prefill_is_a_deliberate_status_not_a_500(reason, status, kind):
+    with _prefill_cancel_client(reason) as c:
+        r = c.post("/v1/chat/completions", json=dict(BODY_CANCEL, stream=False))
+    assert r.status_code == status, r.text
+    body = r.json()
+    assert body["error"]["type"] == kind
+    # Vaayu's JSON error shape, not uvicorn's plain-text 500 body.
+    assert isinstance(body["error"]["message"], str) and body["error"]["message"]
+
+
+def test_a_shutdown_cancel_carries_retry_after_like_a_full_queue_does():
+    # Same promise `QueueFull` already makes: this one is worth retrying.
+    with _prefill_cancel_client("shutdown") as c:
+        r = c.post("/v1/chat/completions", json=dict(BODY_CANCEL, stream=False))
+    assert r.status_code == 503
+    assert r.headers["retry-after"] == "5"
+
+
+def test_a_client_gone_cancel_carries_no_retry_after():
+    with _prefill_cancel_client("client_disconnected") as c:
+        r = c.post("/v1/chat/completions", json=dict(BODY_CANCEL, stream=False))
+    assert r.status_code == 499
+    assert "retry-after" not in r.headers
+
+
+def test_the_route_writes_no_second_row_for_a_cancelled_prefill(monkeypatch):
+    # The engine's own `finally` already wrote this request's `cancelled` row
+    # (it owns the row the moment an ("error", ...) item arrives), so a row
+    # from the route would double-count it -- and the invariant the
+    # PREFILL-IGNORES-CANCEL on-device run proved is arrivals == requests.
+    from vaayu.server import app as app_mod
+
+    calls = []
+    monkeypatch.setattr(app_mod, "_refusal_row",
+                        lambda *a, **k: calls.append(k.get("finish")))
+    for stream in (False, True):
+        with _prefill_cancel_client("shutdown") as c:
+            c.post("/v1/chat/completions", json=dict(BODY_CANCEL, stream=stream))
+    assert calls == [], f"the route wrote a row the engine already owns: {calls}"
+
+
+def _sse_frames(raw: str):
+    return [l[len("data: "):] for l in raw.splitlines()
+            if l.startswith("data: ")]
+
+
+def test_a_cancelled_prefill_mid_stream_ends_with_an_error_frame_then_done():
+    # The headers are already out (the queue/prefill keepalive chunk started
+    # the response), so HTTP cannot carry the status -- the client gets a
+    # readable error FRAME instead of a truncated stream and a closed socket.
+    with _prefill_cancel_client("shutdown") as c:
+        r = c.post("/v1/chat/completions", json=dict(BODY_CANCEL, stream=True))
+    assert r.status_code == 200          # cannot be otherwise: headers are sent
+    frames = _sse_frames(r.text)
+    assert frames[-1] == "[DONE]"
+    err = json.loads(frames[-2])
+    assert err["error"]["type"] == "server_shutting_down"
+
+
+def test_both_routes_report_the_same_reason_the_same_way():
+    # One mapping, read twice: a status/type that differs by route is a client
+    # bug waiting to happen.
+    with _prefill_cancel_client("client_disconnected") as c:
+        plain = c.post("/v1/chat/completions",
+                       json=dict(BODY_CANCEL, stream=False)).json()
+        streamed = c.post("/v1/chat/completions",
+                          json=dict(BODY_CANCEL, stream=True)).text
+    frame = json.loads(_sse_frames(streamed)[-2])
+    assert frame["error"] == plain["error"]

@@ -408,6 +408,38 @@ def _error(status: int, message: str, kind: str, headers=None):
                         content={"error": {"message": message, "type": kind}})
 
 
+# The cancel reasons that can reach a RUNNING prefill: `shutdown` (cancel_all,
+# from the signal handler), `client_disconnected` (`_watch_disconnect`) and
+# `stream_closed` (`_sse`'s own teardown). Only `shutdown` still has somebody
+# listening, so only its status is ever acted on -- but none of the three may
+# be a 500: a prefill the server stopped is not a fault of the request's.
+_CANCEL_CLIENT_GONE = ("client_disconnected", "stream_closed")
+
+
+def _prefill_cancel_status(meter):
+    """`(status, kind, message)` for a prefill the server stopped mid-forward.
+
+    Read off the meter's `cancel_reason`, not the exception: the exception says
+    WHERE the prefill stopped (which layer, how many positions -- the
+    dispatcher's own WARNING logs that), the meter says WHY, and why is what
+    decides the status. A reason of None has never been observed with a prefill
+    in flight; it is grouped with `shutdown` because "the server stopped it" is
+    the honest reading of a cancel nobody labelled.
+
+    One mapping, called from both routes, so the status a client acts on cannot
+    differ from the reason the SSE frame reports.
+    """
+    reason = getattr(meter, "cancel_reason", None) if meter is not None else None
+    if reason in _CANCEL_CLIENT_GONE:
+        # The code and the wording the dropped-job tail below already uses for
+        # a client that left (499 is nginx's convention; nobody reads it).
+        return (499, "client_closed_request",
+                "client closed the connection; generation was stopped")
+    return (503, "server_shutting_down",
+            "the server is shutting down; this request was cancelled during "
+            "prefill, before any output")
+
+
 def _refusal_row(engine, req, exc_type, message, *, stream: bool,
                  finish: str = "refused", meter=None) -> None:
     """A row for a request that ended BEFORE generation.
@@ -1124,6 +1156,28 @@ def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
                              finish="error", meter=meter)
             return _error(500, f"{type(ex).__name__}: {ex}", "internal_error")
         except BaseException as ex:                   # noqa: BLE001 -- re-raised
+            from ..vaayu_base import PrefillCancelled
+            if isinstance(ex, PrefillCancelled):
+                # A prefill the server itself stopped. Letting it propagate
+                # here served HTTP 500 with uvicorn's plain-text body
+                # (MEASURED: starlette's ServerErrorMiddleware catches only
+                # `Exception`, so a BaseException reaches uvicorn's
+                # `except BaseException`, which 500s a response that has not
+                # started) -- which told a client still waiting on
+                # `stream: false` that its request faulted the server. The
+                # exception is NOT re-raised: the dispatcher already handled
+                # its own copy in another task (it logs a WARNING naming the
+                # layer and keeps running), so this frame's copy is an error
+                # payload off `job.out`, not a cancellation of this task.
+                if not engine_owns_the_row:
+                    # Only reachable as a ("dispatch_error", ...) fan-out from
+                    # a batch the engine never entered -- no row behind it.
+                    _refusal_row(e, req, None, None, stream=False,
+                                 finish="cancelled", meter=meter)
+                status, kind, message = _prefill_cancel_status(meter)
+                return _error(status, message, kind,
+                              headers={"Retry-After": "5"} if status == 503
+                              else None)
             # `_sse` has had this clause all along; this route did not, so a
             # BaseException walked out with no row. Two ways in, both real:
             # this ASGI task cancelled while waiting on `job.out`, and the
@@ -1207,10 +1261,13 @@ def _chunk(cid, created, model_name, *, delta, finish=None, usage=None,
 _DONE = "data: [DONE]\n\n"
 
 
-def _error_event(ex, kind: str = "internal_error") -> str:
-    payload = {"error": {"message": f"{type(ex).__name__}: {ex}",
-                         "type": kind}}
+def _message_event(message: str, kind: str) -> str:
+    payload = {"error": {"message": message, "type": kind}}
     return f"data: {json.dumps(payload)}\n\n"
+
+
+def _error_event(ex, kind: str = "internal_error") -> str:
+    return _message_event(f"{type(ex).__name__}: {ex}", kind)
 
 
 async def _sse(engine, req, model_name, warning, cancel=None, session_id=None,
@@ -1528,6 +1585,28 @@ async def _sse(engine, req, model_name, warning, cancel=None, session_id=None,
         _wrote(_DONE)
         return
     except BaseException as ex:                        # noqa: BLE001 -- re-raised
+        from ..vaayu_base import PrefillCancelled
+        if isinstance(ex, PrefillCancelled):
+            # The headers left long ago (the queue/prefill keepalive chunk
+            # started the response), so HTTP cannot carry the status the
+            # non-streaming route returns -- this stream is a 200 whatever
+            # happens. What it CAN carry is the same reason, in a frame, and a
+            # terminating [DONE] instead of a truncated stream and a closed
+            # transport. Unlike GeneratorExit below, a yield here is sound:
+            # `shutdown` is the reason that reaches a client still reading.
+            # TRADE-OFF, accepted deliberately (user's call, 2026-12-07): a
+            # client that ignores an `error` frame now sees a clean, empty 200
+            # where it used to see a broken transfer. `finish: cancelled` on
+            # the engine's row is the other half of the answer, and the open
+            # `MIDSTREAM-ERROR-SERVES-HTTP-200` row owns the general case.
+            owed = (None, None, "cancelled")
+            _, kind, message = _prefill_cancel_status(meter)
+            ev = _message_event(message, kind)
+            yield ev
+            _wrote(ev)
+            yield _DONE
+            _wrote(_DONE)
+            return
         # GeneratorExit (Starlette closing an abandoned stream) and
         # CancelledError (the ASGI task cancelled while this request waited on
         # a slot) are BaseExceptions, so the clause above misses both -- and

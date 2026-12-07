@@ -356,6 +356,14 @@ fragments. While the model writes it, the stream carries empty heartbeat chunks 
 
 Closing the connection stops generation within about a second.
 
+A request that is still in prefill when the server is told to stop is cancelled there, and
+the server says so rather than reporting a fault of its own: `stream: false` gets **`503`
+with `Retry-After` and `"type": "server_shutting_down"`** — retry it. `stream: true` cannot
+be given a status (the headers are already sent), so it gets a final error event carrying
+the same message, then `data: [DONE]`. The openai and langchain-openai clients raise on
+both. A request whose own client had already gone away gets `499` instead; nothing is
+listening on that socket by then.
+
 ## 7. Making it faster
 
 In order of effect:
@@ -420,7 +428,9 @@ A weighted drafter is refused on MoE models when it does not fit.
 | `400` about tools | the model's template does not support tools |
 | `400` or a startup warning naming `encoding/encoding_dsv4.py` | download the model's full repository including `encoding/` |
 | `422` on `n` | only `n=1` |
-| `503` | queue full; retry |
+| `503` with `"type": "server_busy"` | queue full; retry |
+| `503` with `"type": "server_shutting_down"` | the server was stopped while this request was still in prefill; retry once it is back |
+| `499` | your own client had already closed the connection |
 | non-streaming request times out | use `stream: true` or set `max_tokens` |
 | much slower than expected | check `MAX_PINNED_LAYERS = -1`, other GPU processes, and the [setup guide](setup_and_speed_guide.md) |
 | `/health` says `"prefix_cache": "disabled"` | set `KV_CACHE_MODE = "auto"` |
