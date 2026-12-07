@@ -125,6 +125,20 @@ class PrefixCacheStore:
                 return None, 0, True
         return key, m, False
 
+    @staticmethod
+    def _kv_layer_count(cache) -> int:
+        """Layers of a live `cache` that store KV, read without allocating.
+        `kv_layer_lengths()` when the cache has it; else the `key_cache`
+        entries with a non-empty position dimension; else 0 (unknown -- a
+        valid answer, the caller then skips its per-layer refinement). Some
+        poolable caches (DeepSeek-V4's one-length window) expose neither."""
+        if hasattr(cache, "kv_layer_lengths"):
+            return len(cache.kv_layer_lengths())
+        try:
+            return len([t for t in cache.key_cache if t.shape[-2] > 0])
+        except (AttributeError, TypeError, IndexError):
+            return 0
+
     def peek_restore(self, session_id, input_ids: list) -> tuple[int, int, int]:
         """What `lookup` would serve, without serving it: `(match_len,
         cap_start, n_kv_layers)`, or `(0, 0, 0)` when nothing is servable.
@@ -143,7 +157,7 @@ class PrefixCacheStore:
             if isinstance(cache, CompressedKV):
                 return (m, max(cache.seq_lens),
                         len([s for s in cache.seq_lens if s > 0]))
-            return m, cache.get_seq_length(), len(cache.kv_layer_lengths())
+            return m, cache.get_seq_length(), self._kv_layer_count(cache)
 
     def lookup(self, session_id, input_ids: list, device=None):
         """Return (cache_or_None, match_len). A hit REMOVES the entry from the

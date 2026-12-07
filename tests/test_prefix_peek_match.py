@@ -218,3 +218,35 @@ def test_peek_restore_mutates_nothing():
                 pool.matched_tokens, pool.lookup_tokens,
                 pool.recurrent_partial_misses, pool.decompressions,
                 pool._current_bytes) == counters
+
+
+class _BareCache:
+    """Poolable, but exposes neither kv_layer_lengths nor key_cache (as
+    DeepSeek-V4's one-length cache does)."""
+    is_one_length = True
+
+    def to_cpu(self):
+        pass
+
+    def resident_bytes(self):
+        return 1024
+
+    def get_seq_length(self, layer_idx=0):
+        return 4
+
+
+def test_peek_restore_on_a_cache_with_no_layer_introspection_reports_zero_layers():
+    pool = PrefixCacheStore(budget_bytes=10 ** 9)
+    pool.store("a", [1, 2, 3, 4, 5], _BareCache())
+    assert pool.peek_restore("a", [1, 2, 3, 4, 5, 6]) == (5, 4, 0)
+
+
+def test_peek_restore_falls_back_to_key_cache_for_the_layer_count():
+    class KeyCacheOnly(_BareCache):
+        is_one_length = False
+        key_cache = [torch.zeros(1, 2, 4, 8), torch.zeros(1, 2, 0, 8),
+                     torch.zeros(1, 2, 4, 8)]
+
+    pool = PrefixCacheStore(budget_bytes=10 ** 9)
+    pool.store("a", [1, 2, 3, 4, 5], KeyCacheOnly())
+    assert pool.peek_restore("a", [1, 2, 3, 9]) == (3, 4, 2)
