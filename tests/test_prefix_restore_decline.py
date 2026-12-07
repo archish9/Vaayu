@@ -11,8 +11,15 @@ from vaayu.vaayu_base import VaayuBaseModel
 
 
 class _Kv:
-    def __init__(self):
+    def __init__(self, seq_len=10):
         self.calls = []
+        self.seq_len = int(seq_len)
+
+    def get_seq_length(self, layer_idx: int = 0) -> int:
+        """The capacity the restore has already allocated -- what
+        _adopt_prefix_hit hands the guard as `cap_start`, the cache being
+        rebuilt and in hand by then."""
+        return self.seq_len
 
     def to_device(self, device):
         self.calls.append(("to_device", device))
@@ -32,8 +39,8 @@ class _Writer:
 def _model(admit, store=None):
     asked = []
 
-    def guard(kv, prompt_len):
-        asked.append(prompt_len)
+    def guard(prompt_len, match_len, cap_start, n_kv_layers, *, compressed):
+        asked.append((prompt_len, match_len, cap_start, n_kv_layers, compressed))
         return admit
 
     return SimpleNamespace(
@@ -66,7 +73,10 @@ def test_a_declined_restore_returns_zero_and_never_moves_the_cache(monkeypatch):
     kv, m = _Kv(), _model(False)
     assert _adopt(m, kv, match_len=10, prompt_len=12) == 0
     assert kv.calls == []
-    assert m.asked == [12], "the guard prices the PROMPT, not the matched prefix"
+    assert m.asked == [(12, 10, 10, 0, False)], \
+        ("the guard is handed the prompt, the match and the restored "
+         "cache's own capacity; the cache is in hand, so no rebuild "
+         "is owed")
 
 
 def test_a_declined_restore_does_not_truncate_the_on_disk_record(monkeypatch):
@@ -102,7 +112,10 @@ def test_an_admitted_restore_is_unchanged(monkeypatch):
     kv, m = _Kv(), _model(True)
     assert _adopt(m, kv, match_len=12, prompt_len=12) == 11   # clamped
     assert kv.calls == [("to_device", "cpu"), ("crop", 11)]
-    assert m.asked == [12], "the guard prices the PROMPT, not the matched prefix"
+    assert m.asked == [(12, 12, 10, 0, False)], \
+        ("the guard is handed the prompt, the match and the restored "
+         "cache's own capacity; the cache is in hand, so no rebuild "
+         "is owed")
     assert m._kv_writer.truncates == [("s", 11)]
     assert seen == []
 
@@ -158,7 +171,7 @@ def test_generate_runs_a_declined_hit_as_a_fresh_miss(monkeypatch, capsys):
     model.running_device = "cpu"
     model._prefix_cache = pc
     model._kv_writer = _Writer()
-    model._admit_prefix_restore = lambda kv, n: False
+    model._admit_prefix_restore = lambda *a, **k: False
     model._assert_context_fits = lambda *a, **k: None
     model._create_kv_cache = lambda: _FRESH
     model._persist_and_store = lambda *a, **k: None
@@ -184,7 +197,7 @@ def test_speculative_generate_runs_a_declined_hit_as_a_fresh_miss(
     pc = _parked_pool()
     handed = _spy_pool_cache(pc)
     model = _FakeSpecModel(pc)
-    model._admit_prefix_restore = lambda kv, n: False
+    model._admit_prefix_restore = lambda *a, **k: False
     fresh = _FakeSpecCache(seq_len=0)
     model._create_kv_cache = lambda: fresh
     forwards = []
@@ -210,7 +223,7 @@ def test_speculative_generate_does_not_re_park_a_declined_entry_on_abort(
     the pool, so the except handler re-parking it would park it twice."""
     pc = _parked_pool()
     model = _FakeSpecModel(pc)
-    model._admit_prefix_restore = lambda kv, n: False
+    model._admit_prefix_restore = lambda *a, **k: False
     calls = []
     real = prefix_cache.restore_on_abort
 

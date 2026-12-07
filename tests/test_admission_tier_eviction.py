@@ -10,6 +10,7 @@ what covers the shortfall and decides again. The reserve clamp is untouched.
 Pure: real predict_peak_vram, real _assert_context_fits, a stand-in model and tier,
 patched torch.cuda readings (the pattern of test_batch_admission_prefill_form.py).
 """
+import dataclasses
 import types
 
 import pytest
@@ -508,14 +509,6 @@ def test_the_wrapper_replans_a_refusal_once_with_one_eviction_per_plan(name, gpu
 
 # --- _admit_prefix_restore: a prefix-HIT restore charged against driver-free VRAM ---
 
-class _Kv:
-    def __init__(self, nbytes=1 * GB):
-        self._n = int(nbytes)
-
-    def resident_bytes(self):
-        return self._n
-
-
 def _fake_restore_model(tier, shape, margin=0):
     m = VaayuBaseModel.__new__(VaayuBaseModel)
     m._expert_vram_cache = tier
@@ -544,9 +537,23 @@ def cuda_reads(gpu, monkeypatch):
 RESTORE_MARGIN = 128 * MB
 
 
+# A plain HIT as `peek_restore` reports one: half the prompt matched, the entry's
+# capacity at the match, nothing compressed. The pricing itself is covered by the
+# tests at the end of the file; these drive the eviction/cap/_rebase_cut mechanics.
+RESTORE_MATCH = N_TOKENS // 2
+
+
+def _restore_call(name, **over):
+    call = dict(prompt_len=N_TOKENS, match_len=RESTORE_MATCH,
+                cap_start=RESTORE_MATCH, n_kv_layers=GEOMETRIES[name]["kv_layers"],
+                compressed=False)
+    call.update(over)
+    return call
+
+
 def _restore_need(name):
-    import dataclasses
-    return predict_peak_vram(dataclasses.replace(shape_for(name), N=1), N_TOKENS)
+    return predict_peak_vram(dataclasses.replace(shape_for(name), N=1), N_TOKENS,
+                             start_done=RESTORE_MATCH, start_cap=RESTORE_MATCH)
 
 
 @pytest.mark.parametrize("geo", ALL)
@@ -554,7 +561,7 @@ def test_restore_admits_without_touching_the_tier_when_free_covers_it(geo, gpu, 
     gpu["free"] = _restore_need(geo) + RESTORE_MARGIN + 1
     tier = FakeTier(2 * GB, gpu)
     m = _fake_restore_model(tier, shape_for(geo), RESTORE_MARGIN)
-    assert m._admit_prefix_restore(_Kv(), N_TOKENS) is True
+    assert m._admit_prefix_restore(**_restore_call(geo)) is True
     assert tier.calls == [] and tier.set_budget_calls == []
 
 
@@ -565,7 +572,7 @@ def test_restore_evicts_exactly_the_shortfall_then_admits(geo, gpu, cuda_reads, 
     gpu["free"] = target - short
     tier = FakeTier(2 * GB, gpu)
     m = _fake_restore_model(tier, shape_for(geo), RESTORE_MARGIN)
-    assert m._admit_prefix_restore(_Kv(), N_TOKENS) is True
+    assert m._admit_prefix_restore(**_restore_call(geo)) is True
     assert tier.calls == [target]
     assert tier.set_budget_calls == [2 * GB - short]
     assert m._rebase_cut == short
@@ -577,7 +584,7 @@ def test_restore_declines_when_the_eviction_frees_less_than_asked(geo, gpu, cuda
     gpu["free"] = _restore_need(geo) + RESTORE_MARGIN - 512 * MB
     tier = FakeTier(2 * GB, gpu, fraction=0.3)
     m = _fake_restore_model(tier, shape_for(geo), RESTORE_MARGIN)
-    assert m._admit_prefix_restore(_Kv(), N_TOKENS) is False
+    assert m._admit_prefix_restore(**_restore_call(geo)) is False
 
 
 @pytest.mark.parametrize("geo", ALL)
@@ -585,7 +592,7 @@ def test_restore_declines_without_capping_an_empty_tier(geo, gpu, cuda_reads):
     gpu["free"] = _restore_need(geo) + RESTORE_MARGIN - 512 * MB
     tier = FakeTier(0, gpu, budget=3 * GB)
     m = _fake_restore_model(tier, shape_for(geo), RESTORE_MARGIN)
-    assert m._admit_prefix_restore(_Kv(), N_TOKENS) is False
+    assert m._admit_prefix_restore(**_restore_call(geo)) is False
     assert tier.set_budget_calls == [] and m._rebase_cut == 0
 
 
@@ -594,14 +601,14 @@ def test_restore_does_not_cap_the_budget_on_a_decline(geo, gpu, cuda_reads):
     gpu["free"] = _restore_need(geo) + RESTORE_MARGIN - 512 * MB
     tier = FakeTier(2 * GB, gpu, fraction=0.3, budget=3 * GB)
     m = _fake_restore_model(tier, shape_for(geo), RESTORE_MARGIN)
-    assert m._admit_prefix_restore(_Kv(), N_TOKENS) is False
+    assert m._admit_prefix_restore(**_restore_call(geo)) is False
     assert tier.budget_bytes == 3 * GB and tier.set_budget_calls == []
     assert m._rebase_cut == 0
 
 
 def test_restore_is_a_noop_without_a_tier(gpu, cuda_reads, capsys):
     m = _fake_restore_model(None, shape_for(ALL[0]))
-    assert m._admit_prefix_restore(_Kv(), N_TOKENS) is True
+    assert m._admit_prefix_restore(**_restore_call(ALL[0])) is True
     assert cuda_reads["n"] == 0
     assert capsys.readouterr().out == ""
 
@@ -610,7 +617,7 @@ def test_restore_is_a_noop_without_cuda(gpu, cuda_reads, monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     tier = FakeTier(2 * GB, gpu)
     m = _fake_restore_model(tier, shape_for(ALL[0]))
-    assert m._admit_prefix_restore(_Kv(), N_TOKENS) is True
+    assert m._admit_prefix_restore(**_restore_call(ALL[0])) is True
     assert cuda_reads["n"] == 0
     assert tier.calls == [] and tier.set_budget_calls == []
 
@@ -619,7 +626,7 @@ def test_restore_is_a_noop_on_an_elastic_tier_load(gpu, cuda_reads):
     tier = FakeTier(2 * GB, gpu)
     m = _fake_restore_model(tier, shape_for(ALL[0]))
     m._elastic_tier = object()
-    assert m._admit_prefix_restore(_Kv(), N_TOKENS) is True
+    assert m._admit_prefix_restore(**_restore_call(ALL[0])) is True
     assert cuda_reads["n"] == 0
     assert tier.calls == [] and tier.set_budget_calls == []
 
@@ -627,20 +634,21 @@ def test_restore_is_a_noop_on_an_elastic_tier_load(gpu, cuda_reads):
 def test_restore_admits_when_the_shape_is_missing(gpu, cuda_reads):
     tier = FakeTier(2 * GB, gpu)
     m = _fake_restore_model(tier, None)
-    assert m._admit_prefix_restore(_Kv(), N_TOKENS) is True
+    assert m._admit_prefix_restore(**_restore_call(ALL[0])) is True
     assert cuda_reads["n"] == 0
     assert tier.calls == [] and tier.set_budget_calls == []
 
 
 @pytest.mark.parametrize("geo", ALL)
 def test_restore_charges_the_forward_not_just_the_kv(geo, gpu, cuda_reads):
-    kv = _Kv(64 * MB)
     gpu["free"] = 0
+    shape = shape_for(geo)
     tier = FakeTier(2 * GB, gpu)
-    m = _fake_restore_model(tier, shape_for(geo), 0)
-    m._admit_prefix_restore(kv, N_TOKENS)
+    m = _fake_restore_model(tier, shape, 0)
+    m._admit_prefix_restore(**_restore_call(geo))
     assert tier.calls and tier.calls[0] == _restore_need(geo)
-    assert tier.calls[0] > kv.resident_bytes()
+    assert tier.calls[0] > shape.kv_per_token * RESTORE_MATCH, \
+        "the tail prefill's own working set, not just the entry's bytes"
 
 
 @pytest.mark.parametrize("geo", ALL)
@@ -651,7 +659,7 @@ def test_restore_adds_its_cut_to_an_outstanding_rebase_cut(geo, gpu, cuda_reads)
     tier = FakeTier(2 * GB, gpu)
     m = _fake_restore_model(tier, shape_for(geo), RESTORE_MARGIN)
     m._rebase_cut = 500 * MB
-    assert m._admit_prefix_restore(_Kv(), N_TOKENS) is True
+    assert m._admit_prefix_restore(**_restore_call(geo)) is True
     assert m._rebase_cut == 500 * MB + short
 
 
@@ -665,7 +673,7 @@ def test_restore_declines_when_a_reading_raises(geo, gpu, cuda_reads, monkeypatc
         raise RuntimeError("driver gone")
 
     monkeypatch.setattr(torch.cuda, "mem_get_info", boom)
-    assert m._admit_prefix_restore(_Kv(), N_TOKENS) is False
+    assert m._admit_prefix_restore(**_restore_call(geo)) is False
     assert m._rebase_cut == 0 and tier.set_budget_calls == []
 
 
@@ -688,8 +696,208 @@ def test_restore_cut_is_temporary_so_it_leaves_the_layer_range_alone(
     m._moe_geometry, m._moe_blocks = model_moe._moe_geometry, model_moe._moe_blocks
     sentinel = object()
     m._vram_cacheable_layers = sentinel
-    assert m._admit_prefix_restore(_Kv(), N_TOKENS) is True
+    assert m._admit_prefix_restore(**_restore_call(ALL[0])) is True
     assert tier.set_budget_calls == [ws - short]
     assert m._rebase_cut == short
     assert m._vram_cacheable_layers is sentinel
     assert "partial caching" not in capsys.readouterr().out
+
+
+# --- the guard prices what a HIT actually runs: the tail, its retention, its rebuild ---
+
+# The first decline of logs/run-2026-12-04T08-38-15Z (design §1): a 13403-of-20027
+# HIT on MiniMax-M2.7 at max_seq_len 32768, priced as a cold prefill of all 20027.
+HIT_PROMPT_LEN = 20027
+HIT_MATCH_LEN = 13403
+HIT_CAP_START = 13403
+HIT_MAX_SEQ_LEN = 32768
+
+
+def _hit_model(shape, tier, margin=0, max_seq_len=HIT_MAX_SEQ_LEN, **attrs):
+    """A restore-guard fake carrying a plan, so `planned_cap_ceiling` resolves."""
+    m = _fake_restore_model(tier, shape, margin)
+    m._vram_plan = types.SimpleNamespace(max_seq_len=max_seq_len)
+    for name, value in attrs.items():
+        setattr(m, name, value)
+    return m
+
+
+def _dense_model(shape):
+    """A dense model's surface for the guard: a plan shape, and NO expert tier --
+    so neither the tier's planned budget nor the driver may be read."""
+    class _Dense:
+        _admit_prefix_restore = VaayuBaseModel._admit_prefix_restore
+        _vram_shape = shape
+
+        @property
+        def _expert_tier_planned_budget(self):
+            raise AssertionError("a dense model has no tier to charge retention to")
+
+    return _Dense()
+
+
+def _priced(m, tier, gpu, **call):
+    """The `need` the guard computed, read off the eviction target it asked for.
+
+    With driver-free 0 and margin 0 the target IS the need, so this observes the
+    figure without the guard having to admit."""
+    gpu["free"] = 0
+    m._admit_prefix_restore(**call)
+    assert tier.calls, "premise: a shortfall, so the guard priced and evicted"
+    return tier.calls[0]
+
+
+def _tail_need(shape, m, prompt_len, match_len, cap_start, retention=0):
+    """What `predict_peak_vram` says a prefill RESUMING from the entry costs."""
+    from vaayu.vaayu_base import planned_cap_ceiling
+    return predict_peak_vram(
+        dataclasses.replace(shape, N=1,
+                            resident_expert_bytes=max(shape.resident_expert_bytes,
+                                                      int(retention))),
+        prompt_len, start_done=match_len, start_cap=cap_start,
+        cap_ceiling=planned_cap_ceiling(m))
+
+
+@pytest.mark.parametrize("geo", ALL)
+def test_the_restore_is_priced_on_the_unmatched_tail(geo, gpu, cuda_reads):
+    """A HIT prefills the tail from the entry's capacity, not the whole prompt
+    from nothing -- so the need lands BELOW the cold figure the guard used to
+    charge, and exactly on the resumed one."""
+    shape = shape_for(geo)
+    tier = FakeTier(2 * GB, gpu)
+    m = _hit_model(shape, tier)
+    need = _priced(m, tier, gpu, prompt_len=HIT_PROMPT_LEN, match_len=HIT_MATCH_LEN,
+                   cap_start=HIT_CAP_START, n_kv_layers=GEOMETRIES[geo]["kv_layers"],
+                   compressed=False)
+    cold = predict_peak_vram(dataclasses.replace(shape, N=1), HIT_PROMPT_LEN)
+    assert need == _tail_need(shape, m, HIT_PROMPT_LEN, HIT_MATCH_LEN, HIT_CAP_START)
+    assert need < cold, "the cold figure is what the false declines were priced on"
+
+
+# Two cells for the rebuild term. The first is the design's §7.1b example -- a
+# one-token tail on an entry the size of the prompt, where the tail's own
+# doubling dominates. The second is a short match on a LONG entry, where the
+# rebuild's peak is the larger of the two and the max is exercised in that
+# direction; both are what `peek_restore` can hand the guard.
+RESTORE_CELLS = {
+    "one_token_tail": dict(prompt_len=13401, match_len=13400, cap_start=13400),
+    "short_match_long_entry": dict(prompt_len=1001, match_len=1000, cap_start=13400),
+}
+
+
+@pytest.mark.parametrize("geo", ALL)
+def test_retention_is_charged_as_a_max_not_a_sum(geo, gpu, cuda_reads):
+    """The tail prefill's expert retention and its last chunk's logits never
+    coexist, so the larger sets the peak. With the tier figure dominating, the
+    logits term moves the need by nothing -- and the need lands below the sum."""
+    retention = 3 * GB
+    base = shape_for(geo)
+    needs = []
+    for head_bytes in (0, retention // 4, retention // 2):
+        shape = dataclasses.replace(base, head_bytes=head_bytes)
+        tier = FakeTier(2 * GB, gpu)
+        m = _hit_model(shape, tier, _expert_tier_planned_budget=retention)
+        needs.append(_priced(m, tier, gpu, prompt_len=HIT_PROMPT_LEN,
+                             match_len=HIT_MATCH_LEN, cap_start=HIT_CAP_START,
+                             n_kv_layers=GEOMETRIES[geo]["kv_layers"],
+                             compressed=False))
+        assert head_bytes < retention, "premise: the logits term stays under the tier's"
+    assert len(set(needs)) == 1, "a sum would move the need with the logits term"
+    summed = _tail_need(base, m, HIT_PROMPT_LEN, HIT_MATCH_LEN,
+                        HIT_CAP_START) + retention
+    assert needs[0] == _tail_need(base, m, HIT_PROMPT_LEN, HIT_MATCH_LEN,
+                                  HIT_CAP_START, retention=retention)
+    assert needs[0] < summed, "charging both would over-reserve by the smaller"
+
+
+@pytest.mark.parametrize("geo", ALL)
+def test_retention_is_derived_from_the_tier_not_a_literal(geo, gpu, cuda_reads):
+    """The retention charged is the tier's own PLANNED budget: double it and the
+    need follows it byte for byte. A dense model has no tier, so the guard must
+    not reach for the figure at all."""
+    retention = 3 * GB
+    shape = shape_for(geo)
+    priced = {}
+    for planned in (retention, 2 * retention):
+        tier = FakeTier(2 * GB, gpu)
+        m = _hit_model(shape, tier, _expert_tier_planned_budget=planned)
+        priced[planned] = _priced(m, tier, gpu, prompt_len=HIT_PROMPT_LEN,
+                                  match_len=HIT_MATCH_LEN, cap_start=HIT_CAP_START,
+                                  n_kv_layers=GEOMETRIES[geo]["kv_layers"],
+                                  compressed=False)
+    assert priced[2 * retention] - priced[retention] == retention
+    assert _dense_model(shape)._admit_prefix_restore(
+        HIT_PROMPT_LEN, HIT_MATCH_LEN, HIT_CAP_START,
+        GEOMETRIES[geo]["kv_layers"], compressed=True) is True
+
+
+@pytest.mark.parametrize("cell", list(RESTORE_CELLS))
+@pytest.mark.parametrize("geo", ALL)
+def test_a_tiny_tail_on_a_huge_entry_is_priced_on_the_restore_not_the_tail(
+        geo, cell, gpu, cuda_reads):
+    """A compressed entry is rebuilt in VRAM inside `lookup`: its whole bf16 KV
+    plus two layers' worth of reconstruction intermediates. On a short tail that
+    peak, not the tail prefill, is what the restore has to fit in."""
+    call = RESTORE_CELLS[cell]
+    shape = shape_for(geo)
+    n_kv_layers = GEOMETRIES[geo]["kv_layers"]
+    tier = FakeTier(2 * GB, gpu)
+    m = _hit_model(shape, tier)
+    need = _priced(m, tier, gpu, n_kv_layers=n_kv_layers, compressed=True, **call)
+    assert need >= shape.kv_per_token * call["cap_start"], "the entry's own bf16 KV"
+    tail = _tail_need(shape, m, call["prompt_len"], call["match_len"],
+                      call["cap_start"])
+    if cell == "short_match_long_entry":
+        assert need > tail, "premise: here the rebuild is the larger of the two"
+    assert need == max(need, tail)
+
+
+@pytest.mark.parametrize("cell", list(RESTORE_CELLS))
+@pytest.mark.parametrize("geo", ALL)
+def test_the_restore_term_is_not_charged_for_an_uncompressed_entry(
+        geo, cell, gpu, cuda_reads):
+    """An uncompressed entry is copied straight in -- no rebuild, so the tail
+    prefill is the whole figure."""
+    call = RESTORE_CELLS[cell]
+    shape = shape_for(geo)
+    tier = FakeTier(2 * GB, gpu)
+    m = _hit_model(shape, tier)
+    need = _priced(m, tier, gpu, n_kv_layers=GEOMETRIES[geo]["kv_layers"],
+                   compressed=False, **call)
+    assert need == _tail_need(shape, m, call["prompt_len"], call["match_len"],
+                              call["cap_start"])
+
+
+@pytest.mark.parametrize("geo", ALL)
+def test_an_unreported_kv_layer_count_skips_the_rebuild_refinement(geo, gpu,
+                                                                   cuda_reads):
+    """`peek_restore` answers 0 when the cache exposes no way to count its KV
+    layers. 0 is 'unknown', not 'no layers': the per-layer intermediates are
+    dropped from the figure, never divided by."""
+    call = RESTORE_CELLS["short_match_long_entry"]
+    shape = shape_for(geo)
+    priced = {}
+    for n_kv_layers in (0, 2, GEOMETRIES[geo]["kv_layers"]):
+        tier = FakeTier(2 * GB, gpu)
+        m = _hit_model(shape, tier)
+        priced[n_kv_layers] = _priced(m, tier, gpu, n_kv_layers=n_kv_layers,
+                                      compressed=True, **call)
+    few, many = 2, GEOMETRIES[geo]["kv_layers"]
+    assert priced[few] > priced[many] > priced[0], \
+        "fewer layers means a larger slice of the entry held per layer"
+    assert priced[0] == _tail_need(shape, m, call["prompt_len"],
+                                   call["match_len"], call["cap_start"])
+
+
+@pytest.mark.parametrize("geo", ALL)
+def test_a_dense_model_admits_without_reading_cuda(geo, gpu, monkeypatch):
+    """Review Focus 3: dense has no expert tier, so there is nothing to yield
+    and no reason to touch the driver. A mem_get_info that raises proves it."""
+    def boom(*a, **k):
+        raise AssertionError("a dense model's restore must read no CUDA")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", boom)
+    assert _dense_model(shape_for(geo))._admit_prefix_restore(
+        HIT_PROMPT_LEN, HIT_MATCH_LEN, HIT_CAP_START,
+        GEOMETRIES[geo]["kv_layers"], compressed=True) is True

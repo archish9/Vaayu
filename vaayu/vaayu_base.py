@@ -6276,16 +6276,39 @@ class VaayuBaseModel(GenerationMixin):
                   "nothing to evict, the tier stays at 0 for this request")
         return _new
 
-    def _admit_prefix_restore(self, kv, prompt_len: int) -> bool:
+    def _admit_prefix_restore(self, prompt_len: int, match_len: int,
+                              cap_start: int, n_kv_layers: int, *,
+                              compressed: bool) -> bool:
         """Charge a prefix-HIT restore (and its tail prefill) against driver-free
         VRAM, yielding expert-tier bytes for exactly what it needs. True = the
         restore may proceed, False = decline (fall back to a full prefill).
 
-        The figure is `predict_peak_vram` at N=1 for the full prompt length, not
-        the KV entry's own bytes: the restore is followed by a forward whose
-        working set the plan prices. A no-op (True) with no tier, no CUDA, an
-        elastic tier (it owns the budget per request) or no plan shape -- a
-        diagnostic never becomes the crash.
+        Priced on what a HIT actually RUNS, from values a peek supplies without
+        allocating (`PrefixCacheStore.peek_restore`):
+
+        * the tail prefill -- `prompt_len` total context, RESUMING at
+          `match_len` done and `cap_start` capacity, under the KV ceiling the
+          restored cache will be given. Charging a cold prefill of the whole
+          prompt (what this did until 2026-12-07) over-priced the KV by the
+          whole matched prefix and declined HITs that fit.
+        * the expert retention that tail prefill will take -- the tier's
+          PLANNED budget, not its momentarily-capped `budget_bytes`, since the
+          refund restores the planned figure before the tail reads an expert.
+          It rides `resident_expert_bytes`, which `_peak_transient_bytes`
+          already charges as a MAX against the last chunk's logits: the two
+          never coexist (retention is dropped at a layer's last chunk call,
+          the logits are materialised afterwards in the lm_head).
+        * `compressed` only: the rebuild's own peak inside `lookup`, which
+          likewise precedes the first tail chunk and so is a MAX, not a sum --
+          the entry's full bf16 KV plus `_reconstruct_split`'s per-layer
+          intermediates. It is the term that stops a short tail on a huge
+          entry from being under-priced. `n_kv_layers <= 0` means the cache
+          could not report its KV layers, and the per-layer refinement is
+          SKIPPED rather than divided by.
+
+        A no-op (True) with no tier, no CUDA, an elastic tier (it owns the
+        budget per request) or no plan shape -- a diagnostic never becomes the
+        crash, and a dense model (no tier) reads no CUDA at all.
 
         The budget is capped to the tier's post-eviction usage ONLY after the
         eviction covered the need; a decline leaves the budget alone, because the
@@ -6308,7 +6331,30 @@ class VaayuBaseModel(GenerationMixin):
         # code leaves no cut applied and none recorded. (A raise INSIDE `set_budget`
         # is the tier's own to keep atomic; this guard does not claim it.)
         try:
-            need = int(predict_peak_vram(dataclasses.replace(shape, N=1), int(prompt_len)))
+            # Retention rides the term _peak_transient_bytes already keeps for a
+            # retained layer, so it arrives as a MAX against the last chunk's
+            # logits and nothing in vram_plan has to learn about the tier.
+            retention = int(getattr(self, "_expert_tier_planned_budget", 0))
+            prefill_need = int(predict_peak_vram(
+                dataclasses.replace(
+                    shape, N=1,
+                    resident_expert_bytes=max(int(shape.resident_expert_bytes),
+                                              retention)),
+                int(prompt_len),
+                start_done=int(match_len), start_cap=int(cap_start),
+                cap_ceiling=planned_cap_ceiling(self)))
+            # A compressed entry is rebuilt inside `lookup`, BEFORE the first tail
+            # chunk -- so its peak is a MAX against the prefill's too, not a sum.
+            # It holds the entry's whole bf16 KV plus _reconstruct_split's K and V
+            # intermediates for the layer in hand: two layers' worth of the entry
+            # (kv_compress.py's reconstruction loop). An unreported layer count
+            # drops that refinement rather than dividing by it.
+            rebuild_need = 0
+            if compressed:
+                per_layer = 2.0 / int(n_kv_layers) if int(n_kv_layers) > 0 else 0.0
+                rebuild_need = int(shape.kv_per_token * int(cap_start)
+                                   * (1.0 + per_layer))
+            need = max(prefill_need, rebuild_need)
             margin = int(getattr(self, "_expert_tier_margin_bytes", 0))
             target = need + margin
             free_before = int(torch.cuda.mem_get_info()[0])
@@ -6317,14 +6363,19 @@ class VaayuBaseModel(GenerationMixin):
             tier.evict_until_free(target)
             free_after = int(torch.cuda.mem_get_info()[0])
             try:
-                entry = f"{int(kv.resident_bytes()) / _mib:.0f} MiB"
+                entry = f"{int(shape.kv_per_token * int(cap_start)) / _mib:.0f} MiB"
             except Exception:              # noqa: BLE001
                 entry = "unknown"
+            # The components, so a logged need can be checked by hand.
+            detail = (f"max(prefill {prefill_need / _mib:.0f}, rebuild "
+                      f"{rebuild_need / _mib:.0f}) MiB, retention "
+                      f"{retention / _mib:.0f} MiB, match {int(match_len)}/"
+                      f"{int(prompt_len)}, entry {entry}")
             if free_after < target:
                 print(f"[Vaayu-VRAM] prefix restore declined: need {need / _mib:.0f} MiB "
                       f"+ margin {margin / _mib:.0f} MiB, driver-free "
                       f"{free_before / _mib:.0f} -> {free_after / _mib:.0f} MiB after "
-                      f"eviction (entry {entry})")
+                      f"eviction ({detail})")
                 return False
             # Cap inline, NOT through cap_tier_after_admission_eviction. `min(before,
             # usage)` is kept: with the tier not full, only the usage left after the
@@ -6348,7 +6399,7 @@ class VaayuBaseModel(GenerationMixin):
         print(f"[Vaayu-VRAM] prefix restore admitted: need {need / _mib:.0f} MiB "
               f"+ margin {margin / _mib:.0f} MiB, driver-free {free_before / _mib:.0f}"
               f" -> {free_after / _mib:.0f} MiB, tier budget {before / _mib:.0f}"
-              f" -> {after / _mib:.0f} MiB (entry {entry})")
+              f" -> {after / _mib:.0f} MiB ({detail})")
         return True
 
     def _release_failed_forward(self, held, batch, exc=None) -> None:
@@ -7530,7 +7581,13 @@ class VaayuBaseModel(GenerationMixin):
         hit back out of the store's counters (record_declined_restore), so
         requests.jsonl's prefix_hit stays true to what ran.
         """
-        if prompt_len <= 1 or not self._admit_prefix_restore(kv, prompt_len):
+        from .prefix_cache import PrefixCacheStore
+        # The cache is already rebuilt and in hand here, so the guard is handed
+        # the live figures and is owed no rebuild. (Transitional: the guard moves
+        # above `lookup`, where a peek supplies the same three values.)
+        if prompt_len <= 1 or not self._admit_prefix_restore(
+                prompt_len, match_len, kv.get_seq_length(),
+                PrefixCacheStore._kv_layer_count(kv), compressed=False):
             from .prefix_cache import restore_on_abort
             sid = (session_id if session_id is not None
                    else _auto_session_id(token_ids))
