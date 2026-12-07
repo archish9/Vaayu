@@ -1280,8 +1280,29 @@ def _message_event(message: str, kind: str) -> str:
     return f"data: {json.dumps(payload)}\n\n"
 
 
-def _error_event(ex, kind: str = "internal_error") -> str:
-    return _message_event(f"{type(ex).__name__}: {ex}", kind)
+def _error_event(ex, kind: str = "internal_error",
+                 status: int | None = None) -> str:
+    """One SSE error frame. `status` is the code the NON-STREAMING route
+    returns for this same exception, written into the MESSAGE TEXT because
+    that is the only place an SSE frame can carry one -- the headers left
+    with the queue-position comment long before any of `_sse`'s handlers run.
+
+    Load-bearing, for the reason `_prefill_cancel_status` documents at
+    length: measured 2026-12-07 against the client Vaayu serves, `openai`
+    2.53.0 raises a mid-stream frame as a bare `openai.APIError` with
+    `status_code` unset, so Rudra's classifier read the `server_busy` and
+    `internal_error` frames as NON-transient and would have ended the run --
+    while the SAME exception on the non-streaming route is a 503/500 it
+    retries. The streaming route was turning a retryable failure into a
+    fatal one. Do not tidy the digits out.
+
+    Omitted on purpose where the status is NOT retryable (the 400 bridge
+    below): a transient-looking number on a permanent failure is the inverse
+    of that bug, and `status_of` scans the prose for exactly those codes.
+    """
+    reason = f"{type(ex).__name__}: {ex}"
+    return _message_event(f"{reason} ({status})" if status is not None
+                          else reason, kind)
 
 
 async def _sse(engine, req, model_name, warning, cancel=None, session_id=None,
@@ -1573,7 +1594,7 @@ async def _sse(engine, req, model_name, warning, cancel=None, session_id=None,
         # runs. Without this row the request that lost the admission race is
         # the one kind of request that ends with no row at all.
         owed = ("QueueFull", str(ex), "refused")
-        ev = _error_event(ex, "server_busy")
+        ev = _error_event(ex, "server_busy", status=503)
         yield ev
         _wrote(ev)
         yield _DONE
@@ -1592,7 +1613,7 @@ async def _sse(engine, req, model_name, warning, cancel=None, session_id=None,
         return
     except Exception as ex:                            # noqa: BLE001
         owed = (type(ex).__name__, str(ex), "error")
-        ev = _error_event(ex)
+        ev = _error_event(ex, status=500)
         yield ev
         _wrote(ev)
         yield _DONE
@@ -1662,58 +1683,93 @@ async def _sse(engine, req, model_name, warning, cancel=None, session_id=None,
             _refusal_row(engine, req, owed[0], owed[1], stream=True,
                          finish=owed[2], meter=meter)
 
-    if held and not suppressing:
-        ev = _chunk(cid, created, model_name, session_id=session_id, delta={"content": held})
-        yield ev
-        _wrote(ev)
-
-    if suppressing and not (final is not None and final.tool_calls):
-        # The marker did not open a tool call after all -- it was ordinary text
-        # (a ```json code answer, or a marked block whose JSON did not parse,
-        # which the non-streaming path also returns verbatim). Emitting it here
-        # rather than dropping it is the whole point of buffering.
-        ev = _chunk(cid, created, model_name, session_id=session_id,
-                    delta={"content": buffered})
-        yield ev
-        _wrote(ev)
-
-    if final is not None and final.tool_calls:
-        # The prose that FOLLOWED the call. It is in `final.text` -- which the
-        # non-streaming route returns -- but sat unsent in `buffered`, which
-        # this branch discards along with the call itself (B15).
-        #
-        # `final.text` is the PARSER's output: the segments outside every call
-        # span, joined and `.strip()`ed. `sent` is the raw prefix, so it is not
-        # a literal prefix of `final.text` -- the strip ate its leading
-        # whitespace. Aligning on `sent.lstrip()` puts the cut in the right
-        # place. A prefix that does not match means the strip also took `sent`'s
-        # TRAILING whitespace, which can only happen when nothing followed the
-        # call: there is no remainder, and guessing one would duplicate prose.
-        head = sent.lstrip()
-        text = final.text or ""
-        pending = text[len(head):] if text.startswith(head) else ""
-        if pending:
-            ev = _chunk(cid, created, model_name, session_id=session_id,
-                        delta={"content": pending})
+    # EVERYTHING BELOW IS OUTSIDE THE `try` ABOVE, and until 2026-12-07 it
+    # had no handler of its own: the leftover-content chunk, the tool-call
+    # chunk, the `Usage` construction and the final `finish_reason` chunk
+    # all ran bare, so a raise in any of them propagated to uvicorn and the
+    # client got content chunks and then nothing -- no error frame, no
+    # [DONE], a truncated chunked body. MEASURED on a real socket that day
+    # (TestClient cannot see it; the behaviour lives in uvicorn's
+    # run_asgi): curl exit 18, and `httpx.RemoteProtocolError` at both the
+    # openai SDK and langchain_openai -- an exception OUTSIDE the openai
+    # hierarchy, so a client catching `openai.APIError` caught nothing.
+    #
+    # It stays outside the `try` rather than moving inside it: the `finally`
+    # above owns `cancel.cancel()` and the row, and both must still run at
+    # exactly the point they do now. So this is its own bridge, narrower
+    # than the one above -- `Exception` only. A `BaseException` here is
+    # GeneratorExit or CancelledError, i.e. the client is already gone, and
+    # yielding to a closed stream is the one thing the clause above refuses
+    # to do as well.
+    #
+    # The row is NOT amended: the engine wrote it from its own `finally`
+    # (engine.py:1226) before this ran, and it reads as a clean success. A
+    # tail failure is therefore visible on the WIRE and in the server log,
+    # never in requests.jsonl -- stated in the row and in
+    # documentation/server.md rather than papered over, because the engine's
+    # row is a record of the GENERATION, which did finish.
+    try:
+        if held and not suppressing:
+            ev = _chunk(cid, created, model_name, session_id=session_id, delta={"content": held})
             yield ev
             _wrote(ev)
-        ev = _chunk(cid, created, model_name, session_id=session_id, delta={"tool_calls": final.tool_calls})
+
+        if suppressing and not (final is not None and final.tool_calls):
+            # The marker did not open a tool call after all -- it was ordinary text
+            # (a ```json code answer, or a marked block whose JSON did not parse,
+            # which the non-streaming path also returns verbatim). Emitting it here
+            # rather than dropping it is the whole point of buffering.
+            ev = _chunk(cid, created, model_name, session_id=session_id,
+                        delta={"content": buffered})
+            yield ev
+            _wrote(ev)
+
+        if final is not None and final.tool_calls:
+            # The prose that FOLLOWED the call. It is in `final.text` -- which the
+            # non-streaming route returns -- but sat unsent in `buffered`, which
+            # this branch discards along with the call itself (B15).
+            #
+            # `final.text` is the PARSER's output: the segments outside every call
+            # span, joined and `.strip()`ed. `sent` is the raw prefix, so it is not
+            # a literal prefix of `final.text` -- the strip ate its leading
+            # whitespace. Aligning on `sent.lstrip()` puts the cut in the right
+            # place. A prefix that does not match means the strip also took `sent`'s
+            # TRAILING whitespace, which can only happen when nothing followed the
+            # call: there is no remainder, and guessing one would duplicate prose.
+            head = sent.lstrip()
+            text = final.text or ""
+            pending = text[len(head):] if text.startswith(head) else ""
+            if pending:
+                ev = _chunk(cid, created, model_name, session_id=session_id,
+                            delta={"content": pending})
+                yield ev
+                _wrote(ev)
+            ev = _chunk(cid, created, model_name, session_id=session_id, delta={"tool_calls": final.tool_calls})
+            yield ev
+            _wrote(ev)
+
+        usage = None
+        if final is not None and req.stream_options and req.stream_options.include_usage:
+            usage = Usage(prompt_tokens=final.prompt_tokens,
+                          completion_tokens=final.completion_tokens,
+                          total_tokens=final.prompt_tokens + final.completion_tokens,
+                          prompt_tokens_details=_prompt_tokens_details(final.cached_tokens))
+        ev = _chunk(cid, created, model_name, session_id=session_id, delta={},
+                    # No final event means the stream did not run to completion.
+                    # "stop" there would tell the client its truncated answer is
+                    # whole -- the same lie B5 fixed inside the engine.
+                    finish=(final.finish_reason if final is not None else "length"),
+                    usage=usage)
         yield ev
         _wrote(ev)
-
-    usage = None
-    if final is not None and req.stream_options and req.stream_options.include_usage:
-        usage = Usage(prompt_tokens=final.prompt_tokens,
-                      completion_tokens=final.completion_tokens,
-                      total_tokens=final.prompt_tokens + final.completion_tokens,
-                      prompt_tokens_details=_prompt_tokens_details(final.cached_tokens))
-    ev = _chunk(cid, created, model_name, session_id=session_id, delta={},
-                # No final event means the stream did not run to completion.
-                # "stop" there would tell the client its truncated answer is
-                # whole -- the same lie B5 fixed inside the engine.
-                finish=(final.finish_reason if final is not None else "length"),
-                usage=usage)
-    yield ev
-    _wrote(ev)
-    yield _DONE
-    _wrote(_DONE)
+        yield _DONE
+        _wrote(_DONE)
+    except Exception as ex:                        # noqa: BLE001
+        # Same status the generic bridge above reports, for the same
+        # reason: this is a fault of the server's, and the non-streaming
+        # route answers one with a 500.
+        ev = _error_event(ex, status=500)
+        yield ev
+        _wrote(ev)
+        yield _DONE
+        _wrote(_DONE)

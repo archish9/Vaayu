@@ -22,6 +22,63 @@ it to `todo.md`.
 
 ## ARCHIVE — rows closed 2026-12-07 (moved from `todo.md`)
 
+### `[bug] MIDSTREAM-ERROR-SERVES-HTTP-200` — pre-close text, as it stood at `3f88f80`
+(closed 2026-12-07 FIXED; the verdict and every number live in `todo.md`)
+
+## [bug] MIDSTREAM-ERROR-SERVES-HTTP-200 — any error raised after the SSE headers are sent yields **HTTP 200 with `tokens: 0`**, so a client checking status codes reads success and gets nothing. **Found 2026-11-27 as the shape of PREFIX-HIT-RESTORE-OOM; filed separately because it is general, not prefix-specific**
+
+Measured instance: 13 of 13 failing prefix-HIT restores returned `status 200`, `tokens: 0`,
+`finish: "error"`, and the driver's own `first_content_s` was `None` because no content chunk ever
+arrived. The row's own fix (the restore backstop) makes THAT trigger unreachable, which is exactly why
+this must be filed: the next mid-stream raise will wear the same disguise.
+
+Same family as repo memory `sse_toolcall_wire_silence`: **status is not evidence of a served answer.**
+Once headers are out, HTTP cannot carry the failure — so the answer is an SSE error frame the client can
+see, a `finish` the client is obliged to read, or both, decided with Rudra since Rudra is the client.
+
+**Not scoped yet.** Needs: which of Vaayu's error bridges can fire post-header, what `langchain_openai`
+does with an SSE error frame (`cached_tokens` was already measured as zero-parse there), and whether
+Rudra reads `finish`. No code until that is known.
+
+**NEXT SESSION'S GATHER IS DONE (2026-12-07) — START FROM THE ENUMERATION, DO NOT RE-DERIVE IT.**
+`docs/2026-12-07-MIDSTREAM-ERROR-INPUTS.md` carries it in full; the durable summary, read at `c44239c`:
+the response starts at `app.py:1417-1431` (queue comment, warning line, role chunk) before the engine is
+ever awaited, so **everything after `:1431` is post-header**, and the raises land in FOUR places —
+**(A)** a plain `Exception` inside the try (`except Exception`, `app.py:1593`) → error frame + `[DONE]`,
+HTTP 200; this is the row's own measured instance, and a frame-parsing client DOES raise (measured above),
+so the gap here is status-only clients; **(B)** a `BaseException` inside the try (`:1601`) →
+`GeneratorExit`/`CancelledError` re-raised with the socket already gone, `PrefillCancelled` answered with a
+frame since `4c271bc`; **(C) the TAIL, `app.py:1665-1719`, is OUTSIDE the try** — the leftover-content
+chunks, the tool-call chunk, the `Usage` construction and the final `finish_reason` chunk have NO `except`
+above them, so a raise there is a bare transport close with no frame, after the `finally` has already
+written the row; UNMEASURED, and this row never mentioned it; **(D)** the sentinel with no `final` (loop
+exit `:1484`, tail `:1710-1716`) → `finish_reason` falls back to **`"length"`** plus `[DONE]`, the only
+genuinely SILENT shape. The loop has exactly two exits (`break` at `:1484` and `:1507`; the guards that
+reach them are `:1476` and `:1505` — re-read 2026-12-07, the old `:1480`/`:1505` named a comment line and
+a guard, not the exits) and both error kinds
+`raise payload` (`:1501`, `:1504`), and `EngineHandle.stream` raises before its `("final", ...)` on every
+error path — **so the hypothesis to test FIRST is that (D) is unreachable with a listening client (only a
+`_form`-dropped job gets there) and (C) is the only post-header shape that reaches a reader with no error
+signal at all.** If that holds this row is a small fix (wrap or move the tail) plus a documented caveat,
+not the redesign it anticipated; if it does not, the counter-example is the row's real subject. Floor to
+beat: **4662 / 94 / 0**, collect-only **4756**. Tests: `tests/test_server_app.py` + `tests/test_cancellation.py`
+(38 at `c44239c`). §8 prediction, to be stated from the code: no knob, reachable at N=1 on the streaming
+route, the server's only mode.
+
+**2026-12-07, ONE OF THE THREE IS NOW MEASURED, not reasoned: `langchain_openai` 1.4.2 (and the bare openai
+SDK 2.53.0 under it) DOES surface a mid-stream SSE `error` frame — as `openai.APIError`, carrying Vaayu's own
+message.** Measured against a real uvicorn-served stream while closing `PREFILL-CANCEL-SERVES-500`
+(`docs/2026-12-07-PREFILL-CANCEL-SERVES-500-RESULTS.md` §5). Two consequences: (1) an error FRAME is a
+working answer for this client, so the choice is no longer blocked on that unknown; (2) that row shipped the
+frame for `PrefillCancelled` ONLY — the `finally`/`except` bridges that can raise after the headers are still
+unenumerated. **The `finish` question is ALSO answered, 2026-12-07, by reading Rudra's tree (`main`
+`cba6fff`): `finish_reason` is read NOWHERE in their `src/` — the only hits are `self._telemetry.finish(...)`
+and one `response_metadata` read for `model_name`. So a `finish` field is NOT an answer for this client; a
+status or an error frame is.** What is still open is the ENUMERATION of post-header bridges, so **this row
+stays OPEN and still owns the general case.** Also measured there, and worth keeping: before that fix the streaming abnormal end reached the
+client as `httpx.RemoteProtocolError`, which is NOT in the openai exception hierarchy, so a client catching
+`openai.APIError` caught nothing at all.
+
 ### PREFILL-CANCEL-SERVES-500 — full pre-close text (closed FIXED 2026-12-07, commit `4c271bc`; the one-line verdict with every number is in `todo.md`, and the measurement is `docs/2026-12-07-PREFILL-CANCEL-SERVES-500-RESULTS.md`). **Kept VERBATIM, including one line now known to be wrong:** the chain below puts the non-streaming `raise` at `app.py:1144`; at `21e4397` the bare `raise` was at **1142** and the propagation ORIGINATED at `raise error`, `app.py:1097`. Every other link in the chain re-verified and HELD.
 
 ## [bug] PREFILL-CANCEL-SERVES-500 — a prefill cancelled by shutdown escapes as a `BaseException`, so uvicorn logs a stack trace and, on the NON-STREAMING route, replies **HTTP 500**. A shutdown is not a server error. **Found 2026-12-04 verifying PREFILL-IGNORES-CANCEL's on-device run; filed, not fixed. NOT a defect in that fix** — it is the pre-existing propagation contract meeting a new exception type that now actually fires

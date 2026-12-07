@@ -1005,6 +1005,130 @@ def test_a_real_engine_crash_still_streams_as_internal_error():
     assert errors[0]["error"]["type"] == "internal_error"
 
 
+# ── MIDSTREAM-ERROR-SERVES-HTTP-200: the shapes a raise wears post-header ────
+#
+# Once the headers are out -- and they leave at the queue-position comment,
+# app.py:1417, before the engine is ever awaited -- HTTP cannot carry a
+# failure, so the frame is the only channel left. Two defects, both MEASURED
+# on a real socket (real uvicorn, not TestClient) on 2026-12-07; see
+# docs/2026-12-07-MIDSTREAM-ERROR-SERVES-HTTP-200-RESULTS.md:
+#
+#   * The TAIL after `_sse`'s `finally` had NO handler, so a raise there
+#     reached the client as a truncated transport: content chunks, then
+#     nothing -- no error frame, no [DONE], curl exit 18, and
+#     `httpx.RemoteProtocolError` at both SDKs, which is OUTSIDE the openai
+#     exception hierarchy.
+#   * An SSE frame carries no HTTP status, and openai 2.53.0 raises one as a
+#     bare `openai.APIError` with `status_code` unset. Measured against the
+#     client Vaayu serves and ITS classifier (`rudra/llm/retry.py`): the
+#     `server_busy` and `internal_error` frames both came out NON-transient,
+#     while the SAME exception on the NON-streaming route is a 503/500 that
+#     the same classifier retries. So the streaming route turned a retryable
+#     failure into a fatal one. The digits in the message text are what close
+#     that -- exactly the fix `_prefill_cancel_status`'s docstring explains,
+#     generalised to the other two 5xx bridges. DO NOT TIDY THEM OUT.
+
+def _tail_raiser_on_tool_calls():
+    """A result whose tool-call chunk cannot be built: `Delta.tool_calls` is
+    `list[ToolCall]`, so pydantic refuses this at app.py:1700 -- a raise in the
+    tail, past every `except` the function used to have."""
+    return FakeEngine(result=GenerationResult(
+        text="hello", prompt_tokens=3, completion_tokens=2,
+        finish_reason="tool_calls", tool_calls=[object()]))
+
+
+def test_a_tail_failure_sends_an_error_frame_instead_of_cutting_the_transport():
+    r = _client(_tail_raiser_on_tool_calls()).post(
+        "/v1/chat/completions", json=dict(BODY, stream=True))
+    assert r.status_code == 200, "the headers left with the queue comment"
+    assert r.text.rstrip().endswith("data: [DONE]"), (
+        "a truncated body is not an answer: it reached both SDKs as "
+        "httpx.RemoteProtocolError, outside the openai exception hierarchy")
+    errors = [e for e in _sse_events(r.text) if "error" in e]
+    assert errors, "a raise in the tail must still say something went wrong"
+    assert errors[0]["error"]["type"] == "internal_error"
+
+
+def test_a_tail_failure_keeps_the_content_that_preceded_it():
+    r = _client(_tail_raiser_on_tool_calls()).post(
+        "/v1/chat/completions", json=dict(BODY, stream=True))
+    chunks = [e for e in _sse_events(r.text) if "choices" in e]
+    assert _streamed_content(chunks) == "hello", (
+        "the deltas were already on the wire; the tail's failure must not "
+        "retract them")
+
+
+def test_a_tail_failure_in_the_usage_block_is_reported_too():
+    # The other half of the tail: `Usage(...)` at app.py:1706-1709 runs only
+    # with include_usage, and a None token count raises there rather than at
+    # the tool-call chunk.
+    engine = FakeEngine(result=GenerationResult(
+        text="hello", prompt_tokens=None, completion_tokens=2,
+        finish_reason="stop"))
+    r = _client(engine).post("/v1/chat/completions", json=dict(
+        BODY, stream=True, stream_options={"include_usage": True}))
+    assert r.status_code == 200
+    errors = [e for e in _sse_events(r.text) if "error" in e]
+    assert errors, "the Usage block is in the tail too"
+    assert r.text.rstrip().endswith("data: [DONE]")
+
+
+def test_a_tail_failure_writes_no_second_row(monkeypatch):
+    # The engine owns this request's row by the time the tail runs (ownership
+    # transferred at the first real item, app.py:1502), and the `finally` has
+    # already run. A frame from the tail must not change that: arrivals.jsonl
+    # == requests.jsonl is the invariant.
+    import vaayu.server.app as app_mod
+    calls = []
+    real = app_mod._refusal_row
+    monkeypatch.setattr(app_mod, "_refusal_row",
+                        lambda *a, **k: calls.append(a) or real(*a, **k))
+    r = _client(_tail_raiser_on_tool_calls()).post(
+        "/v1/chat/completions", json=dict(BODY, stream=True))
+    assert r.status_code == 200
+    assert calls == [], "the engine already wrote this request's row"
+
+
+def test_the_busy_frame_carries_the_status_the_other_route_would_have_sent(monkeypatch):
+    # The admission race of app.py:1565. The non-streaming route answers the
+    # same QueueFull with 503 + Retry-After, which Rudra's classifier retries;
+    # measured 2026-12-07, this frame came out NON-transient because the
+    # status was nowhere a status reader looks.
+    _queue_full_on_submit(monkeypatch)
+    r = _client(FakeEngine()).post("/v1/chat/completions",
+                                   json={**BODY, "stream": True})
+    errors = [e for e in _sse_events(r.text) if "error" in e]
+    assert errors[0]["error"]["type"] == "server_busy"
+    assert "503" in errors[0]["error"]["message"], (
+        "openai raises an SSE error frame as a bare APIError with no "
+        "status_code, so a status-classifying client can only read the prose")
+
+
+def test_the_internal_error_frame_carries_its_status_too():
+    engine = FakeEngine(raises=RuntimeError("CUDA error"))
+    r = _client(engine).post("/v1/chat/completions",
+                             json={**BODY, "stream": True})
+    errors = [e for e in _sse_events(r.text) if "error" in e]
+    assert errors[0]["error"]["type"] == "internal_error"
+    assert "500" in errors[0]["error"]["message"], (
+        "the non-streaming route 500s this exact exception, and 500 is what "
+        "makes it retryable to the client")
+    assert "CUDA error" in errors[0]["error"]["message"], \
+        "the status is added to the reason, never instead of it"
+
+
+def test_an_error_frame_with_no_status_is_byte_identical_to_before():
+    # The 400-class frame (app.py:1587) must NOT gain digits: 400 is not
+    # retryable, and a transient-looking number in a permanent failure's
+    # message is the inverse of the bug above. Pinned at the helper because
+    # that call site is unreachable from the route, which refuses before it
+    # responds.
+    from vaayu.server.app import _error_event
+    assert _error_event(ValueError("nope"), "invalid_request_error") == (
+        'data: {"error": {"message": "ValueError: nope", '
+        '"type": "invalid_request_error"}}\n\n')
+
+
 # ── startup failure must not leave fd 1/2 in the log pipe (B10) ──────────────
 #
 # Subprocess, for the reason test_logs.py's capture tests are: this rewires fd 1

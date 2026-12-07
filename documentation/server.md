@@ -366,6 +366,25 @@ its own, and a client that classifies one (to decide whether to retry) has only 
 read. A request whose own client had already gone away gets `499` instead; nothing is
 listening on that socket by then.
 
+### 6.8 When a stream fails after it has started
+
+A streamed response commits to `200` on its first byte, which leaves before the model is
+asked for anything. So **every later failure arrives as an error event followed by
+`data: [DONE]`, never as a status** — `"type": "server_busy"` for a full queue,
+`"server_shutting_down"` for a stop, `"internal_error"` for a fault of the server's. The
+status code the same failure would have had on `"stream": false` is repeated **in the
+event's message text**, in brackets: `... (503)`, `... (500)`. An SSE event carries no
+status of its own, so for a client that decides whether to retry, that text is the only
+thing there is to read.
+
+The openai and langchain-openai clients raise on any of these events, as `openai.APIError`.
+
+One limit worth knowing: a failure in the *last* chunks of a stream — the usage block, or a
+tool call the server could not serialise — is reported on the wire like any other, but the
+request's row in `requests.jsonl` was already written by then and records the generation as
+a success. The generation did finish; only delivery of its tail did not. The error event and
+the server log are where that shows.
+
 ## 7. Making it faster
 
 In order of effect:
@@ -430,6 +449,7 @@ A weighted drafter is refused on MoE models when it does not fit.
 | `400` about tools | the model's template does not support tools |
 | `400` or a startup warning naming `encoding/encoding_dsv4.py` | download the model's full repository including `encoding/` |
 | `422` on `n` | only `n=1` |
+| `200` carrying an error event instead of content | the stream had already started, so the failure could not be a status; the event's message names the status it would have been (§6.8) |
 | `503` with `"type": "server_busy"` | queue full; retry |
 | `503` with `"type": "server_shutting_down"` | the server was stopped while this request was still in prefill; retry once it is back |
 | `499` | your own client had already closed the connection |
