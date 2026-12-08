@@ -7483,16 +7483,26 @@ class VaayuBaseModel(GenerationMixin):
                           f"cannot be restored; full prefill")
                     declined = True
             if not declined:
-                # device= so a compressed entry is rebuilt straight onto the GPU; the
-                # store raises rather than handing back a packed container.
-                kv, match_len = pc.lookup(session_id, ids_list, device=self.running_device)
-                if kv is not None:
-                    match_len = self._adopt_prefix_hit(
-                        kv, match_len, prompt_len, session_id, ids_list)
-                    if match_len == 0:
-                        # A zero-length match adopted nothing. Take the MISS
-                        # branch so the prefill starts from a fresh cache.
-                        kv, declined = None, True
+                try:
+                    # device= so a compressed entry is rebuilt straight onto the GPU; the
+                    # store raises rather than handing back a packed container.
+                    kv, match_len = pc.lookup(session_id, ids_list, device=self.running_device)
+                    if kv is not None:
+                        match_len = self._adopt_prefix_hit(
+                            kv, match_len, prompt_len, session_id, ids_list)
+                        if match_len == 0:
+                            # A zero-length match adopted nothing. Take the MISS
+                            # branch so the prefill starts from a fresh cache.
+                            kv, declined = None, True
+                except Exception as exc:
+                    # lookup() rebuilds a compressed entry; an OOM or a corrupt
+                    # entry there is no reason to fail the request. lookup already
+                    # counted the hit, so take it back.
+                    print(f"[Vaayu-Prefix] WARNING: lookup raised {exc!r}; "
+                          f"serving session={session_id} as a MISS (full prefill)")
+                    pc.record_declined_restore(m, counted_hit=True,
+                                               prompt_len=prompt_len)
+                    kv, match_len, declined = None, 0, True
             if kv is None:
                 kv = self._create_kv_cache()
                 if not declined:
@@ -7844,19 +7854,29 @@ class VaayuBaseModel(GenerationMixin):
                                   f"prefix cannot be restored; full prefill")
                             declined = True
                     if not declined:
-                        kv, match_len = pc.lookup(session_id, ids_list,
-                                                  device=self.running_device)
-                        if kv is not None:
-                            # The CLAMPED length, not lookup()'s raw value: that is
-                            # what crop() used, so it is what the log line may claim
-                            # and what an abort must restore to. Discarding it is how
-                            # this path came to print nothing and restore nothing.
-                            match_len = self._adopt_prefix_hit(
-                                kv, match_len, prompt_len, session_id, ids_list)
-                            if match_len == 0:
-                                # A zero-length match adopted nothing. Take the
-                                # MISS branch for a fresh cache.
-                                kv, declined = None, True
+                        try:
+                            kv, match_len = pc.lookup(session_id, ids_list,
+                                                      device=self.running_device)
+                            if kv is not None:
+                                # The CLAMPED length, not lookup()'s raw value: that is
+                                # what crop() used, so it is what the log line may claim
+                                # and what an abort must restore to. Discarding it is how
+                                # this path came to print nothing and restore nothing.
+                                match_len = self._adopt_prefix_hit(
+                                    kv, match_len, prompt_len, session_id, ids_list)
+                                if match_len == 0:
+                                    # A zero-length match adopted nothing. Take the
+                                    # MISS branch for a fresh cache.
+                                    kv, declined = None, True
+                        except Exception as exc:
+                            # Same fallback as generate(): lookup already counted
+                            # the hit, so take it back and prefill in full.
+                            print(f"[Vaayu-Prefix] WARNING: lookup raised {exc!r}; "
+                                  f"serving session={session_id} as a MISS "
+                                  f"(full prefill)")
+                            pc.record_declined_restore(m, counted_hit=True,
+                                                       prompt_len=prompt_len)
+                            kv, match_len, declined = None, 0, True
                     if kv is None:
                         kv = self._create_kv_cache()
                         if not declined:
