@@ -790,6 +790,10 @@ def test_a_full_prefix_match_is_priced_as_a_one_token_tail(geo, gpu, cuda_reads)
                              n_kv_layers=n_kv, compressed=False))
     assert needs[0] > 0
     assert needs[0] == needs[1]
+    # Name the value: a wrong clamp (prompt_len - 2) would clamp BOTH arms alike and
+    # keep the two lines above green.
+    assert needs[0] == _tail_need(shape, m, HIT_PROMPT_LEN,
+                                  HIT_PROMPT_LEN - 1, HIT_PROMPT_LEN - 1)
 
 
 # Two cells for the rebuild term. The first is the design's §7.1b example -- a
