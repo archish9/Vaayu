@@ -64,16 +64,16 @@ def test_set_budget_clamps_a_negative_or_oversized_evict_target():
 
 
 def test_cap_evictions_counter_and_latch_are_separate_from_the_capacity_ones(capsys):
-    s = _filled()
+    s = _filled(n=6)
     capsys.readouterr()
-    s.set_budget(1500)
+    s.set_budget(4500)                       # evicts s0, s1 and warns
     out = capsys.readouterr().out
-    assert s.cap_evictions == 3 and s._cap_warned
+    assert s.cap_evictions == 2 and s._cap_warned
     assert s.evictions == 0 and not s._capacity_warned
     assert "over capacity" not in out
-    s.set_budget(1000)                       # a second shrink must not re-warn
+    s.set_budget(2500)                       # evicts s2, s3: only the latch stops a warning
+    assert s.cap_evictions == 4
     assert capsys.readouterr().out == ""
-    assert s.cap_evictions == 3              # one entry left; nothing more to drop
 
 
 def test_store_still_uses_the_capacity_counter_and_latch(capsys):

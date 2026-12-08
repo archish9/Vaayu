@@ -665,6 +665,7 @@ cgroup OOM, peak 12.7 G vs `MemoryMax=28G`.
 
 - [~] **Bug 2 — cgroup-aware ("dynamic") budgeter — CODE MERGED to `main` 2026-11-22 (`801dcd0..b051c03`, 5 commits);
   ON-DEVICE ACCEPTANCE STILL PENDING (user-driven).** STOP-RULE MOOT (see 2026-11-22 update below). Design:
+  **2026-12-08 (host-RAM elastic prefix pool, Task 2, `7894a37` + fix): `PrefixCacheStore.set_budget` (the shrink lever) is BANKED, not shipped — no production caller yet; Tasks 4/5 wire it to the cgroup reading and the server.**
   `docs/superpowers/specs/2026-11-22-dynamic-cgroup-aware-budgeter-design.md`. Plan:
   `docs/superpowers/plans/2026-11-22-cgroup-aware-budgeter.md`. All 4 tasks + a final-review fix wave, each
   subagent-reviewed clean; 20/20 off-device cgroup tests green.
