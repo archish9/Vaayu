@@ -494,6 +494,25 @@ class BatchScheduler:
                     # caught, named, carried on; never silent.
                     print(f"[Vaayu-VRAM] tier refund skipped "
                           f"({type(exc).__name__}: {exc}); the request proceeds.")
+            # Host RAM: re-budget the prefix pool against the live cgroup basis
+            # before this request allocates, at the same gate as the refund
+            # above and AFTER it, so a raise here can never cost the VRAM
+            # refund. Prices the whole group's prompts plus their generation
+            # caps, and protects every member's session so the pool never
+            # evicts a prefix this very request is about to restore. A no-op
+            # when no cgroup cap binds; a model without the method (library
+            # callers, older objects) skips it. Best-effort: memory
+            # arbitration must never fail a request.
+            rebudget = getattr(self.engine.model, "_rebudget_prefix_pool", None)
+            if callable(rebudget):
+                try:
+                    rebudget(
+                        incoming_tokens=sum(len(j.prompt_ids) + (j.cap or 0)
+                                            for j in members),
+                        protect={j.session_key for j in members})
+                except Exception as exc:     # noqa: BLE001 -- best-effort by design
+                    print(f"[Vaayu-RAM] prefix pool re-budget skipped "
+                          f"({type(exc).__name__}: {exc}); the request proceeds.")
             try:
                 # THE RULE. A batch of one must NEVER reach batched_generate --
                 # 3.24x regression on Qwen (573.88s vs 177.14s). This is the
