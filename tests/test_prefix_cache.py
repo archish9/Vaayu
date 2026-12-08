@@ -682,3 +682,29 @@ def test_measured_tracks_analytic_at_two_entry_lengths():
     analytic = packed_bytes_per_element(head_dim=128, bits_total=9) * 2 * 2 * 4 * 128
     measured = store.measured_bytes_per_token()
     assert measured == pytest.approx(analytic, rel=0.05)
+
+
+def _decline_deltas(store, act):
+    names = ("hits", "misses", "declines", "matched_tokens", "lookup_tokens")
+    before = {n: getattr(store, n) for n in names}
+    act()
+    return {n: getattr(store, n) - before[n] for n in names}
+
+
+def test_a_decline_before_lookup_counts_a_miss_without_un_counting_a_hit():
+    from vaayu.prefix_cache import PrefixCacheStore
+    s = PrefixCacheStore(budget_bytes=10 ** 9)
+    d = _decline_deltas(s, lambda: s.record_declined_restore(
+        7, counted_hit=False, prompt_len=11))
+    assert d == {"hits": 0, "misses": 1, "declines": 1,
+                 "matched_tokens": 0, "lookup_tokens": 11}
+
+
+def test_a_decline_after_lookup_is_byte_identical_to_today():
+    from vaayu.prefix_cache import PrefixCacheStore
+    s = PrefixCacheStore(budget_bytes=10 ** 9)
+    s.store("a", [1, 2, 3, 4], _bf16_cache(seq=4))
+    s.lookup("a", [1, 2, 3, 4, 5])           # hit: matched 4, lookup_tokens 5
+    d = _decline_deltas(s, lambda: s.record_declined_restore(4))
+    assert d == {"hits": -1, "misses": 1, "declines": 1,
+                 "matched_tokens": -4, "lookup_tokens": 0}

@@ -11,8 +11,15 @@ from vaayu.vaayu_base import VaayuBaseModel
 
 
 class _Kv:
-    def __init__(self):
+    def __init__(self, seq_len=10):
         self.calls = []
+        self.seq_len = int(seq_len)
+
+    def get_seq_length(self, layer_idx: int = 0) -> int:
+        """The capacity the restore has already allocated -- what
+        _adopt_prefix_hit hands the guard as `cap_start`, the cache being
+        rebuilt and in hand by then."""
+        return self.seq_len
 
     def to_device(self, device):
         self.calls.append(("to_device", device))
@@ -32,8 +39,8 @@ class _Writer:
 def _model(admit, store=None):
     asked = []
 
-    def guard(kv, prompt_len):
-        asked.append(prompt_len)
+    def guard(prompt_len, match_len, cap_start, n_kv_layers, *, compressed):
+        asked.append((prompt_len, match_len, cap_start, n_kv_layers, compressed))
         return admit
 
     return SimpleNamespace(
@@ -61,48 +68,12 @@ def _spy_restore(monkeypatch, returns=True):
     return seen
 
 
-def test_a_declined_restore_returns_zero_and_never_moves_the_cache(monkeypatch):
-    _spy_restore(monkeypatch)
-    kv, m = _Kv(), _model(False)
-    assert _adopt(m, kv, match_len=10, prompt_len=12) == 0
-    assert kv.calls == []
-    assert m.asked == [12], "the guard prices the PROMPT, not the matched prefix"
-
-
-def test_a_declined_restore_does_not_truncate_the_on_disk_record(monkeypatch):
-    _spy_restore(monkeypatch)
-    m = _model(False)
-    _adopt(m, _Kv())
-    assert m._kv_writer.truncates == []
-
-
-def test_a_declined_restore_puts_the_popped_entry_back(monkeypatch):
-    seen = _spy_restore(monkeypatch)
-    store, kv = PrefixCacheStore(10 ** 6), _Kv()
-    m = _model(False, store)
-    _adopt(m, kv, match_len=10)
-    assert len(seen) == 1
-    s, sid, tokens, cache, plen = seen[0]
-    assert tokens == [1, 2, 3]
-    assert (s, sid, cache, plen) == (store, "s", kv, 10)
-
-
-def test_a_declined_restore_survives_a_cache_that_cannot_be_re_parked(
-        monkeypatch, capsys):
-    seen = _spy_restore(monkeypatch, returns=False)
-    kv = _Kv()
-    assert _adopt(_model(False), kv) == 0
-    assert len(seen) == 1 and kv.calls == []
-    out = capsys.readouterr().out
-    assert "WARNING: declined restore" in out and "could not be put back" in out
-
-
 def test_an_admitted_restore_is_unchanged(monkeypatch):
     seen = _spy_restore(monkeypatch)
     kv, m = _Kv(), _model(True)
     assert _adopt(m, kv, match_len=12, prompt_len=12) == 11   # clamped
     assert kv.calls == [("to_device", "cpu"), ("crop", 11)]
-    assert m.asked == [12], "the guard prices the PROMPT, not the matched prefix"
+    assert m.asked == [], "the guard now runs before lookup, not in adopt"
     assert m._kv_writer.truncates == [("s", 11)]
     assert seen == []
 
@@ -158,14 +129,16 @@ def test_generate_runs_a_declined_hit_as_a_fresh_miss(monkeypatch, capsys):
     model.running_device = "cpu"
     model._prefix_cache = pc
     model._kv_writer = _Writer()
-    model._admit_prefix_restore = lambda kv, n: False
+    model._admit_prefix_restore = lambda *a, **k: False
     model._assert_context_fits = lambda *a, **k: None
     model._create_kv_cache = lambda: _FRESH
     model._persist_and_store = lambda *a, **k: None
     VaayuBaseModel.generate(model, input_ids=_PROMPT, session_id="s1",
                             max_new_tokens=3)
-    assert handed[0] is not None, "premise: lookup HIT"
-    assert seen == [_FRESH] and seen[0] is not handed[0]
+    assert pc.peek_restore("s1", [1, 2, 3, 4, 5])[0] == 5, \
+        "premise: the entry is in the pool and servable"
+    assert handed == [], "a decline never reaches lookup"
+    assert seen == [_FRESH]
     decl, miss, hit = _decline_lines(capsys.readouterr().out)
     assert len(decl) == 1 and miss == [] and hit == []
     assert model._kv_writer.truncates == []
@@ -184,7 +157,7 @@ def test_speculative_generate_runs_a_declined_hit_as_a_fresh_miss(
     pc = _parked_pool()
     handed = _spy_pool_cache(pc)
     model = _FakeSpecModel(pc)
-    model._admit_prefix_restore = lambda kv, n: False
+    model._admit_prefix_restore = lambda *a, **k: False
     fresh = _FakeSpecCache(seq_len=0)
     model._create_kv_cache = lambda: fresh
     forwards = []
@@ -197,8 +170,10 @@ def test_speculative_generate_runs_a_declined_hit_as_a_fresh_miss(
     model.forward = forward
     VaayuBaseModel.speculative_generate(model, _PROMPT, max_new_tokens=2,
                                         session_id="s1")
-    assert handed[0] is not None, "premise: lookup HIT"
-    assert forwards[0][0] is fresh and fresh is not handed[0]
+    assert pc.peek_restore("s1", [1, 2, 3, 4, 5])[0] == 5, \
+        "premise: the entry is in the pool and servable"
+    assert handed == [], "a decline never reaches lookup"
+    assert forwards[0][0] is fresh
     assert forwards[0][1] == _PROMPT.shape[1], "full prefill, not a tail"
     decl, miss, hit = _decline_lines(capsys.readouterr().out)
     assert len(decl) == 1 and miss == [] and hit == []
@@ -210,7 +185,7 @@ def test_speculative_generate_does_not_re_park_a_declined_entry_on_abort(
     the pool, so the except handler re-parking it would park it twice."""
     pc = _parked_pool()
     model = _FakeSpecModel(pc)
-    model._admit_prefix_restore = lambda kv, n: False
+    model._admit_prefix_restore = lambda *a, **k: False
     calls = []
     real = prefix_cache.restore_on_abort
 
@@ -227,25 +202,147 @@ def test_speculative_generate_does_not_re_park_a_declined_entry_on_abort(
     with pytest.raises(RuntimeError):
         VaayuBaseModel.speculative_generate(model, _PROMPT, max_new_tokens=2,
                                             session_id="s1")
-    assert len(calls) == 1, "only _adopt_prefix_hit may re-park the entry"
+    assert calls == [], ("a decline pops nothing, so nothing is re-parked "
+                         "on the abort either")
 
 
-def test_a_one_token_prompt_is_declined_not_cropped_to_nothing(monkeypatch):
-    seen = _spy_restore(monkeypatch)
-    kv, m = _Kv(), _model(True)
-    assert _adopt(m, kv, match_len=1, prompt_len=1) == 0
-    assert kv.calls == [] and m._kv_writer.truncates == []
-    assert len(seen) == 1
+# --- the guard runs BEFORE lookup: a decline pops, rebuilds and counts nothing
+def _gen_model(pc, admit=False):
+    model = VaayuBaseModel.__new__(VaayuBaseModel)
+    model.running_device = "cpu"
+    model._prefix_cache = pc
+    model._kv_writer = _Writer()
+    model._admit_prefix_restore = lambda *a, **k: admit
+    model._assert_context_fits = lambda *a, **k: None
+    model._create_kv_cache = lambda: _FRESH
+    model._persist_and_store = lambda *a, **k: None
+    return model
 
 
-def test_a_declined_restore_is_counted_as_a_miss_in_the_store(monkeypatch):
-    """The engine derives requests.jsonl's prefix_hit / prefix_match_tokens from
-    the deltas of hits / matched_tokens across the request."""
-    _spy_restore(monkeypatch)
-    store = PrefixCacheStore(10 ** 6)
-    store.hits, store.matched_tokens = 1, 10      # what lookup() just counted
-    hits_before, matched_before = 0, 0
-    _adopt(_model(False, store), _Kv(), match_len=10)
-    assert (store.hits > hits_before) is False
-    assert store.matched_tokens - matched_before == 0
-    assert (store.misses, store.declines) == (1, 1)
+def _stub_hf_generate(monkeypatch):
+    monkeypatch.setattr(GenerationMixin, "generate",
+                        lambda self, *a, **k: torch.tensor([[9]]))
+
+
+def _forbid_lookup(pc):
+    def lookup(*a, **k):
+        raise AssertionError("lookup() must not run on a declined restore")
+    pc.lookup = lookup
+
+
+def test_a_declined_restore_never_calls_lookup(monkeypatch, capsys):
+    _stub_hf_generate(monkeypatch)
+    pc = _parked_pool()
+    _forbid_lookup(pc)
+    stores = []
+    pc.store = lambda *a, **k: stores.append(a)
+    pool_before = dict(pc._pool)
+    VaayuBaseModel.generate(_gen_model(pc), input_ids=_PROMPT,
+                            session_id="s1", max_new_tokens=3)
+    assert dict(pc._pool) == pool_before, "the entry is still in the pool"
+    assert stores == [], "nothing was popped, so nothing is re-stored"
+    assert (pc.hits, pc.misses, pc.declines) == (0, 1, 1)
+    assert pc.lookup_tokens == _PROMPT.shape[1]
+    assert pc.decompressions == 0
+    assert len(_decline_lines(capsys.readouterr().out)[0]) == 1
+
+
+def test_the_speculative_path_declines_before_lookup_too(monkeypatch):
+    pc = _parked_pool()
+    _forbid_lookup(pc)
+    model = _FakeSpecModel(pc)
+    model._admit_prefix_restore = lambda *a, **k: False
+    from tests.test_speculative_prefix_reuse import _FakeSpecCache
+    model._create_kv_cache = lambda: _FakeSpecCache(seq_len=0)
+    VaayuBaseModel.speculative_generate(model, _PROMPT, max_new_tokens=2,
+                                        session_id="s1")
+    assert (pc.hits, pc.misses, pc.declines) == (0, 1, 1)
+    assert "s1" in pc._pool
+
+
+def test_a_plain_miss_still_counts_through_lookup(monkeypatch):
+    _stub_hf_generate(monkeypatch)
+    pc = PrefixCacheStore(budget_bytes=10 ** 9)
+    calls = []
+    real = pc.lookup
+    pc.lookup = lambda *a, **k: calls.append(1) or real(*a, **k)
+    VaayuBaseModel.generate(_gen_model(pc, admit=True), input_ids=_PROMPT,
+                            session_id="s1", max_new_tokens=3)
+    assert calls == [1]
+    assert (pc.misses, pc.lookup_tokens, pc.declines) == (1, _PROMPT.shape[1], 0)
+
+
+def test_a_named_session_with_a_zero_length_match_is_still_a_hit(monkeypatch):
+    _stub_hf_generate(monkeypatch)
+    pc = _parked_pool()                       # holds [1,2,3,4,5] under "s1"
+    calls = []
+    real = pc.lookup
+    pc.lookup = lambda *a, **k: calls.append(1) or real(*a, **k)
+    other = torch.tensor([[9, 8, 7, 6, 5]])   # m == 0 against the entry
+    asked = []
+    model = _gen_model(pc, admit=False)
+    model._admit_prefix_restore = lambda *a, **k: asked.append(a) or False
+    VaayuBaseModel.generate(model, input_ids=other, session_id="s1",
+                            max_new_tokens=3)
+    assert calls == [1], "m == 0 must not skip lookup"
+    assert asked == [], "m == 0 is not a restore, so nothing to admit"
+    assert (pc.hits, pc.declines) == (1, 0)
+
+
+def test_a_one_token_prompt_is_declined_before_lookup(monkeypatch):
+    _stub_hf_generate(monkeypatch)
+    pc = _parked_pool()
+    _forbid_lookup(pc)
+    VaayuBaseModel.generate(_gen_model(pc, admit=True),
+                            input_ids=torch.tensor([[1]]), session_id="s1",
+                            max_new_tokens=3)
+    assert (pc.hits, pc.misses, pc.declines) == (0, 1, 1)
+    assert "s1" in pc._pool
+
+
+def test_a_raising_peek_serves_a_full_prefill_not_a_crash(monkeypatch, capsys):
+    seen = []
+    monkeypatch.setattr(
+        GenerationMixin, "generate",
+        lambda self, *a, **k: seen.append(k["past_key_values"]) or torch.tensor([[9]]))
+    pc = _parked_pool()
+
+    def peek(*a, **k):
+        raise RuntimeError("peek blew up")
+
+    pc.peek_restore = peek
+    _forbid_lookup(pc)
+    VaayuBaseModel.generate(_gen_model(pc, admit=True), input_ids=_PROMPT,
+                            session_id="s1", max_new_tokens=3)
+    assert seen == [_FRESH]
+    assert "s1" in pc._pool
+    assert "peek blew up" in capsys.readouterr().out
+
+
+def test_speculative_raising_peek_serves_a_full_prefill_not_a_crash(capsys):
+    from tests.test_speculative_prefix_reuse import _FakeSpecCache
+    pc = _parked_pool()
+
+    def peek(*a, **k):
+        raise RuntimeError("peek blew up")
+
+    pc.peek_restore = peek
+    _forbid_lookup(pc)
+    model = _FakeSpecModel(pc)
+    model._admit_prefix_restore = lambda *a, **k: True
+    fresh = _FakeSpecCache(seq_len=0)
+    model._create_kv_cache = lambda: fresh
+    forwards = []
+    real_forward = model.forward
+
+    def forward(input_ids, past_key_values=None, **k):
+        forwards.append((past_key_values, input_ids.shape[1]))
+        return real_forward(input_ids, past_key_values=past_key_values, **k)
+
+    model.forward = forward
+    VaayuBaseModel.speculative_generate(model, _PROMPT, max_new_tokens=2,
+                                        session_id="s1")
+    assert forwards[0][0] is fresh
+    assert forwards[0][1] == _PROMPT.shape[1], "full prefill, not a tail"
+    assert "s1" in pc._pool
+    assert "peek blew up" in capsys.readouterr().out

@@ -76,7 +76,7 @@ def _adopt(kv, plan):
     fake = SimpleNamespace(
         running_device="cpu", _kv_writer=None,
         _prefix_cache=PrefixCacheStore(10 ** 6),
-        _admit_prefix_restore=lambda kv, prompt_len: True)
+        _admit_prefix_restore=lambda *a, **k: True)
     if plan is not None:
         fake._vram_plan = plan
     n = VaayuBaseModel._adopt_prefix_hit(fake, kv, USED, USED + 1, None,

@@ -22,6 +22,139 @@ it to `todo.md`.
 
 ## ARCHIVE — rows closed 2026-12-07 (moved from `todo.md`)
 
+### PREFIX-HIT-DECOMPRESS-BEFORE-GUARD — full text (closed FIXED 2026-12-07; the closing verdict is FIRST, then the row VERBATIM as it stood in `todo.md` at close, including the design-phase `STARTED` block whose "two layers' worth" rebuild bound was superseded by the build)
+
+## [x] [bug] PREFIX-HIT-DECOMPRESS-BEFORE-GUARD — Closed 2026-12-07, FIXED on branch `prefix-hit-decompress-before-guard` (`7113bbe`, `44b9693`, `e8765a6`, `07ea280`, `465d8c0`, `81a2c29`; empty marker commits `9f01d2b` offline gates, `3c79b22` on-device arm — `docs/` is gitignored); NOT YET MERGED to `main` at the time of writing. **The row's headline (an OOM inside `lookup`) was never reproduced; the real, measured defect was a DOUBLE COUNT that made the guard decline HITs that fitted.** Verified at the on-device arm on MiniMax-M2.7 EXL3, `PREFIX_COMPRESS=9`, `MAX_SEQ_LEN=32768`, `flash_attention_2`, `max_tokens=8`, greedy (warm-up 20,052 tok, turn N 13,438 tok, turn N+1 20,064 tok). Detail: `docs/2026-12-07-PREFIX-HIT-DECOMPRESS-RESULTS.md`, design `docs/superpowers/specs/2026-12-07-prefix-hit-decompress-before-guard-design.md`.
+
+**THE DEFECT.** `lookup(device=cuda)` rebuilt a compressed entry's bf16 KV in VRAM BEFORE `_admit_prefix_restore` ran, so the entry's bytes were subtracted from the `driver-free` the guard read while the `need` it compared against still contained the full KV — counted TWICE. Found from existing logs (`logs/run-2026-12-04T08-38-15Z`: ZERO OOMs, FOUR declines, each a false decline costing a full prefill, TTFT 114.5–163.1 s, where a 13.4k-of-20k HIT sat in the pool). Second defect: `need` priced a COLD prefill of the whole prompt, but a HIT prefills only the tail, resuming from the entry's capacity.
+
+**THE FIX (two halves).** (1) HOIST: `peek_restore` (non-destructive, shares `_select_locked` with `lookup`, so selection and the one-length refusal cannot disagree) -> guard -> `lookup` only if admitted; a decline never pops the entry, so `restore_on_abort` has nothing to put back and the decompress+recompress a decline used to cost is gone. A raising `peek` falls back to MISS rather than killing the request (both `generate` and `speculative_generate`). `lookup` is skipped ONLY on a decline, via `record_declined_restore`, so `misses`/`lookup_tokens`/`recurrent_partial_misses` and `requests.jsonl`'s `prefix_hit` stay correct. (2) RE-PRICE: `predict_peak_vram` takes `start_done`/`start_cap`/`cap_ceiling` so the walk starts at the entry's capacity; `_admit_prefix_restore(prompt_len, match_len, cap_start, n_kv_layers, *, compressed)` prices `need = max(tail-prefill need, rebuild need)`, CHARGES EXPERT RETENTION (module-list retention is live on MiniMax while `shape.resident_expert_bytes` is 0 there; carried as a max via `dataclasses.replace`), and for a compressed entry the rebuild's own peak `entry + ceil(6*entry/n_kv_layers)`, the 6 DERIVED from 24 B/element of live buffers in `turboquant.reconstruct` (`turboquant.py:198-204`: int64 idx 8 + three float32 buffers at 4 + one float32 temp at 4) over bf16's 2 B. **That derivation supersedes the design's "two layers' worth, ~128 MiB" and the first build's `1 + 2/n` factor, which under-priced by ~4 layers (~6.5 % at n=62, ~40 % at n=10) and was caught in review; it is read from code, NOT measured on a GPU.** Over-prices, never under-prices (settled: K held while V rebuilds is absorbed by the whole-entry term).
+
+**MEASURED, before vs after (one run per arm; `first_content_s` is the wire clock, `ttft_s` is null in `arm.json`).** BEFORE (`main` `0168858`), turn N+1: `prefix restore declined: need 8449 MiB + margin 205 MiB, driver-free 3305 -> 7439 MiB after eviction (entry 3255 MiB)` -> full prefill, **114.15 s**, reply 'Sure'. AFTER (branch): `prefix restore admitted: need 8899 MiB + margin 205 MiB, driver-free 3232 -> 11166 MiB, tier budget 2387 -> 0 MiB (max(prefill 8899, rebuild 3570) MiB, retention 2389 MiB, match 13432/20064, entry 3255 MiB)` -> HIT, **48.33 s**, 'understood'. ORACLE (`main` with the guard forced to admit): 49.42 s, 'understood'. **2.36x, 65.8 s saved on the request under test.** Warm-up 111.31 / 109.26 / 111.71 s and turn N 78.67 / 77.60 / 79.58 s (before / after / oracle) — no regression on the paths that must not move. The 'Sure' vs 'understood' difference is the lossy 9-bit round trip (the oracle reproduces 'understood'), not the reorder. **The mechanism, read off the logs:** free-after-eviction was 7439 MiB on `main` against 11166 on the branch, a 3727 MiB gap with a 3255 MiB entry — on `main` the rebuilt KV was already resident when the guard ran so eviction could not reach it; 7439 + 3255 = 10694 against 11166, the un-allocated rebuild accounts for ~87 % of the gap (residual 472 MiB). The design's prediction held in both directions: `need` ROSE (8899 vs 8449, retention now charged) and it admitted anyway because the hoist raised free VRAM by far more. No OOM / Traceback in any arm's `server.log`.
+
+**§8 ANSWER, SPLIT BY CONFIGURATION (the trap is saying "reachable" without the split).** NO KNOB — an allocation order is not a tunable and `PREFIX_COMPRESS` is not what was wrong; nothing added to `vaayu/server/config.py`, nothing to plumb. Reach:
+| half | `PREFIX_COMPRESS = 9` (this box, `config_local.py:98`) | `PREFIX_COMPRESS = None` (SHIPPED default, `config.py:384`) |
+|---|---|---|
+| the hoist | the whole win — the double count and the false declines go | **INERT** — `store()` leaves the entry host-resident (`to_cpu()`), `lookup` returns a host cache, and `to_device` already ran AFTER the guard; the goal was already met |
+| the re-pricing (+ retention) | reachable | **reachable** — less needless tier eviction |
+**A fresh clone gets the PRICING fix only.** The on-device numbers above are `PREFIX_COMPRESS=9` numbers and do NOT stand in for a default-configuration claim; the default-config path was covered offline only (bitwise gate below). Moving the shipped default to 9 is explicitly NOT part of this row and needs its own quality and TTFT evidence. Reach by call site: `generate` and `speculative_generate` both go through `_adopt_prefix_hit` and the guard, both N=1, the server's only mode (live gate is `BatchScheduler._run`). **`batched_generate` is a BANKED GAP:** it calls neither `_adopt_prefix_hit` nor the guard (its own comment says it handles decline/crop/truncate its own way), and it is N>1 — an N>1-only win is worth ZERO through the server today. Unblocks when the server wires batching in.
+
+**SUITE AND GATES (FOREGROUND, at `81a2c29`).** Full suite `4725 passed, 94 skipped, 0 failed in 391.90 s` (floor `4669 / 94 / 394.21 s` at `0168858`, +56); collect-only `4819` (floor 4763); dense gate `DENSE_CKPT=/home/a/code/ai-ml/models/Llama-3.2-1B-Instruct` 8 passed, ppl 11.90, `flash_attention_2`; `tests/test_prefix_hit_bitwise_gate.py` 3 passed, no skips. **That bitwise gate is CPU and in-process (tiny `LlamaConfig`, `hidden_size=64`, UNCOMPRESSED `PrefixCacheStore`, no checkpoint): it proves the reorder left the UNCOMPRESSED restore bitwise unchanged — the shipped default's path — and says nothing about a compressed HIT or fused-EXL3.** (An earlier design draft wrongly attributed `enable_prefix_cache=False` to it; that flag is at `tests/test_fused_exl3_gate.py:133`, which is why the fused-EXL3 prefix-HIT path has never run on device — a real hole, not this row's.) Deletions in Task 4 (the adopt-level decline tests, whose path no longer exists) were reviewed one by one; net +56 tests.
+**ON-DEVICE BARS (the ledger records all six met; the results doc itemises five, listed here):** (1) before-arm declines, after-arm admits and serves; (2) 2.36x on the request under test; (3) after-arm text matches the oracle ('understood', 3 tokens) — TEXT ONLY, see limits; (4) warm-up and turn N unchanged; (5) no OOM/Traceback. Final state verified after the arm: `config_local.py` md5 `caae6ccf…`, branch back at `9f01d2b`.
+
+**WHAT IS AND IS NOT PROVEN.** Proven: the double count was real and is gone on a live MiniMax request; the guard now admits a HIT that fits and still prices the tail, retention and rebuild; nothing moved on the warm-up/turn-N paths; the uncompressed restore is bitwise unchanged offline. NOT proven: (a) **ONE run per arm, no repeats**; (b) **bar 3 met on decoded text and token count only** — generated ids are not on the wire or in `requests.jsonl`, so the design's ids-identical bar was not reachable and a 3-token greedy match is weaker; (c) **the oracle arm printed NO guard lines by construction** (its patch returns True before the guard body) — it proves output equivalence, not pricing; (d) the OOM variant was never reproduced, so the guard's true-positive (a decline that is RIGHT) is untested on device; (e) the 24 B/element rebuild peak is derived from code, not measured; (f) MiniMax only — Qwen3.6-35B fused-EXL3 prefix-HIT has never run on device and `PREFIX_COMPRESS=None` was not run on device; (g) the `peek` -> `lookup` gap across two lock acquisitions is a non-issue only in the one-at-a-time mode; (h) design §5.6's refund interaction is deliberately out of scope. Also: REQUIRE_SESSION_ID is on, so the warm-up carried session `arm-warm` (a no-id attempt got HTTP 400, kept at `before-attempt0-400-missing-session/`); the before-arm's turn N was itself a 33-token HIT on the warm-up entry (shared chat-template header), admitted on both trees. TDD order slipped on Tasks 1, 2 and the fix to 2 (RED runs are genuine but came after the code); Task 3's RED was lost to a rate-limit kill and is a POST-HOC reconstruction (27 failures over the 7 new tests); Task 3's fix round was test-first.
+
+**KNOWN CONSERVATISM (not a defect, over-prices = the safe direction).** The caller passes `compressed=pc.compress_bits is not None`, but compression is REFUSED per model for a recurrent or one-length cache (`vaayu_base.py:7424-7432`), so such a store has `compress_bits` set while its entries are pooled UNCOMPRESSED; the guard then charges a rebuild that will not happen. Tightening it needs `peek_restore` to report whether THAT entry is compressed. Also: `cap_start` is an UPPER BOUND on a borrowed hit (exact only for a checked-out entry) — do not "correct" it downward.
+
+**DEFERRED MINORS (triage next session, none is a silent-failure risk).** Task 1: M1 mid-file import of `_prefill_chunks` in `tests/test_vram_plan.py` should move to the top; M2 nothing asserts `shape.kv_growth_factor == FP8DynamicCache._GROWTH` (both 2 today); M3 the two test geometries differ mainly in `kv_per_token`, weak for the capacity-walk test; M4 the defaults-equality test is tautological for `_prefill_chunks`. Task 2: `_select_locked` docstring line over 100 chars; `peek_restore` docstring does not say `cap_start` is an upper bound for a borrowed hit; the hybrid test's entry is not actually one-length so it exercises no real hybrid refusal; mid-file imports in `tests/test_prefix_peek_match.py`. Task 4: no test pins `matched_tokens == 0` on a decline; the speculative decline test omits the `lookup_tokens` check `generate`'s makes; no raising-`peek` test on the speculative path (both call sites carry the same `try/except`, `generate`'s is tested); the peek/decline block is duplicated across the two call sites (file's existing style); the pre-existing `m == 0` adopt-returns-0 path sets `declined = True`, suppressing the MISS print and discarding the popped `kv` without re-parking (predates this row, behaviour unchanged). Dropped as settled: Task 2's `recurrent_partial_misses` coverage IS asserted (`tests/test_one_length_cache.py:118`, `tests/test_prefix_cache.py:587/605/623`).
+
+#### The row as it stood at close (verbatim)
+
+## [~] [bug] PREFIX-HIT-DECOMPRESS-BEFORE-GUARD — with `PREFIX_COMPRESS=9` (this box's `config_local.py:98`; the shipped default is `None`, `config.py:240`) a prefix-HIT's KV is decompressed into VRAM BEFORE the restore guard runs, so the guard cannot prevent that allocation. **Found 2026-11-28 while writing up PREFIX-HIT-RESTORE-OOM's fix; filed, not fixed**
+
+`PrefixCacheStore.lookup(device=cuda)` rebuilds the entry's full bf16 KV on the GPU (`prefix_cache.py:146-163`
+-> `kv_compress.py:261-279`) and only then does `_adopt_prefix_hit` (`vaayu_base.py:7502`) call
+`_admit_prefix_restore` (defined `vaayu_base.py:6279`, called `:7533`). The guard stops the larger
+tail-prefill peak, but the decompression's own allocation (the whole resident KV) is outside its reach: on a
+card with no room for it the request can still CUDA-OOM inside `lookup`, the exact shape the guard was built
+to remove. The on-device arm of PREFIX-HIT-RESTORE-OOM runs `PREFIX_COMPRESS=None`, so nothing has measured
+this path.
+
+**Fix shape:** make the guard run before the decompression - either `lookup` takes an admit callback / the
+entry's decompressed byte count is available up front and checked first, or decompress to host and let the
+restore move it. **Re-open condition / priority:** do it before `PREFIX_COMPRESS=9` is relied on at contexts
+whose KV approaches driver-free VRAM; measure with `PREFIX_COMPRESS=9` on the same 13.9 k cell.
+
+**NEXT SESSION'S GATHER IS DONE (2026-12-07, at `30e73be`) — USER PICKED THIS ROW. START FROM THE
+ENUMERATION, VERIFY IT, DO NOT RE-DERIVE IT.** Detail: `docs/2026-12-07-PREFIX-HIT-DECOMPRESS-INPUTS.md`;
+the durable summary follows. **THE MECHANISM HOLDS AS READ** (the four pointers above are the CORRECTED
+ones: `config.py:384` not `:240` for the shipped `PREFIX_COMPRESS = None`, `kv_compress.py:261-279` not
+`:224-242` — that range is `compress_cache`, the OPPOSITE direction — and the guard is `6279`/`7533`, not
+`6196`; `prefix_cache.py:146-163` and `config_local.py:98` are exact). **THIS IS THE BOX'S DEFAULT PATH, not
+an exotic setting:** live `config_local.py` (md5 `caae6ccf7fd13745458e96b3e3909b79`, unchanged since D8
+recorded it) is MiniMax-M2.7 EXL3 / `flash_attention_2` / `MAX_SEQ_LEN=32768` / **`PREFIX_COMPRESS = 9`**, so
+every MiniMax prefix HIT here already decompresses before the guard. **THREE `lookup(device=)` CALL SITES,
+not one:** `vaayu_base.py:7384` (`generate`) and `:7732` (`speculative_generate`) both go through
+`_adopt_prefix_hit` and so through the guard — **both N=1, the server's only mode** — while `:8152`
+(`batched_generate`) calls neither and so **has NO guard at all** (its own comment at `:8162-8163` says it
+handles decline/crop/truncate its own way); that third one is N>1, i.e. **worth zero today**, and is a stated
+banked gap, not a blind fix. **THE HYPOTHESIS TO TEST FIRST, which may make this much smaller than the fix
+shape above:** `_admit_prefix_restore` computes its need from `predict_peak_vram(replace(shape, N=1),
+prompt_len)` (`:6311`) and takes `kv` ONLY to print `kv.resident_bytes()` in its log line (`:6320-6322`,
+already inside a `try/except` that falls back to `"unknown"`) — **so the guard needs nothing but
+`prompt_len`**, and `PrefixCacheStore.peek_match` (`prefix_cache.py:172`) yields the match length
+NON-DESTRUCTIVELY, which is the only other value the decline path uses
+(`record_declined_restore`, `:7542`). **So the guard may simply HOIST above the `lookup`** — `peek_match` ->
+guard -> `lookup` — which is strictly better than declining after the fact, because the entry is never
+popped and `restore_on_abort` has nothing to put back. Verify that, do NOT inherit it: specifically whether
+`predict_peak_vram`'s `KV(cap)` term bounds the decompression's output AND its per-layer transient
+(`_reconstruct_split` builds a working set and `.to(device)`s the packed tensors, `kv_compress.py:268-277`),
+and whether `FP8DynamicCache.update` over-allocates during the rebuild — `_cap_ceiling` is set only AFTER,
+at `:7552`. **THREE SECOND-ORDER FINDINGS, none of them previously in this row:** (1) **a decline on the
+compressed path costs a DECOMPRESS PLUS A RECOMPRESS** — the decline calls `restore_on_abort`
+(`prefix_cache.py:371`), which crops and calls `store()` (`:426`), and `store()` re-packs whenever
+`compress_bits` is set (`:200-208`), so today's decline does the exact work the guard exists to avoid, twice;
+a hoisted guard removes both; (2) between `restore_on_abort` and that re-pack the pool briefly holds an
+UNCOMPRESSED, GPU-resident entry — confirm nothing reads it in between; (3) `batched_generate`'s missing
+guard, above. **FOUR THINGS MEASUREMENT MUST SETTLE BEFORE ANY DESIGN:** (a) does a HIT at the 13.9 k cell
+with `PREFIX_COMPRESS=9` actually OOM? The row's "can still CUDA-OOM" is INFERRED — the sibling row's
+inferred claim DID reproduce, so neither outcome is the default; (b) what is the decompression's true peak —
+read driver-free around `lookup`, not around `_adopt_prefix_hit`; (c) does
+`predict_peak_vram(prompt_len)` already bound it (if yes the hoist suffices; if no the guard needs a second
+term and this is a bigger job); (d) if it does NOT reproduce at 13.9 k, say so and name the context that
+would — a guard whose decline never fires has no true positive, the trap repo memory
+`guard_already_bounded_by_caller` records. **Floor to beat: `4669 passed, 94 skipped, 0 failed` in 394.78 s,
+collect-only `4763`**, at `30e73be`, FOREGROUND. Gates: dense is REQUIRED (this is shared infra) —
+`DENSE_CKPT=/home/a/code/ai-ml/models/Llama-3.2-1B-Instruct`, 8 passed, ppl 11.90, **ABSOLUTE path**; plus
+`tests/test_prefix_hit_bitwise_gate.py`, which cannot cover the fused-EXL3 prefix-HIT path (that gate runs
+`enable_prefix_cache=False` — the coverage hole already recorded in this ledger). Likely test homes:
+`tests/test_prefix_cache.py`, `test_prefix_restore_decline.py`, `test_admission_tier_eviction.py`,
+`test_fp8_prefix_cache_moves.py`. **§8 prediction, to be stated from the code, not inherited:** no knob (an
+allocation ORDER is not a tunable, and `PREFIX_COMPRESS` already exists and is not what is wrong), reachable
+at N=1 on both `generate` and `speculative_generate`, `batched_generate` banked.
+
+**STARTED 2026-12-07 — DESIGN WRITTEN AND BUILDER-CHECKED, awaiting user approval; no code yet.**
+`docs/superpowers/specs/2026-12-07-prefix-hit-decompress-before-guard-design.md`. Approach A
+(hoist) + re-price `need`, both user-chosen. **THE ROW'S HEADLINE CLAIM IS WRONG IN THE USER'S
+FAVOUR, from EXISTING LOGS — no GPU run needed to find it.** `logs/run-2026-12-04T08-38-15Z`
+(MiniMax EXL3, `prefix_compress=9`, `max_seq_len=32768`, post-KV-clamp) has **ZERO OOMs and FOUR
+DECLINES** (`server.log:570`, `:593`, `:616`, `:639`): `need 8421 MiB + margin 205`, driver-free
+`4065 -> 7391` after eviction, `entry 3248 MiB` — and three more like it. The decompression's own
+3.2–4.9 GB is subtracted from the `driver-free` the guard reads while the `need` it compares
+against still contains the full KV: **the entry's bytes are counted TWICE.** In all four,
+`free_after_eviction + entry > need + margin`, so they are **FALSE DECLINES** — each cost a full
+prefill (TTFT **114.5–163.1 s**, `requests.jsonl`) where a 13.4k-of-20k HIT sat in the pool; the
+same run served a 7865-of-13409 HIT in **41.0 s**. So the live harm is the engine's largest TTFT
+lever refusing itself on this box's default config, not a crash. The OOM stays possible and is
+NOT reproduced (largest served compressed HIT on record: 7865 matched).
+**SECOND DEFECT, found while pricing the first:** `need` is a COLD prefill of the whole prompt,
+but a HIT prefills only the tail (`08:53:58.507 Chunked prefill: 5544 tokens -> 11 chunks` for a
+13409-token prompt) resuming from the entry's capacity, so the cap walk reaches **26806, not
+32768**. Guard cost model validated against its own logged output (`248.0 KiB/token`,
+`0.00 B/score-element`, `alloc_factor 1.0`): `need 2507` at S=5741 = KV(8192) 1984 + 523
+transient; `need 8421` at S=20027 = KV(32768) 7936 + 485. Re-priced: ≈7502 (declines by ~111 MiB
+alone) — **the ORDER is the fix, the re-pricing is the margin.**
+**USER DECISIONS:** (1) the re-priced `need` **CHARGES EXPERT RETENTION** — module-list retention
+IS live on MiniMax (`moe_patch.py:1851-1864`, `:2006-2013`) while `shape.resident_expert_bytes`
+is **0** for module-list (`vaayu_base.py:3014-3019`), so up to ~2.9 GB is unpriced and the
+cold-KV over-pricing was masking it; with it charged the estimate is ≈10445 against ≈10639 free,
+**~194 MiB of slack**, which the arm settles. (2) The arm is **warm-up request then the two-turn
+pair, BEFORE and AFTER**; the before-arm is a merge gate, because a fresh server has 11778 MiB
+free and would admit on `main` too.
+**FOUR CORRECTIONS the builder check forced, each a trap if inherited:** (a) the bitwise
+pool-vs-replay bar is **UNREACHABLE** under `PREFIX_COMPRESS=9` (lossy round trip; the gate's
+equality rests on a lossless one) → compressed correctness uses a force-admit **oracle arm on
+`main`**; (b) skipping `lookup` whenever `peek` returns `m == 0` would **freeze `misses` /
+`lookup_tokens` / `recurrent_partial_misses`** and reclassify the `m == 0` named-session HIT
+(`prefix_cache.py:125`, feeding `requests.jsonl`'s `prefix_hit`) → skip `lookup` **only on a
+decline**; (c) **the hoist is INERT at the shipped default** `PREFIX_COMPRESS=None` (the entry is
+host-resident, `to_device` already runs after the guard), so a fresh clone gets the PRICING fix
+only — moving the default is explicitly NOT this row; (d) the decompression's own per-layer
+transient is charged too, bounded at two layers' worth (~128 MiB against a 205 MiB margin).
+**Floor RE-ESTABLISHED at `0168858` before any code, FOREGROUND: `4669 passed, 94 skipped,
+0 failed in 394.21 s`** — matches the recorded floor.
+
+
 ### `[bug] MIDSTREAM-ERROR-SERVES-HTTP-200` — pre-close text, as it stood at `3f88f80`
 (closed 2026-12-07 FIXED; the verdict and every number live in `todo.md`)
 

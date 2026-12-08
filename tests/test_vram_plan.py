@@ -1598,3 +1598,66 @@ def test_rebase_matches_the_measured_cold_boundary():
     assert rebased_tier_budget(free_bytes=2_126_249_984, tier_usage=0,
                                planned_budget=3_104_014_072,
                                margin_bytes=214_748_364) == 1_911_501_620
+
+
+# --- resuming a prefill from an existing KV capacity ------------------
+#
+# A prefix-cache HIT prefills only the tail, from the capacity the cache was
+# restored at, under the ceiling FP8DynamicCache._ensure_capacity clamps the
+# doubling to. The two helpers below are the two on-device EXL3 geometries.
+from vaayu.vram_plan import _prefill_chunks
+
+
+def _minimax_like():
+    return shape_for("minimax-m2.7")
+
+
+def _qwen36_like():
+    # Qwen3.6-35B-A3B EXL3: config.json has 40 layers, but only the 10
+    # full_attention ones (every 4th) hold KV; 2 KV heads, head_dim 256.
+    return VramShape(
+        kv_per_token=kv_bytes_per_token(num_hidden_layers=10, num_key_value_heads=2,
+                                        head_dim=256, kv_cache_mode="bf16"),
+        N=1, chunk=512, hidden=2048, n_heads=16, vocab=248320, elem_bytes=2,
+        score_elem_bytes=0.0, alloc_factor=DEFAULT_ALLOC_FACTOR,
+        kv_growth_factor=2, kv_capacity_buckets=True)
+
+
+@pytest.mark.parametrize("shape", [_minimax_like(), _qwen36_like()])
+def test_resume_kwargs_at_their_defaults_change_nothing(shape):
+    for s in (1, 511, 512, 513, 5741, 13940, 20027, 32768):
+        assert (_prefill_chunks(shape, s, start_done=0, start_cap=0, cap_ceiling=None)
+                == _prefill_chunks(shape, s))
+        assert (predict_peak_vram(shape, s, start_done=0, start_cap=0, cap_ceiling=None)
+                == predict_peak_vram(shape, s))
+
+
+def _drive_real_cache(shape, start, total, ceiling):
+    """Capacity of a REAL FP8DynamicCache after each chunk of a resumed prefill.
+    Tensors are tiny: this measures capacity arithmetic, not values."""
+    import torch
+    from vaayu.vaayu_base import FP8DynamicCache
+    cache = FP8DynamicCache(quantize=False)
+    cache._cap_ceiling = ceiling
+    cache.update(torch.zeros(1, 1, start, 1), torch.zeros(1, 1, start, 1), 0)
+    assert cache.key_cache[0].shape[-2] == start  # seeded at zero slack
+    caps, done = [], start
+    while done < total:
+        n = min(int(shape.chunk), total - done)
+        cache.update(torch.zeros(1, 1, n, 1), torch.zeros(1, 1, n, 1), 0)
+        done += n
+        caps.append(cache.key_cache[0].shape[-2])
+    return caps
+
+
+@pytest.mark.parametrize("shape", [_minimax_like(), _qwen36_like()])
+@pytest.mark.parametrize("start,total,ceiling", [
+    (13403, 20027, 32768),   # the measured cell: doubling 13403 -> 26806 stays under
+    (13403, 20027, 16384),   # the clamp BINDS: doubling would overshoot the ceiling
+    (9000, 9001, 16384),     # a one-token tail
+    (512, 32768, 32768),     # resumed walk reaching the ceiling exactly
+])
+def test_resumed_capacity_walk_matches_the_cache_it_models(shape, start, total, ceiling):
+    caps = [cap for _, _, cap in _prefill_chunks(
+        shape, total, start_done=start, start_cap=start, cap_ceiling=ceiling)]
+    assert caps == _drive_real_cache(shape, start, total, ceiling)
