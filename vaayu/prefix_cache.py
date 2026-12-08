@@ -275,11 +275,21 @@ class PrefixCacheStore:
         the post-insert eviction as before, which absorbs a prediction error.
 
         Behaviour change, deliberate: if the copy raises after phase 2, the
-        session's old entry is already gone, where it used to survive. The cost
-        is one full prefill for that session -- what the eviction would have
-        cost anyway. The benefit is that the peak never holds old + new: a
-        27,725-token store() that did died at 28.25 GB of a 30.06 GB cgroup
-        (logs/run-2026-12-04T08-38-15Z)."""
+        session's old entry is already gone, where it used to survive. Under
+        budget pressure the cost is one full prefill for that session -- what
+        the eviction would have cost anyway. With budget to spare it is a real
+        loss: a borrowed lookup() hit leaves its source entry in the pool, and
+        when this store resolves to that same id a failed copy now deletes a
+        VALID entry. Accepted. The benefit is that the peak never holds old +
+        new: in run logs/run-2026-12-04T08-38-15Z a 27,725-token store() copied
+        on top of a pool already at budget and the process was killed at
+        28.25 GB of a 30.06 GB cgroup.
+
+        Phase 2 evicts with `floor=0`: the own-entry pop can leave exactly one
+        OTHER entry, and the one-entry floor would then free nothing, leaving a
+        peak of that entry + the new copy. Phase 3 evicts that same entry anyway
+        (the pool is then {other, own_new}, two entries), so phase 2 only
+        changes WHEN, not whether. Budget 0 still ends with one entry."""
         incoming = None
         rate = self.measured_bytes_per_token()
         if rate is not None:
@@ -290,7 +300,7 @@ class PrefixCacheStore:
             if session_id in self._pool:
                 self._current_bytes -= self._pool.pop(session_id).nbytes
             _evicted_early = (incoming is not None and self._evict_to_locked(
-                self.budget_bytes - incoming, frozenset()) > 0)
+                self.budget_bytes - incoming, frozenset(), floor=0) > 0)
         if self.compress_bits is None:
             cache.to_cpu()
             payload, nbytes = cache, cache.resident_bytes()
@@ -315,9 +325,10 @@ class PrefixCacheStore:
                 self._warn_over_capacity(nbytes)
 
     def _evict_to_locked(self, target: int, protect: frozenset, *,
-                         cap_driven: bool = False) -> int:
+                         cap_driven: bool = False, floor: int = 1) -> int:
         """Evict LRU entries while the pool holds more than `target` bytes,
-        skipping keys in `protect` and never going below one entry. Returns the
+        skipping keys in `protect` and never going below `floor` entries
+        (default one; `store()`'s pre-copy phase passes 0). Returns the
         bytes evicted. Called with `_lock` held.
 
         One pass over the LRU order, so it terminates even when every entry is
@@ -327,7 +338,7 @@ class PrefixCacheStore:
         cannot tell its callers apart, so the call site says which it is."""
         freed = 0
         for key in list(self._pool):
-            if self._current_bytes <= target or len(self._pool) <= 1:
+            if self._current_bytes <= target or len(self._pool) <= floor:
                 break
             if key in protect:
                 continue
@@ -633,6 +644,10 @@ def restore_on_abort(store, session_id: str, token_ids: list, cache,
     retry diverge in 95 of 172 cache tensors (I4). DeepSeek-V4's attention
     writes its Compressor / Indexer state before it advances the layer's length
     -- the same shape. Dropping costs that session's next turn a full prefill.
+
+    Not always a pool no-op on failure: it goes through `store()`, which drops
+    this session's own entry before the copy, so a failed restore can delete an
+    entry that was already pooled under this id.
 
     Never raises: this runs on an exception path, and a failure here would
     replace the real error the caller is about to re-raise. Returns True only

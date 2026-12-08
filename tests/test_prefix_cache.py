@@ -349,8 +349,10 @@ def test_store_failure_loses_the_entry_under_that_id_but_not_its_bytes(capsys):
     (one prefill for the session, in exchange for a peak that never holds old +
     new). What must still hold: no half-converted entry stays pooled and
     `_current_bytes` does not drift. The original concern, a `drop()` in the
-    failure handler deleting a VALID entry this store never inserted, is moot
-    for the same-id entry and is still guarded for OTHER ids by the test above.
+    failure handler deleting a VALID entry this store never inserted, is
+    ACCEPTED AS COST, not moot, for the same-id entry: a borrowed hit leaves its
+    source in the pool, so with budget to spare a failed store now deletes a
+    valid entry. OTHER ids are still guarded by the test above.
 
     Before the change: a failed store may NOT delete the entry sitting under its own id.
 

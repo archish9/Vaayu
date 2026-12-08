@@ -63,13 +63,31 @@ def test_falls_back_to_resident_bytes_when_the_pool_has_no_measured_rate():
     assert c.seen + 1000 <= 2500                     # bound (1000) made room
 
 
-def test_no_predictor_available_behaves_exactly_as_today():
-    s = PrefixCacheStore(budget_bytes=10_000)
-    c = _NoBoundCache(s, 700)
-    s.store("a", [1, 2, 3], c)
-    assert c.seen == 0
-    assert s.resident_bytes() == 700
-    assert s.lookup("a", [1, 2, 3])[0] is c
+def test_no_predictor_means_no_pre_eviction_but_the_own_entry_is_still_dropped():
+    # Zero-token entries leave no measured rate; _NoBoundCache has no bound.
+    s = PrefixCacheStore(budget_bytes=1500)
+    s.store("z1", [], _FakeCache(700))
+    s.store("z2", [], _FakeCache(400))
+    s.store("z3", [], _FakeCache(300))
+    assert s.measured_bytes_per_token() is None and s.evictions == 0
+    c = _NoBoundCache(s, 400)
+    s.store("z3", [1, 2, 3], c)                # own entry replaced
+    assert c.seen == 1100                      # only z3's old 300 B gone
+    assert s.evictions == 0                    # no pre-eviction happened
+    assert s.lookup("z1", [])[0] is not None   # seeded entries survive
+
+
+def test_phase_two_frees_the_last_other_entry_when_the_floor_would_bind():
+    # Budget holds ONE entry; the own-entry pop leaves exactly one other entry,
+    # which a one-entry floor would protect while the peak is other + new.
+    s = PrefixCacheStore(budget_bytes=1000)
+    s.store("other", [1] * 10, _FakeCache(400))
+    s.store("me", [2] * 10, _FakeCache(300))
+    assert s.resident_bytes() == 700           # 35 B/token measured
+    c = _ObservingCache(600, s)                # 30 tokens -> 1050 predicted
+    s.store("me", [2] * 30, c)
+    assert c.seen == 0                         # other was freed before the copy
+    assert s.resident_bytes() == 600
 
 
 def test_the_sessions_own_entry_is_dropped_before_the_copy():
