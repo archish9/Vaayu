@@ -6,7 +6,10 @@ import pytest
 
 import vaayu.vaayu_base as vb
 
+import vaayu.persist.safetensor_model_persister as smp
+
 SRC = Path(vb.__file__)
+PERSISTER_SRC = Path(smp.__file__)
 # helper -> (keyword name, positional index) of its available-bytes argument
 HELPERS = {
     "derive_expert_ceiling": ("available_bytes", 0),
@@ -117,6 +120,30 @@ def _guard_problems(src: str):
             problems.append(f"{where}: the pool's {POOL_ADDBACK}() reaches a sizing "
                             f"helper without being added to a cgroup-aware basis")
     return problems, checked
+
+
+def test_persister_pool_sizing_reads_go_through_effective_available():
+    """The pinned expert buffer pool is sized in `init_model_io` from a free-RAM
+    figure that must be the cgroup basis. The raw `.available` read there is
+    what the guard did not see: it feeds `_pool_budget_gb`, not a helper call,
+    so it is checked on its own, scoped to that function."""
+    tree = ast.parse(PERSISTER_SRC.read_text())
+    fn = next(n for n in ast.walk(tree)
+              if isinstance(n, ast.FunctionDef) and n.name == "init_model_io")
+    assert _calls_eff(fn), "init_model_io no longer reads effective_available_bytes"
+    raw = [n.lineno for n in ast.walk(fn)
+           if isinstance(n, ast.Attribute) and n.attr == "available"]
+    assert not raw, f"init_model_io reads .available directly at lines {raw}"
+
+
+def test_the_persister_pool_check_rejects_a_raw_available_read():
+    """The scoped check above must be able to fail: a reverted site is caught."""
+    src = ("def init_model_io(d, u):\n"
+           "    _avail_gb = psutil.virtual_memory().available / 1024**3\n")
+    fn = ast.parse(src).body[0]
+    assert any(isinstance(n, ast.Attribute) and n.attr == "available"
+               for n in ast.walk(fn))
+    assert not _calls_eff(fn)
 
 
 def test_vaayu_base_budget_reads_go_through_effective_available():
