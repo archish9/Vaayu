@@ -6287,8 +6287,10 @@ class VaayuBaseModel(GenerationMixin):
         allocating (`PrefixCacheStore.peek_restore`):
 
         * the tail prefill -- `prompt_len` total context, RESUMING at
-          `match_len` done and `cap_start` capacity, under the KV ceiling the
-          restored cache will be given. Charging a cold prefill of the whole
+          `min(match_len, cap_start)` done (an entry's `token_ids` run one past
+          its cache, and `crop` is length-only with a `min`, so the loop resumes
+          at the cache's length) and `cap_start` capacity, under the KV ceiling
+          the restored cache will be given. Charging a cold prefill of the whole
           prompt (what this did until 2026-12-07) over-priced the KV by the
           whole matched prefix and declined HITs that fit.
         * the expert retention that tail prefill will take -- the tier's
@@ -6345,7 +6347,8 @@ class VaayuBaseModel(GenerationMixin):
                     resident_expert_bytes=max(int(shape.resident_expert_bytes),
                                               retention)),
                 int(prompt_len),
-                start_done=int(match_len), start_cap=int(cap_start),
+                start_done=min(int(match_len), int(cap_start)),
+                start_cap=int(cap_start),
                 cap_ceiling=planned_cap_ceiling(self)))
             # A compressed entry is rebuilt inside `lookup`, BEFORE the first tail
             # chunk -- so its peak is a MAX against the prefill's too, not a sum.

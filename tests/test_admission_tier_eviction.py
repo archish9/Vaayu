@@ -796,6 +796,20 @@ def test_a_full_prefix_match_is_priced_as_a_one_token_tail(geo, gpu, cuda_reads)
                                   HIT_PROMPT_LEN - 1, HIT_PROMPT_LEN - 1)
 
 
+@pytest.mark.parametrize("geo", ALL)
+def test_a_normal_continuation_resumes_from_the_entrys_capacity(geo, gpu, cuda_reads):
+    """`entry.token_ids` is one longer than the cache's used length, so a normal
+    continuation has `match_len == cap_start + 1`. The real loop resumes at
+    `cap_start` (`crop` takes a `min`), so the guard prices from there."""
+    shape = shape_for(geo)
+    tier = FakeTier(2 * GB, gpu)
+    m = _hit_model(shape, tier)
+    need = _priced(m, tier, gpu, prompt_len=HIT_PROMPT_LEN,
+                   match_len=HIT_CAP_START + 1, cap_start=HIT_CAP_START,
+                   n_kv_layers=GEOMETRIES[geo]["kv_layers"], compressed=False)
+    assert need == _tail_need(shape, m, HIT_PROMPT_LEN, HIT_CAP_START, HIT_CAP_START)
+
+
 # Two cells for the rebuild term. The first is the design's §7.1b example -- a
 # one-token tail on an entry the size of the prompt, where the tail's own
 # doubling dominates. The second is a short match on a LONG entry, where the
