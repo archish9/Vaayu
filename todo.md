@@ -686,7 +686,7 @@ Full pre-close text: `todo-backlog.md`, "ARCHIVE — rows closed 2026-12-07".
 
 Full text: `todo-backlog.md`, "ARCHIVE — rows closed 2026-12-04".
 
-## [~] SVC-REGRESSION — the OOMD-KILL systemd service cured oomd and introduced TWO new bugs — Bug 1 FIXED + VERIFIED ON-DEVICE 2026-11-02 (both arms); Bug 2 stop-ruled, unbuilt, waiting on a sustained run
+## [~] SVC-REGRESSION — the OOMD-KILL systemd service cured oomd and introduced TWO new bugs — Bug 1 FIXED + VERIFIED ON-DEVICE 2026-11-02 (both arms); Bug 2 BUILT + MERGED to `main` 2026-12-08 as `--no-ff` `53e721a` (host-RAM elastic prefix pool, 15 commits, suite 4819/94/0 on the merged tree, NOT pushed) — ON-DEVICE ACCEPTANCE IS THE ONLY THING LEFT, user-driven, two arms (see WHAT UNBLOCKS THE ROW below)
 
 **Full brief (self-contained: evidence, fix plans, tests, §8/§9):**
 `docs/2026-11-02-SVC-REGRESSION-restart-loop-and-cgroup-throttle-BRIEF.md`
