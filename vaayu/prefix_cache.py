@@ -325,6 +325,12 @@ class PrefixCacheStore:
               f"POOL_BUDGET_GB={self.budget_bytes / 1e9:.2f} for the full trade-off. "
               f"(a real capacity limit, not a bug)")
 
+    def resident_bytes(self) -> int:
+        """Host bytes the pool holds right now, read under the lock. The one
+        public door to `_current_bytes`, so no other module reaches into it."""
+        with self._lock:
+            return self._current_bytes
+
     def measured_bytes_per_token(self):
         """Pooled host bytes per token across every live entry, or None when
         the pool holds no tokens. Total bytes over total tokens, not a mean of

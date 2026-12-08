@@ -767,6 +767,11 @@ cgroup OOM, peak 12.7 G vs `MemoryMax=28G`.
     small-runs-easily" CONFIRMED (a 39/52 G model fits with headroom → crash-free AND fast). The fix removes the OOM
     kills and the over-commit; it does NOT by itself drop MiniMax's 130 s/token on this 28 G box — only a model that
     fits does. Rudra-side item (its own timeout + data-chunk heartbeat handling) is spelled out in the handoff doc.
+    **STOP RULE for the elastic-prefix-pool shrink (2026-12-08, UNRESOLVED — only an on-device run can settle it):** the shrink
+    lever is `PrefixCacheStore.resident_bytes() − one full-length entry`, and `decode.prefix_pool_bytes` in `requests.jsonl` now
+    reports it per request. The derived estimate is ~6.2 GB, never measured. **If the handed-back sustained run measures the
+    lever under ~2 GB, the pool is not a sufficient consumer and this row re-decides the shape** (spec §7.6) rather than
+    building the shrink anyway.
 **Live note, not a task — no longer blocks `OOMD-KILL` item 3** — that block was "a server in a boot loop cannot be profiled", and
   Bug 1 is fixed + verified on-device (2026-11-02), so the sustained repro carrying Bug 2's probe is now RUNNABLE.
   It is the next action and belongs to the user (Rudra drives the load). **REJECTED as the fix** (user, 2026-11-02):
