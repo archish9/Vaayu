@@ -8293,8 +8293,9 @@ class VaayuBaseModel(GenerationMixin):
                 kv, m = None, 0
             else:
                 # A pool hit arrives compacted to its used positions with no
-                # ceiling (same as _adopt_prefix_hit, which this path does not
-                # call: it handles decline/crop/truncate its own way). Without
+                # ceiling (the one _adopt_prefix_hit sets on a restored cache; this
+                # path does not call it, since it sets the ceiling, moves the cache
+                # and crops it itself, for N rows). Without
                 # it the first decode position doubles every layer, N rows wide.
                 kv._cap_ceiling = planned_cap_ceiling(self)
                 kv.to_device(device)

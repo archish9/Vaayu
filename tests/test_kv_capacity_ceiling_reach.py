@@ -17,7 +17,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vaayu.prefix_cache import PrefixCacheStore
 from vaayu.vaayu_base import FP8DynamicCache, VaayuBaseModel
 
 K = 60          # the plan's max_seq_len, in positions
@@ -74,9 +73,7 @@ def _parked(shape, ceiling=None):
 
 def _adopt(kv, plan):
     fake = SimpleNamespace(
-        running_device="cpu", _kv_writer=None,
-        _prefix_cache=PrefixCacheStore(10 ** 6),
-        _admit_prefix_restore=lambda *a, **k: True)
+        running_device="cpu", _kv_writer=None)
     if plan is not None:
         fake._vram_plan = plan
     n = VaayuBaseModel._adopt_prefix_hit(fake, kv, USED, USED + 1, None,
