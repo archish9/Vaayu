@@ -71,6 +71,9 @@ def test_cap_evictions_counter_and_latch_are_separate_from_the_capacity_ones(cap
     assert s.cap_evictions == 2 and s._cap_warned
     assert s.evictions == 0 and not s._capacity_warned
     assert "over capacity" not in out
+    # And it must say WHY the pool shrank -- the memory cap bound, the workload
+    # did not outgrow the pool -- or a reader cannot tell the two apart.
+    assert "cgroup" in out
     s.set_budget(2500)                       # evicts s2, s3: only the latch stops a warning
     assert s.cap_evictions == 4
     assert capsys.readouterr().out == ""

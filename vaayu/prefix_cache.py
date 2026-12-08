@@ -373,11 +373,18 @@ class PrefixCacheStore:
                 self._cap_warned = True
                 print(f"[Vaayu-Prefix] WARNING: prefix pool shrunk to "
                       f"{self._current_bytes / 1e9:.2f} GB (budget "
-                      f"{new_bytes / 1e9:.2f} GB, target {target / 1e9:.2f} GB) to "
-                      f"relieve host-memory pressure; {len(self._pool)} session(s) "
-                      f"kept. Cross-turn reuse for the evicted sessions is lost "
-                      f"(a real limit, not a bug). Further shrinks are counted in "
-                      f"cap_evict, not repeated.")
+                      f"{new_bytes / 1e9:.2f} GB, target {target / 1e9:.2f} GB); "
+                      f"{len(self._pool)} session(s) kept. The pool's ROOM shrank, "
+                      f"not the pool's appetite: the memory cap this process runs "
+                      f"under (its cgroup's memory.max/high) leaves less for the "
+                      f"pool than it was holding, so it hands bytes back rather "
+                      f"than let the kernel kill the process -- measured 28.25 GB "
+                      f"of a 30.06 GB cap in logs/run-2026-12-04T08-38-15Z. This is "
+                      f"NOT the capacity warning (which says the WORKLOAD outgrew "
+                      f"the pool); raise the cap or lower max_seq_len, not the "
+                      f"session count. Cross-turn reuse for the evicted sessions is "
+                      f"lost (a real limit, not a bug). Further shrinks are counted "
+                      f"in cap_evict, not repeated.")
         return freed
 
     def drop(self, session_id: str) -> None:

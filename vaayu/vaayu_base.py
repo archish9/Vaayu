@@ -29,7 +29,7 @@ from .telemetry import VaayuTelemetry, LayerTiming
 from .persist.safetensor_model_persister import get_and_clear_pinned_timings as _get_layer_disk_timings
 from .persist.safetensor_model_persister import get_expert_pool_size
 from .prefix_cache import PrefixCacheStore
-from .cgroup_limits import effective_available_bytes
+from .cgroup_limits import cgroup_cap_bytes, effective_available_bytes
 from .keepawake import KeepAwake
 from . import turboquant
 
@@ -6511,6 +6511,117 @@ class VaayuBaseModel(GenerationMixin):
               f"{_new / _mib:.0f} MiB (+{_cut / _mib:.0f} MiB the re-base took, "
               f"returned for this request's prefill)")
         return _new
+
+    def _pool_bytes_per_token(self) -> Optional[float]:
+        """Host bytes ONE token of a NEW pooled entry costs, or None when
+        neither figure can be had. Derived, never a literal (CLAUDE.md §5).
+
+        Measured first, because it is what the pool actually charges: the
+        pool's `measured_bytes_per_token()` is total bytes over total tokens
+        across its live entries, so it carries this model's compression and its
+        fixed per-layer state at the ratio they really arrive in. The analytic
+        figure over-states a compressed pool by ~1.63x (2.000 vs ~1.19
+        B/element under PREFIX_COMPRESS=9), which at the pressure point is a
+        whole session of needless eviction. It is None exactly when the pool
+        holds no tokens -- every request until the first store() -- so the
+        fallback is the same analytic per-token KV figure the VRAM plan uses.
+
+        The pool's `fixed_bytes_per_entry()` is deliberately NOT added on top.
+        It is None precisely when this method would need it (it is a residual
+        of the pool's OWN entries, and an empty pool has none), and when it is
+        available the measured rate above has already folded that term in
+        proportionally -- adding it there would charge a new entry's fixed
+        state twice. What is left is the same prediction error store()'s
+        pre-copy eviction carries, `F * (len / mean_len - 1)` for the one fixed
+        term F: bounded by ONE such term, not scaling with context, and
+        under-predicting only for a shorter-than-average entry."""
+        pool = getattr(self, "_prefix_cache", None)
+        if pool is None:
+            return None
+        _rate = pool.measured_bytes_per_token()
+        if _rate:
+            return float(_rate)
+        try:
+            _kv = int(self.pooled_kv_bytes_per_token())
+        except Exception:          # noqa: BLE001
+            return None            # D3: a sizing helper must not become the crash
+        return float(_kv) if _kv > 0 else None
+
+    def _rebudget_prefix_pool(self, *, incoming_tokens: int = 0,
+                              protect=()) -> Optional[int]:
+        """Re-size the cross-turn prefix pool against a LIVE memory basis, and
+        make room for the request about to run. Returns the new standing
+        budget, or None when there is no pool to budget.
+
+        The bug this closes, measured: the pool's budget is chosen ONCE at load
+        (`__init__`'s `compute_prefix_cache_budget(effective_available_bytes())`)
+        and nothing re-checks it, so a pool sized while the box was quiet keeps
+        holding those bytes after it stops being quiet. In
+        `logs/run-2026-12-04T08-38-15Z` a 27,725-token store() copied on top of
+        a pool already at budget and the process was SIGKILLed at 28.25 GB of a
+        30.06 GB cgroup cap. Task 3 made store() evict BEFORE its host copy;
+        this is what tells the pool its room shrank at all.
+
+        THE ADD-BACK. `steady = compute_prefix_cache_budget(basis + pool_cur)`.
+        The pool's entries are resident, so a fresh basis already counts them as
+        unavailable; sizing the pool from that number alone walks its own budget
+        towards zero as it fills -- a pool that, once full, can never be
+        refilled. Adding its own bytes back makes the answer stable
+        (cap - everything else - reserve) however full it is. Mirror of D2's
+        trap: size off MEASURED free, with what the consumer itself holds
+        accounted for.
+
+        EVICT ONLY WHEN THE CAP BINDS. `effective_available_bytes()` returns
+        plain host-available on an uncapped box, where it moves with page cache
+        and every other desktop process. Cutting on that would hand cross-turn
+        reuse -- the top TTFT lever for this workload (CLAUDE.md §0) -- to
+        noise, for every user who does not run under systemd. So the standing
+        budget always tracks the basis (growth is wanted: a bigger box should
+        use more), but the request's cut is applied only when there IS a cgroup
+        cap and that cap is the binding term (`basis < host available`). The
+        host reading is taken BEFORE the basis on purpose: either order is one
+        read behind the other, and this one errs towards "binding" while memory
+        is being consumed rather than while it is being freed.
+        LIMITATION, stated rather than hidden: a FALLING basis still lowers the
+        standing budget on an uncapped box, and `set_budget` holds the pool at
+        its budget, so a large enough fall evicts there too. What the binding
+        test prevents is the per-request cut, which is the part that would fire
+        on every request.
+
+        NO REFUND BOOKKEEPING, unlike `_refund_expert_tier` above: each call
+        recomputes `steady` from scratch and the pool refills to it through the
+        next store(), so there is nothing outstanding to hand back. Idempotent.
+
+        Model-agnostic: the pool is shared by MoE and dense alike, so nothing
+        here branches on `is_moe`, the quant format or the compute device, and
+        every byte figure is derived."""
+        import psutil
+
+        pool = getattr(self, "_prefix_cache", None)
+        if pool is None:
+            return None
+        _host_avail = int(psutil.virtual_memory().available)
+        basis = effective_available_bytes()
+        pool_cur = pool.resident_bytes()      # NOT under its lock: non-reentrant
+        steady = compute_prefix_cache_budget(basis + pool_cur)
+        _rate = self._pool_bytes_per_token()
+        _cut = int(max(0, int(incoming_tokens)) * _rate) if _rate else 0
+        _binding = cgroup_cap_bytes() is not None and basis < _host_avail
+        _target = max(0, steady - _cut) if _binding else steady
+        _old = int(pool.budget_bytes)
+        # BYTES, not a count -- the expert tier's `set_budget` returns a count,
+        # and a cgroup cap is denominated in bytes. Named so the unit is visible.
+        freed_bytes = pool.set_budget(steady, evict_to=_target, protect=protect)
+        if steady != _old or freed_bytes:
+            # Only on a move: at N=1 this hook runs once per request, and an
+            # unchanged budget is the common case.
+            print(f"[Vaayu-Prefix] pool re-budget: {_old / 1e9:.2f} -> "
+                  f"{steady / 1e9:.2f} GB (basis {basis / 1e9:.2f} GB, cgroup cap "
+                  f"binding: {'yes' if _binding else 'no'}, cut {_cut / 1e9:.2f} GB "
+                  f"for {int(incoming_tokens)} incoming tokens), evicted "
+                  f"{freed_bytes / 1e9:.2f} GB, pool now "
+                  f"{pool.resident_bytes() / 1e9:.2f} GB")
+        return steady
 
     @torch.no_grad()
     def forward(

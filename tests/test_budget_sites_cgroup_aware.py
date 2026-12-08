@@ -18,9 +18,24 @@ HELPERS = {
 }
 
 
-def _calls_eff(node):
+def _calls(node, name):
     return any(isinstance(n, ast.Call) and getattr(n.func, "id", getattr(n.func, "attr", None))
-               == "effective_available_bytes" for n in ast.walk(node))
+               == name for n in ast.walk(node))
+
+
+def _calls_eff(node):
+    return _calls(node, "effective_available_bytes")
+
+
+# `_rebudget_prefix_pool` sizes the pool from the cgroup basis PLUS the bytes
+# the pool itself already holds: its entries are resident, so a fresh basis
+# counts them as unavailable and the budget would walk to zero as the pool
+# filled. `resident_bytes()` is the pool's one public door to those bytes, so
+# a term that comes from it is a sanctioned ORIGIN here -- but only ADDED to a
+# cgroup-aware term (the `sources` check below). A bare pool read, like a bare
+# `.available` read, is still a site that forgot the basis, which is the whole
+# reason this guard exists.
+POOL_ADDBACK = "resident_bytes"
 
 
 def _parents(tree):
@@ -29,8 +44,11 @@ def _parents(tree):
             c._parent = p
 
 
-def test_vaayu_base_budget_reads_go_through_effective_available():
-    tree = ast.parse(SRC.read_text())
+def _guard_problems(src: str):
+    """(problems, per-helper call counts) for one source text. Factored out of
+    the test below so the widening for the pool add-back can itself be tested
+    against sources that MUST still be rejected."""
+    tree = ast.parse(src)
     _parents(tree)
     checked = {k: 0 for k in HELPERS}
     problems = []
@@ -58,6 +76,7 @@ def test_vaayu_base_budget_reads_go_through_effective_available():
             continue
         params = {a.arg for a in fn.args.args + fn.args.kwonlyargs} if fn else set()
         callees = {id(n.func) for n in ast.walk(arg) if isinstance(n, ast.Call)}
+        sources = set()
         for nm in {n.id for n in ast.walk(arg)
                    if isinstance(n, ast.Name) and id(n) not in callees}:
             if nm in params:
@@ -65,13 +84,64 @@ def test_vaayu_base_budget_reads_go_through_effective_available():
             assigns = [a for a in ast.walk(fn or tree)
                        if isinstance(a, ast.Assign)
                        and any(isinstance(t, ast.Name) and t.id == nm for t in a.targets)]
-            if not assigns or not all(
+            if assigns and all(
                     _calls_eff(a.value)
                     or (isinstance(a.value, ast.Constant) and a.value.value is None)  # except-path sentinel
                     for a in assigns):
+                sources.add("basis")
+            elif assigns and all(_calls(a.value, POOL_ADDBACK) for a in assigns):
+                sources.add("pool")
+            else:
                 problems.append(f"{where}: '{nm}' does not originate from effective_available_bytes")
+        # The pool's own resident bytes are an add-back, never a basis: they are
+        # only sanctioned ADDED to a cgroup-aware term. Anything else that
+        # reaches a sizing helper carrying them alone -- or multiplied, or
+        # subtracted from something unrelated -- is a site that forgot the cap.
+        if "pool" in sources and not (
+                isinstance(arg, ast.BinOp) and isinstance(arg.op, ast.Add)
+                and "basis" in sources):
+            problems.append(f"{where}: the pool's {POOL_ADDBACK}() reaches a sizing "
+                            f"helper without being added to a cgroup-aware basis")
+    return problems, checked
+
+
+def test_vaayu_base_budget_reads_go_through_effective_available():
+    problems, checked = _guard_problems(SRC.read_text())
     assert not problems, problems
     assert all(v >= 1 for v in checked.values()), checked
+
+
+# ── the add-back widening, tested on its own ─────────────────────────────────
+# The guard exists to catch a sizing site that forgot the cgroup basis. Making
+# room in it for `basis + pool_cur` must not make room for anything else, so
+# each of these is a source the guard MUST still reject.
+
+def _snippet(expr: str) -> str:
+    return (
+        "def f(self):\n"
+        "    basis = effective_available_bytes()\n"
+        "    pool_cur = self._prefix_cache.resident_bytes()\n"
+        "    vm = psutil.virtual_memory()\n"
+        f"    return compute_prefix_cache_budget({expr})\n"
+    )
+
+
+def test_the_guard_accepts_the_pool_add_back():
+    assert _guard_problems(_snippet("basis + pool_cur"))[0] == []
+    assert _guard_problems(_snippet("pool_cur + basis"))[0] == []
+
+
+@pytest.mark.parametrize("expr, why", [
+    ("vm.available", "a direct .available read -- the original bug"),
+    ("vm.available + pool_cur", "the add-back cannot launder a .available read"),
+    ("pool_cur", "the pool's own bytes alone are not a basis"),
+    ("pool_cur * 2", "an Add of the two terms, not any BinOp over them"),
+    ("pool_cur - basis", "subtracting the basis is not adding the pool back"),
+    ("basis + other", "an unsanctioned name is still rejected inside an Add"),
+])
+def test_the_guard_still_rejects(expr, why):
+    problems, _ = _guard_problems(_snippet(expr))
+    assert problems, why
 
 
 GEOMS = {
