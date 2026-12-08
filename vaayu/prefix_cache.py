@@ -261,6 +261,36 @@ class PrefixCacheStore:
             return best_m
 
     def store(self, session_id: str, token_ids: list, cache) -> None:
+        """Pool `cache` for `session_id`, making room BEFORE the host copy.
+
+        Three phases. (1) Predict the entry's pooled size outside the lock: the
+        pool's measured bytes/token times this prompt's length when the pool has
+        entries, else `cache.resident_bytes()` when the cache offers it, else
+        nothing (no pre-eviction, exactly the old behaviour). The measured rate
+        is preferred over the bound on purpose: under PREFIX_COMPRESS=9 the bound
+        over-states by ~1.63x (2.000 vs ~1.19 B/element), which at the pressure
+        point is a whole session of needless eviction. (2) Under the lock, drop
+        this session's own entry (it is replaced unconditionally) and evict LRU
+        down to `budget - predicted`. (3) Copy, insert at the REAL size, then
+        the post-insert eviction as before, which absorbs a prediction error.
+
+        Behaviour change, deliberate: if the copy raises after phase 2, the
+        session's old entry is already gone, where it used to survive. The cost
+        is one full prefill for that session -- what the eviction would have
+        cost anyway. The benefit is that the peak never holds old + new: a
+        27,725-token store() that did died at 28.25 GB of a 30.06 GB cgroup
+        (logs/run-2026-12-04T08-38-15Z)."""
+        incoming = None
+        rate = self.measured_bytes_per_token()
+        if rate is not None:
+            incoming = int(len(token_ids) * rate)
+        elif hasattr(cache, "resident_bytes"):
+            incoming = cache.resident_bytes()
+        with self._lock:
+            if session_id in self._pool:
+                self._current_bytes -= self._pool.pop(session_id).nbytes
+            _evicted_early = (incoming is not None and self._evict_to_locked(
+                self.budget_bytes - incoming, frozenset()) > 0)
         if self.compress_bits is None:
             cache.to_cpu()
             payload, nbytes = cache, cache.resident_bytes()
@@ -272,11 +302,14 @@ class PrefixCacheStore:
             self.compressions += 1
         with self._lock:
             if session_id in self._pool:
+                # A concurrent store() for the same session landed meanwhile.
                 self._current_bytes -= self._pool.pop(session_id).nbytes
             self._pool[session_id] = _Entry(list(token_ids), payload, nbytes)
             self._current_bytes += nbytes
+            # Budget pressure in EITHER phase is the one-shot warning's signal:
+            # phase 2 now does most of the evicting, phase 3 only the remainder.
             _evicted_here = self._evict_to_locked(
-                self.budget_bytes, frozenset()) > 0
+                self.budget_bytes, frozenset()) > 0 or _evicted_early
             if _evicted_here and not self._capacity_warned:
                 self._capacity_warned = True
                 self._warn_over_capacity(nbytes)
