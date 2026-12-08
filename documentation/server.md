@@ -59,9 +59,11 @@ In `/health`, `prefix_cache` reads like
 `1hit/1miss/0evict hit_rate=50% saved=52/104 tok (50%)`. `saved` is the share of prompt
 tokens that did not have to be processed again. Some counters appear only when they are
 not zero: `borrow=N` (a session reused another session's prefix), `recurrent_partial=N`
-(a partial match the model's architecture cannot reuse) and `declined=N` (a cached prefix
+(a partial match the model's architecture cannot reuse), `declined=N` (a cached prefix
 was found but there was not enough free VRAM to restore it, so the whole prompt was
-processed again).
+processed again) and `cap_evict=N` (pooled sessions dropped because the memory cap the
+server runs under left the pool less room than it was holding — those sessions pay a
+full prompt again on their next turn; raise the cap or lower `MAX_SEQ_LEN`).
 
 ### `safe_prefix_chain`: how long a context can be re-served
 
@@ -89,10 +91,13 @@ Nothing is refused above it. It is advice; `max_seq_len` is unchanged.
 ratio are not a result for your model.**
 
 `tokens` is `(pool budget / PREFIX_SESSIONS - fixed bytes per entry) / packed bytes
-per token`, capped at `max_seq_len`, where the pool budget is *free RAM at load minus
-the host reserve*.
-**The budget follows free RAM, so the number moves from boot to boot** — read the
-field, never copy a figure out of a document. The packed bytes per token start from an
+per token`, capped at `max_seq_len`, where the pool budget is *the memory the pool is
+authorised to hold right now, minus the host reserve*.
+**That budget is re-sized against live free memory on every request Vaayu serves, so
+the number moves within a run as well as from boot to boot** — it falls when the box
+(or the memory cap Vaayu runs under) has less room to give, and rises again when the
+room comes back. Read the field each time; never copy a figure out of a document, and
+do not cache it across turns. The packed bytes per token start from an
 analytic estimate and switch to the pool's measured value once an entry exists, but
 only on a compressed pool (`compress_bits` set); `ratio_source` then reads `analytic`
 or `measured`. If the packing ratio cannot be computed at all it falls back to 1.0, the
@@ -348,6 +353,8 @@ free memory. On a small value, keep tool schemas short and read files in pieces.
 For a context you will re-send turn after turn, budget against
 `data[0].safe_prefix_chain.tokens` instead — the length that can be served repeatedly
 with the prefix pool shared across sessions, which can be below `max_seq_len` (§2).
+Re-read it as you go rather than once at startup: it tracks live free memory, so it can
+fall during a run and rise again (§2).
 
 ### 6.5 MCP
 
