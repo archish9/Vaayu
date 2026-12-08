@@ -71,6 +71,15 @@ class PrefixCacheStore:
         # turn, so per-eviction warning would emit hundreds of lines per run and
         # bury the first one.
         self._capacity_warned = False
+        # The cap-driven twins of `evictions` / `_capacity_warned`, charged ONLY
+        # by `set_budget`. Kept apart on purpose: the absence of the over-capacity
+        # warning in a production log is the evidence that the pool stayed inside
+        # its budget while the process was killed anyway. A shrink forced by the
+        # cgroup burning that latch would destroy that inference for every later
+        # run, and would conflate "the workload outgrew the pool" with "the
+        # kernel squeezed the pool".
+        self.cap_evictions = 0
+        self._cap_warned = False
 
     def _select_locked(self, session_id, input_ids: list):
         """The entry `lookup` would serve for `input_ids`, and at what length.
@@ -266,15 +275,66 @@ class PrefixCacheStore:
                 self._current_bytes -= self._pool.pop(session_id).nbytes
             self._pool[session_id] = _Entry(list(token_ids), payload, nbytes)
             self._current_bytes += nbytes
-            _evicted_here = 0
-            while self._current_bytes > self.budget_bytes and len(self._pool) > 1:
-                _k, ev = self._pool.popitem(last=False)  # evict LRU
-                self._current_bytes -= ev.nbytes
-                self.evictions += 1
-                _evicted_here += 1
+            _evicted_here = self._evict_to_locked(
+                self.budget_bytes, frozenset()) > 0
             if _evicted_here and not self._capacity_warned:
                 self._capacity_warned = True
                 self._warn_over_capacity(nbytes)
+
+    def _evict_to_locked(self, target: int, protect: frozenset, *,
+                         cap_driven: bool = False) -> int:
+        """Evict LRU entries while the pool holds more than `target` bytes,
+        skipping keys in `protect` and never going below one entry. Returns the
+        bytes evicted. Called with `_lock` held.
+
+        One pass over the LRU order, so it terminates even when every entry is
+        protected. `store()` calls it with the default `cap_driven=False` and
+        keeps charging `evictions`; `set_budget` passes True and charges
+        `cap_evictions` (see `__init__` for why the two never mix). The loop
+        cannot tell its callers apart, so the call site says which it is."""
+        freed = 0
+        for key in list(self._pool):
+            if self._current_bytes <= target or len(self._pool) <= 1:
+                break
+            if key in protect:
+                continue
+            ev = self._pool.pop(key)
+            self._current_bytes -= ev.nbytes
+            freed += ev.nbytes
+            if cap_driven:
+                self.cap_evictions += 1
+            else:
+                self.evictions += 1
+        return freed
+
+    def set_budget(self, new_bytes: int, *, evict_to: int | None = None,
+                   protect=()) -> int:
+        """Re-budget the pool and evict LRU down to `evict_to` (default: the new
+        budget), skipping `protect`. Returns the bytes evicted.
+
+        `evict_to` is clamped into [0, new_bytes]: a target above the budget would
+        leave the pool over it, and a negative one means nothing. The pool keeps
+        at least one entry at any budget, budget 0 included -- the degraded but
+        working state `vaayu_base.py` documents. Counts on `cap_evictions` and
+        warns at most once through `_cap_warned`; never touches `evictions` or
+        `_capacity_warned`."""
+        new_bytes = max(0, int(new_bytes))
+        target = new_bytes if evict_to is None else min(max(0, int(evict_to)), new_bytes)
+        with self._lock:
+            self.budget_bytes = new_bytes
+            before = self.cap_evictions
+            freed = self._evict_to_locked(target, frozenset(protect),
+                                          cap_driven=True)
+            if self.cap_evictions > before and not self._cap_warned:
+                self._cap_warned = True
+                print(f"[Vaayu-Prefix] WARNING: prefix pool shrunk to "
+                      f"{self._current_bytes / 1e9:.2f} GB (budget "
+                      f"{new_bytes / 1e9:.2f} GB, target {target / 1e9:.2f} GB) to "
+                      f"relieve host-memory pressure; {len(self._pool)} session(s) "
+                      f"kept. Cross-turn reuse for the evicted sessions is lost "
+                      f"(a real limit, not a bug). Further shrinks are counted in "
+                      f"cap_evict, not repeated.")
+        return freed
 
     def drop(self, session_id: str) -> None:
         """Forget this session's entry, if the pool holds one.
@@ -327,7 +387,11 @@ class PrefixCacheStore:
 
     def resident_bytes(self) -> int:
         """Host bytes the pool holds right now, read under the lock. The one
-        public door to `_current_bytes`, so no other module reaches into it."""
+        public door to `_current_bytes`, so no other module reaches into it.
+
+        Do NOT call this while holding `_lock`: the lock is a plain
+        non-reentrant `threading.Lock`, so it deadlocks. Inside a locked section
+        read `self._current_bytes` directly."""
         with self._lock:
             return self._current_bytes
 
@@ -419,6 +483,8 @@ class PrefixCacheStore:
                 out += f" borrow={self.borrows}"
             if self.declines:
                 out += f" declined={self.declines}"
+            if self.cap_evictions:
+                out += f" cap_evict={self.cap_evictions}"
             if self.recurrent_partial_misses:
                 out += f" recurrent_partial={self.recurrent_partial_misses}"
             if self.compress_bits is not None:
@@ -494,6 +560,7 @@ class PrefixCacheStore:
             self.hits = 0
             self.misses = 0
             self.evictions = 0
+            self.cap_evictions = 0
             self.matched_tokens = 0
             self.lookup_tokens = 0
             self.declines = 0
