@@ -702,10 +702,16 @@ cgroup OOM, peak 12.7 G vs `MemoryMax=28G`.
   token-id or hash field (`reqlog.write_row` — checked). It needs a fixed-prompt greedy A/B against a
   pre-`801dcd0` checkout, a second MiniMax boot of hours. **Recommend deciding it separately, not bundling it.** This removes the OOM + over-commit; it does NOT change MiniMax's 130 s/token (model floor —
   separate, see `docs/handoff/2026-11-22-vaayu-rudra-slow-decode-handoff.md`).
-  **[bug] RESIDUAL (tracked, NOT fixed — pre-existing, out of plan scope):** the pinned expert buffer pool
-  (`vaayu/persist/safetensor_model_persister.py:~504`) sizes from HOST `available − 27GB`, not the cgroup basis. On
-  this 28G box the 27GB reserve collapses it to ~1 buffer (negligible); re-open if a bigger capped end-user box pins
-  up to ~4 GB above the basis's view. Original (now partly stale) TASK:
+  **[x] RESIDUAL — FIXED 2026-12-08** (`00b03e2`, host-RAM elastic prefix pool Task 6): the pinned expert buffer pool
+  (`vaayu/persist/safetensor_model_persister.py:510`) now sizes from `effective_available_bytes()`, not HOST
+  `available − 27GB`, and the log says `effective avail`. The 27 GB reserve literal is unchanged (hardware constant).
+  **This paragraph's old "collapses it to ~1 buffer" claim was FALSE and is corrected here rather than left to be
+  re-inherited:** `_EXPERT_POOL_N = 8` (`:194`), and `max(0.5, 26.7 − 27.0) = 0.5` GB →
+  `int(0.5 × 1024 / 8.5) = 60` → `min(8, 60) = **8**` buffers — the kill run's own line reads
+  `n=8 … total=67.8MB (avail=26.7GB)`, and the effective basis gives 8 too. So the behaviour on this box does not
+  change, but because the 0.5 GB floor dominates, NOT because the pool was ever one buffer. It matters on a capped
+  box with more RAM than its cap. Guarded by `tests/test_expert_pool_cgroup_aware.py` (a flip test at host 60 GiB vs
+  effective 28 GiB, where the two bases give 8 against 1) plus a scoped AST check on `init_model_io`. Original (now partly stale) TASK:
   `docs/2026-11-02-SVC-REGRESSION-bug2-cgroup-aware-budgets-TASK.md`. Budgets derive from HOST free RAM with **zero
   cgroup awareness**, so they sum to ~26 GB against the unit's `MemoryHigh=26G` → RSS walks into the cap → kernel
   throttles into direct reclaim with no swap. Stalled tokens: `total=170.8s compute=170.3s io_wait=0.0s
