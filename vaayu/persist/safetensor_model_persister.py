@@ -501,7 +501,13 @@ def init_model_io(model_dir: str, use_direct_io: bool) -> None:
         # cache (~2.5 GB), CUDA/Python overhead (~2 GB). Pool gets the remainder,
         # capped at _EXPERT_POOL_N. On tight machines this yields 1-2 buffers
         # (still parallel vs the old single-locked buffer); on 64+ GB machines 8.
-        _avail_gb = psutil.virtual_memory().available / (1024 ** 3)
+        # The free-RAM figure is the cgroup-aware basis (a systemd MemoryHigh/Max
+        # cap below host RAM), not raw host-available, as at the O_DIRECT site
+        # above. On a box where the 27 GB reserve exceeds the basis, the 0.5 GB
+        # floor below dominates and the count is the _EXPERT_POOL_N cap either way
+        # (this box: n=8 on host 26.7 GB and on effective 16.6 GB), so nothing
+        # moves here; it matters on a capped box with more RAM than its cap.
+        _avail_gb = effective_available_bytes() / (1024 ** 3)
         _pool_budget_gb = max(0.5, _avail_gb - 27.0)
         _buf_mb = _EXPERT_PINNED_SIZE / (1024 * 1024)
         _n_bufs = max(1, min(_EXPERT_POOL_N, int(_pool_budget_gb * 1024 / _buf_mb)))
@@ -515,7 +521,7 @@ def init_model_io(model_dir: str, use_direct_io: bool) -> None:
         print(
             f"[VAAYU-IO] alloc expert buffer pool"
             f"  n={_n_bufs}  size={_EXPERT_PINNED_SIZE / (1024**2):.1f}MB each"
-            f"  total={total_mb:.1f}MB  (avail={_avail_gb:.1f}GB)"
+            f"  total={total_mb:.1f}MB  (effective avail={_avail_gb:.1f}GB)"
         )
 
     if _USE_IOURING and not _RING_INITIALIZED:

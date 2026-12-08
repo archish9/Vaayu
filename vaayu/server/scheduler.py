@@ -494,6 +494,54 @@ class BatchScheduler:
                     # caught, named, carried on; never silent.
                     print(f"[Vaayu-VRAM] tier refund skipped "
                           f"({type(exc).__name__}: {exc}); the request proceeds.")
+            # Host RAM: re-budget the prefix pool against the live cgroup basis
+            # before this request allocates, at the same gate as the refund
+            # above and AFTER it, so a raise here can never cost the VRAM
+            # refund. A no-op when no cgroup cap binds; a model without the
+            # method (library callers, older objects) skips it. Best-effort:
+            # memory arbitration must never fail a request.
+            #
+            # THE PROMPT ONLY -- do NOT add `j.cap` back. `Job.cap` is the
+            # PERMITTED window, not the expected generation, and
+            # `stopping.resolve_max_tokens` returns `max_seq_len - prompt_len`
+            # whenever the client omits `max_tokens` (the NORMAL case for a
+            # coding agent, per its own docstring). A cap term therefore makes
+            # the sum exactly `max_seq_len` for ANY prompt length -- a
+            # full-window cut, one whole entry, on a 500-token request -- which
+            # inverts spec Goal 3 ("a short request does not pay for a long
+            # one") and disables the mitigation that stands between the cut and
+            # reuse collapse (Plan I / row 31: 25.0 -> 51.3 s TTFT, not a
+            # proportional cost). The generated tail is backstopped where its
+            # size is actually KNOWN: `store()`'s phase 2 makes room at the
+            # real measured entry size immediately before the host copy. And
+            # the headroom this gate exists to buy is for the PREFILL, which is
+            # prompt-sized.
+            #
+            # Protect what the pool would actually SERVE, not the raw
+            # session_key: `ChatCompletionRequest.session_key` is
+            # `session_id or user or None`, while an unnamed turn is pooled
+            # under `_auto_session_id(ids)`, so protecting the key alone
+            # protects `{None}` -- a key the pool never holds -- and the cut
+            # then evicts strictly by LRU, which under round-robin sessions is
+            # the entry the next request would have auto-matched (spec §4
+            # anti-goal 2). `peek_key` is `_select_locked`, the one place
+            # `lookup` and `peek_restore` agree on which entry serves.
+            rebudget = getattr(self.engine.model, "_rebudget_prefix_pool", None)
+            if callable(rebudget):
+                try:
+                    pool = getattr(self.engine.model, "_prefix_cache", None)
+                    protect = set()
+                    for j in members:
+                        served = (pool.peek_key(j.session_key, j.prompt_ids)
+                                  if pool is not None else None)
+                        protect.add(j.session_key if served is None else served)
+                    protect.discard(None)
+                    rebudget(
+                        incoming_tokens=sum(len(j.prompt_ids) for j in members),
+                        protect=protect)
+                except Exception as exc:     # noqa: BLE001 -- best-effort by design
+                    print(f"[Vaayu-RAM] prefix pool re-budget skipped "
+                          f"({type(exc).__name__}: {exc}); the request proceeds.")
             try:
                 # THE RULE. A batch of one must NEVER reach batched_generate --
                 # 3.24x regression on Qwen (573.88s vs 177.14s). This is the

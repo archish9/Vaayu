@@ -36,7 +36,7 @@ source on both sides. `subagents/build.py` and `loop/engine.py` line numbers in 
 | **D7** | verify the raised ceiling on a real Rudra run — **MEASURE ONLY, no engine code** | `2026-11-25-D7-verify-ceiling-design.md` | `[~] RUDRA-CTX-COMPACTION` 3rd task | **BLOCKED until Rudra ships R1** |
 | **D8** | elastic expert tier on MiniMax — INVESTIGATION, real chance of refutation | `2026-11-25-D8-elastic-tier-minimax-design.md` (+ step C: `2026-12-07-D8-C-ratchet-remeasure-design.md`) | `[x] ELASTIC-TIER-MINIMAX` (closed, verdict below) | none; **DONE 2026-12-07 — REFUTED**: 0 `capped its budget` events over 27 uncapped requests, tier at planned throughout, hit rate 29 %. D2's re-base had already closed the ratchet. Handoff §17 answers the deferred Q8-4 |
 
-**WHERE THE THREAD IS, 2026-12-08: ALL EIGHT Vaayu-side features are now done or refuted except D7, which is BLOCKED on Rudra. D8 closed 2026-12-07 as REFUTED** (step C: one boot, no engine code, 0 admission caps over 27 uncapped requests with the tier at a 29 % hit rate — D2's per-request re-base had already killed the ratchet D8 existed to stop; `docs/2026-12-07-D8-C-ratchet-remeasure-RESULTS.md`). **So there is NO unblocked Vaayu feature left in this thread.** **`[bug] PREFIX-HIT-DECOMPRESS-BEFORE-GUARD` CLOSED 2026-12-07, FIXED, and MERGED to `main` 2026-12-08 as `--no-ff` `23fb158` (suite green on the merged tree, branch deleted, NOT pushed) — verdict in the closed rows below, full text in `todo-backlog.md`. An opus whole-branch RE-REVIEW ran 2026-12-08 AFTER the merge (the original final review had run on sonnet because opus was rate-limited): 0 Critical, 2 Important, 12 Minor, verdict "with fixes". Important #1 was that these two ledger files misstated the shipped code — corrected in place today. Important #2 and every live Minor are filed as the new OPEN row `[bug] PREFIX-RESTORE-UNGATED-ON-DENSE`, which is PRE-EXISTING and gates nothing.** What else remains, for later: **D7** once Rudra ships R1 (verified still unshipped 2026-12-07 — Rudra `main` `cba6fff`, `"max_output_tokens": None` at `config/schema.py:344`, zero hits for `max_seq_len` or `safe_prefix_chain` in their `src/`); the OPEN `[bug]` rows below (`PREFIX-RESTORE-UNGATED-ON-DENSE`, `ADMISSION-COUNTS-UNUSABLE-POOL`, `SIGNAL-STOP-IGNORED`, `RUDRA-RUN-TELEMETRY` — this list omitted `ADMISSION-COUNTS-UNUSABLE-POOL` until 2026-12-08, so it under-counted by one; the rows themselves were always right). **`[bug] CACHED-TOKENS-ONE-LENGTH-OVERREPORT` CLOSED 2026-12-08, FIXED** (verdict in the closed rows below, full text in `todo-backlog.md`, detail `docs/2026-12-08-CACHED-TOKENS-ONE-LENGTH-OVERREPORT-RESULTS.md`). Its "needs an on-device run" premise was withdrawn correctly — it was an offline TDD fix — but **its SCOPE was wrong: the bug was never one-length-only**, it needs only a whole-entry match plus a longer prompt, and the before/after wire arm that proves the fix ran on DENSE Llama-3.2-1B (66 reported against 65 served, now 65). The suite floor moved to **4745 passed / 94 skipped / 395.11s, collect-only 4839**. **`[bug] SAFE-PREFIX-CHAIN-UNCOMPRESSED-OPTIMISTIC` ALSO CLOSED 2026-12-08, FIXED** (verdict in the closed rows below, full text in `todo-backlog.md`, detail `docs/2026-12-08-SAFE-PREFIX-CHAIN-UNCOMPRESSED-OPTIMISTIC-RESULTS.md`). Unlike its sibling its filed SCOPE was RIGHT, and the inputs doc's wider reading was right too without adding a branch — a recurrent cache is pooled uncompressed under both `PREFIX_COMPRESS=9` and the shipped `None`, so both land in the same `bits is None` arm. The omitted fixed per-entry cost is **33,423,360 B = 1,632 tokens of KV** on Qwen3.6-35B, measured offline AND on device; the other two compression-drop branches (ordinary and non-recurrent windowed caches) gap exactly **0 B**, measured, so the trigger is recurrent state alone. **The correction is INERT on this box** — that model's own boot leaves the prefix pool a 0 GB budget (free RAM 3.71 GB under the 3.76 GB reserve), so the advert takes `prefix_pool_below_one_session` and never evaluates the capacity branch; the 1,632-token arm ran on the real model and pool with the budget OVERRIDDEN. Suite floor moved to **4759 passed / 94 skipped / 390.86s, collect-only 4853**. **So the remaining unblocked work is:** `[~] SVC-REGRESSION` Bug 2 and `[~] SSE-PREFILL-HEARTBEAT`'s pending on-device acceptance; `[ ] PINNED-PARK-BYTES`; or D8's own stated LIMIT — and of the four OPEN `[bug]` rows, **audited 2026-12-08, NONE is pick-up-and-go**: `PREFIX-RESTORE-UNGATED-ON-DENSE`'s remaining half (1) needs a USER decision on whether a tier-less guard should price at all (its minors (c)(d)(e)(f)(j) are parked and workable); `ADMISSION-COUNTS-UNUSABLE-POOL` is parked behind a two-part measured re-open condition and says outright not to spend its ~20 `test_vram_plan.py` assertions before then; `RUDRA-RUN-TELEMETRY` has NO Vaayu work left (bullet 1 closed as D6, bullet 2 accepted-not-fixed, bullet 3 is "hand back to Rudra"); `SIGNAL-STOP-IGNORED` is un-audited. **`SVC-REGRESSION` Bug 2 is therefore the highest-value unblocked item and is PRE-GATHERED: `docs/2026-12-08-SVC-REGRESSION-BUG2-DYNAMIC-BASIS-INPUTS.md`.** That gather found the row's stated cause does NOT survive its own evidence log (`logs/run-2026-12-04T08-38-15Z`): the arena is resident BEFORE the prefix pool sizes, so there is no double-spend; pow2 rounding cost 0.02 GB, not 1.75; and the basis agreed with host-free at 16.58 GB because this cgroup holds nearly everything resident. The real over-commit is **post-load growth nothing budgets** — ~+1.53 GB of unbudgeted PINNED (shmem) growth after load plus native warm-up, against a 3.76 GB reserve — so the fix needs a consumer that can SHRINK, not just a re-read — a full-length-generation re-run (~70 min GPU) that would close the uncapped-ratchet question for long replies too. **`MIDSTREAM-ERROR-SERVES-HTTP-200` also closed 2026-12-07, FIXED: the tail after `_sse`'s `finally` now has its own `except Exception` bridge (it had none, and a raise there served a truncated transport, curl exit 18), and every 5xx error frame carries the status its non-streaming twin returns in the MESSAGE text — measured, the `server_busy` and `internal_error` frames read NON-transient to Rudra's classifier while the same exception on `stream: false` read 500/transient, so the streaming route was making a retryable failure fatal. Class D (the silent `finish_reason: "length"` shape) is unreachable with a listening client, established from all six sentinel sites.** **`PREFILL-CANCEL-SERVES-500` closed 2026-12-07, FIXED (`4c271bc`): a cancelled prefill now serves 503 `server_shutting_down` + `Retry-After` (or 499 when the client had already left) instead of HTTP 500, and the streaming route sends an error frame plus `[DONE]` instead of a cut transport.**
+**WHERE THE THREAD IS, 2026-12-08: ALL EIGHT Vaayu-side features are now done or refuted except D7, which is BLOCKED on Rudra. D8 closed 2026-12-07 as REFUTED** (step C: one boot, no engine code, 0 admission caps over 27 uncapped requests with the tier at a 29 % hit rate — D2's per-request re-base had already killed the ratchet D8 existed to stop; `docs/2026-12-07-D8-C-ratchet-remeasure-RESULTS.md`). **So there is NO unblocked Vaayu feature left in this thread.** **`[bug] PREFIX-HIT-DECOMPRESS-BEFORE-GUARD` CLOSED 2026-12-07, FIXED, and MERGED to `main` 2026-12-08 as `--no-ff` `23fb158` (suite green on the merged tree, branch deleted, NOT pushed) — verdict in the closed rows below, full text in `todo-backlog.md`. An opus whole-branch RE-REVIEW ran 2026-12-08 AFTER the merge (the original final review had run on sonnet because opus was rate-limited): 0 Critical, 2 Important, 12 Minor, verdict "with fixes". Important #1 was that these two ledger files misstated the shipped code — corrected in place today. Important #2 and every live Minor are filed as the new OPEN row `[bug] PREFIX-RESTORE-UNGATED-ON-DENSE`, which is PRE-EXISTING and gates nothing.** What else remains, for later: **D7** once Rudra ships R1 (verified still unshipped 2026-12-07 — Rudra `main` `cba6fff`, `"max_output_tokens": None` at `config/schema.py:344`, zero hits for `max_seq_len` or `safe_prefix_chain` in their `src/`); the OPEN `[bug]` rows below (`PREFIX-RESTORE-UNGATED-ON-DENSE`, `ADMISSION-COUNTS-UNUSABLE-POOL`, `SIGNAL-STOP-IGNORED`, `RUDRA-RUN-TELEMETRY` — this list omitted `ADMISSION-COUNTS-UNUSABLE-POOL` until 2026-12-08, so it under-counted by one; the rows themselves were always right). **`[bug] CACHED-TOKENS-ONE-LENGTH-OVERREPORT` CLOSED 2026-12-08, FIXED** (verdict in the closed rows below, full text in `todo-backlog.md`, detail `docs/2026-12-08-CACHED-TOKENS-ONE-LENGTH-OVERREPORT-RESULTS.md`). Its "needs an on-device run" premise was withdrawn correctly — it was an offline TDD fix — but **its SCOPE was wrong: the bug was never one-length-only**, it needs only a whole-entry match plus a longer prompt, and the before/after wire arm that proves the fix ran on DENSE Llama-3.2-1B (66 reported against 65 served, now 65). The suite floor moved to **4745 passed / 94 skipped / 395.11s, collect-only 4839**. **`[bug] SAFE-PREFIX-CHAIN-UNCOMPRESSED-OPTIMISTIC` ALSO CLOSED 2026-12-08, FIXED** (verdict in the closed rows below, full text in `todo-backlog.md`, detail `docs/2026-12-08-SAFE-PREFIX-CHAIN-UNCOMPRESSED-OPTIMISTIC-RESULTS.md`). Unlike its sibling its filed SCOPE was RIGHT, and the inputs doc's wider reading was right too without adding a branch — a recurrent cache is pooled uncompressed under both `PREFIX_COMPRESS=9` and the shipped `None`, so both land in the same `bits is None` arm. The omitted fixed per-entry cost is **33,423,360 B = 1,632 tokens of KV** on Qwen3.6-35B, measured offline AND on device; the other two compression-drop branches (ordinary and non-recurrent windowed caches) gap exactly **0 B**, measured, so the trigger is recurrent state alone. **The correction is INERT on this box** — that model's own boot leaves the prefix pool a 0 GB budget (free RAM 3.71 GB under the 3.76 GB reserve), so the advert takes `prefix_pool_below_one_session` and never evaluates the capacity branch; the 1,632-token arm ran on the real model and pool with the budget OVERRIDDEN. Suite floor moved to **4759 passed / 94 skipped / 390.86s, collect-only 4853**. **So the remaining unblocked work is:** `[~] SVC-REGRESSION` Bug 2 and `[~] SSE-PREFILL-HEARTBEAT`'s pending on-device acceptance; `[ ] PINNED-PARK-BYTES`; or D8's own stated LIMIT — and of the four OPEN `[bug]` rows, **audited 2026-12-08, NONE is pick-up-and-go**: `PREFIX-RESTORE-UNGATED-ON-DENSE`'s remaining half (1) needs a USER decision on whether a tier-less guard should price at all (its minors (c)(d)(e)(f)(j) are parked and workable); `ADMISSION-COUNTS-UNUSABLE-POOL` is parked behind a two-part measured re-open condition and says outright not to spend its ~20 `test_vram_plan.py` assertions before then; `RUDRA-RUN-TELEMETRY` has NO Vaayu work left (bullet 1 closed as D6, bullet 2 accepted-not-fixed, bullet 3 is "hand back to Rudra"); `SIGNAL-STOP-IGNORED` is un-audited. **A FIFTH OPEN `[bug]` row was filed 2026-12-08 by the `feat/host-ram-elastic-prefix-pool` final whole-branch review: `BUDGET-GUARD-SHORT-CIRCUITS-ON-EFF`, PRE-EXISTING, test-only, gates nothing** (so the count above is four plus this one). **`SVC-REGRESSION` Bug 2 is therefore the highest-value unblocked item and is PRE-GATHERED: `docs/2026-12-08-SVC-REGRESSION-BUG2-DYNAMIC-BASIS-INPUTS.md`.** That gather found the row's stated cause does NOT survive its own evidence log (`logs/run-2026-12-04T08-38-15Z`): the arena is resident BEFORE the prefix pool sizes, so there is no double-spend; pow2 rounding cost 0.02 GB, not 1.75; and the basis agreed with host-free at 16.58 GB because this cgroup holds nearly everything resident. The real over-commit is **post-load growth nothing budgets** — ~+1.53 GB of unbudgeted PINNED (shmem) growth after load plus native warm-up, against a 3.76 GB reserve — so the fix needs a consumer that can SHRINK, not just a re-read — a full-length-generation re-run (~70 min GPU) that would close the uncapped-ratchet question for long replies too. **`MIDSTREAM-ERROR-SERVES-HTTP-200` also closed 2026-12-07, FIXED: the tail after `_sse`'s `finally` now has its own `except Exception` bridge (it had none, and a raise there served a truncated transport, curl exit 18), and every 5xx error frame carries the status its non-streaming twin returns in the MESSAGE text — measured, the `server_busy` and `internal_error` frames read NON-transient to Rudra's classifier while the same exception on `stream: false` read 500/transient, so the streaming route was making a retryable failure fatal. Class D (the silent `finish_reason: "length"` shape) is unreachable with a listening client, established from all six sentinel sites.** **`PREFILL-CANCEL-SERVES-500` closed 2026-12-07, FIXED (`4c271bc`): a cancelled prefill now serves 503 `server_shutting_down` + `Retry-After` (or 499 when the client had already left) instead of HTTP 500, and the streaming route sends an error frame plus `[DONE]` instead of a cut transport.**
 
 **PREVIOUS STATUS LINE, for the record — 2026-12-02 (updated 2026-12-03, twice): D1, D2, D4, D5 and D6 are CLOSED (D6 shipped on branch `d6-ttft-nonstreaming`). D3 was RUN on 2026-12-03 — its instrument shipped on branch `d3-signal-stop-instrument` (19 commits, **MERGED to `main` 2026-12-04 at the user's choice, fast-forward, branch deleted**) but the hang did not reproduce, so `[bug] SIGNAL-STOP-IGNORED` STAYS OPEN with its own re-open condition and its Step 4 held at the user's risk boundary. D7 is BLOCKED until Rudra ships R1, so the next Vaayu feature with no dependency is D8 (`ELASTIC-TIER-MINIMAX`, gates nothing); D7 follows once R1 lands.** **D6's inputs were pre-gathered on D5's close — `docs/2026-12-02-D6-ttft-nonstreaming-INPUTS.md`, summarized in the `[bug] RUDRA-RUN-TELEMETRY` row; read it before the build doc, which has drifted on every Vaayu-side line number.**
 
@@ -616,6 +616,39 @@ not "no rows"; check each pid's `cmd` before calling it a failure.
       (87.9 s here), and heartbeats cannot help it. Hand back to Rudra.
 
 
+## [bug] PEEK-KEY-COUPLED-AND-UNTESTED — two residuals from `feat/host-ram-elastic-prefix-pool`'s fix-wave re-review (2026-12-08). **PARKED with rulings, NOT fixed; neither gates anything.**
+
+1. **The protect-key peek shares the re-budget's `try`.** `vaayu/server/scheduler.py:532-537` calls
+   `pool.peek_key(...)` inside the same best-effort `try` as `rebudget(...)`, so a raise during pool
+   SELECTION would skip that request's whole cgroup-pressure cut, not just its protection — coupling a
+   refinement to the safety mechanism the branch exists for. The sibling `_peek` (`:236-248`) gives the
+   identical `peek_match` call its OWN `try` returning 0, precisely because "a formation heuristic must
+   never fail a request". **Ruling: park.** `_select_locked` is pure reads and is the same code `lookup`
+   runs on every request anyway, so the probability is low and a skip PRINTS (`[Vaayu-RAM] ... skipped`).
+   Re-open if the handed-back run shows a skip line. Fix is three lines: a local `try` around the protect
+   loop falling back to `{j.session_key}`.
+2. **`peek_key` has no direct test, and the case reachable on SHIPPED DEFAULTS has none either.**
+   `grep -rn peek_key tests/` is empty; it is covered only indirectly by the unnamed-session scheduler
+   test, which needs `REQUIRE_SESSION_ID=False`. The re-review established that the bug `peek_key` fixes
+   is NOT opt-out-only: `AUTO_PREFIX_MATCH = True` (`config.py:310`) and `_select_locked:97-99` run
+   auto-match for a NAMED session that misses, so at defaults a named session served from another
+   session's entry also had `protect` pointing at a key the pool does not hold. That case is the one with
+   no coverage. **Ruling: park.** The fix is shipped and correct; what is missing is a test for its
+   larger half. Re-open with the named-session-served-by-auto-match test.
+
+## [bug] BUDGET-GUARD-SHORT-CIRCUITS-ON-EFF — `tests/test_budget_sites_cgroup_aware.py`'s AST guard stops examining a sizing-helper argument the moment it finds ONE `effective_available_bytes()` call anywhere inside it, so any other term beside it is never checked. **PRE-EXISTING, found 2026-12-08 by the `feat/host-ram-elastic-prefix-pool` final whole-branch review; filed, NOT fixed. It gates nothing today** — every live call site is clean (`test_vaayu_base_budget_reads_go_through_effective_available` passes) — but this branch leans on that guard harder than before, because the pool add-back deliberately widened it to accept `basis + pool_cur`.
+
+**Mechanism, read off the code 2026-12-08:** `_guard_problems` runs `if _calls_eff(arg): continue`, and `_calls_eff` is `_calls(node, "effective_available_bytes")`, i.e. "contains such a call ANYWHERE in the subtree" — not "is such a call". So the per-name origin analysis below it, and the `basis + pool` Add shape check, are both skipped for the whole argument.
+
+**MEASURED, not assumed** (the reviewer's stated example is actually CAUGHT, so the row says what is really wrong). Run against `_guard_problems`:
+- `compute_prefix_cache_budget(effective_available_bytes() + psutil.virtual_memory().available)` → **caught** (`reads .available directly`). The raw-`.available` check runs BEFORE the `_calls_eff` short-circuit, so this exact shape is not the hole.
+- `compute_prefix_cache_budget(effective_available_bytes() + _host_free())` → **`[]`, passes unexamined.**
+- `compute_prefix_cache_budget(effective_available_bytes() * 3 + mystery)` → **`[]`, passes unexamined.**
+
+So the hole is: anything that is not an `.available` ATTRIBUTE read — another helper call, a bare name, a scaling of the basis — rides in free beside a basis call. The guard's own negative tests (`test_the_guard_still_rejects`) never cover this because every one of their expressions omits the basis call or uses `.available`.
+
+**Fix when picked up:** make the short-circuit require the basis to be the argument's only sanctioned ORIGIN rather than merely present — e.g. treat a bare `effective_available_bytes()` call as a `basis` source in the same `sources`/`kinds` machinery the pool add-back already uses, so `basis + pool` is the only Add accepted and a third term is rejected. Add negative cases for the two shapes above. Test-only change; no production code.
+
 ## [ ] PINNED-PARK-BYTES — the pinned park's byte figure: **MECHANISM MEASURED 2026-12-02**, kept open at the USER's call, ready to close on their word
 The pinned host
 allocator rounds every allocation up to the **next power of two**: an isolated probe (no checkpoint)
@@ -702,10 +735,16 @@ cgroup OOM, peak 12.7 G vs `MemoryMax=28G`.
   token-id or hash field (`reqlog.write_row` — checked). It needs a fixed-prompt greedy A/B against a
   pre-`801dcd0` checkout, a second MiniMax boot of hours. **Recommend deciding it separately, not bundling it.** This removes the OOM + over-commit; it does NOT change MiniMax's 130 s/token (model floor —
   separate, see `docs/handoff/2026-11-22-vaayu-rudra-slow-decode-handoff.md`).
-  **[bug] RESIDUAL (tracked, NOT fixed — pre-existing, out of plan scope):** the pinned expert buffer pool
-  (`vaayu/persist/safetensor_model_persister.py:~504`) sizes from HOST `available − 27GB`, not the cgroup basis. On
-  this 28G box the 27GB reserve collapses it to ~1 buffer (negligible); re-open if a bigger capped end-user box pins
-  up to ~4 GB above the basis's view. Original (now partly stale) TASK:
+  **[x] RESIDUAL — FIXED 2026-12-08** (`00b03e2`, host-RAM elastic prefix pool Task 6): the pinned expert buffer pool
+  (`vaayu/persist/safetensor_model_persister.py:510`) now sizes from `effective_available_bytes()`, not HOST
+  `available − 27GB`, and the log says `effective avail`. The 27 GB reserve literal is unchanged (hardware constant).
+  **This paragraph's old "collapses it to ~1 buffer" claim was FALSE and is corrected here rather than left to be
+  re-inherited:** `_EXPERT_POOL_N = 8` (`:194`), and `max(0.5, 26.7 − 27.0) = 0.5` GB →
+  `int(0.5 × 1024 / 8.5) = 60` → `min(8, 60) = **8**` buffers — the kill run's own line reads
+  `n=8 … total=67.8MB (avail=26.7GB)`, and the effective basis gives 8 too. So the behaviour on this box does not
+  change, but because the 0.5 GB floor dominates, NOT because the pool was ever one buffer. It matters on a capped
+  box with more RAM than its cap. Guarded by `tests/test_expert_pool_cgroup_aware.py` (a flip test at host 60 GiB vs
+  effective 28 GiB, where the two bases give 8 against 1) plus a scoped AST check on `init_model_io`. Original (now partly stale) TASK:
   `docs/2026-11-02-SVC-REGRESSION-bug2-cgroup-aware-budgets-TASK.md`. Budgets derive from HOST free RAM with **zero
   cgroup awareness**, so they sum to ~26 GB against the unit's `MemoryHigh=26G` → RSS walks into the cap → kernel
   throttles into direct reclaim with no swap. Stalled tokens: `total=170.8s compute=170.3s io_wait=0.0s
@@ -767,6 +806,95 @@ cgroup OOM, peak 12.7 G vs `MemoryMax=28G`.
     small-runs-easily" CONFIRMED (a 39/52 G model fits with headroom → crash-free AND fast). The fix removes the OOM
     kills and the over-commit; it does NOT by itself drop MiniMax's 130 s/token on this 28 G box — only a model that
     fits does. Rudra-side item (its own timeout + data-chunk heartbeat handling) is spelled out in the handoff doc.
+    **STOP RULE for the elastic-prefix-pool shrink (2026-12-08, UNRESOLVED — only an on-device run can settle it):** the shrink
+    lever is `PrefixCacheStore.resident_bytes() − one full-length entry`, and `decode.prefix_pool_bytes` in `requests.jsonl` now
+    reports it per request. The derived estimate is ~6.2 GB, never measured. **If the handed-back sustained run measures the
+    lever under ~2 GB, the pool is not a sufficient consumer and this row re-decides the shape** (spec §7.6) rather than
+    building the shrink anyway.
+    **SHIPPED 2026-12-08 (`24fef79`; branch `feat/host-ram-elastic-prefix-pool`, `0944d89..00b03e2`) — host-RAM elastic prefix pool;
+    OFF-DEVICE HALF CLOSED, ON-DEVICE ACCEPTANCE PENDING (user), same status as `SSE-PREFILL-HEARTBEAT`.** Four parts:
+    `PrefixCacheStore.set_budget(new, *, evict_to, protect)` (own `cap_evictions` counter + latch); `store()` now predicts ->
+    makes room -> copies -> inserts; `_rebudget_prefix_pool()` re-reads a live basis, adds the pool's own resident bytes
+    back, and cuts for the incoming request only when a cgroup cap binds; hook at `BatchScheduler._run` (the live
+    one-at-a-time gate; `EngineHandle.slot()` has no production caller). `00b03e2` also sizes the pinned expert buffer pool
+    from the cgroup basis (inert here: `_EXPERT_POOL_N=8`, 0.5 GB floor dominates; the RESIDUAL bug above said "~1 buffer",
+    wrong, it is 8). §8: no knob x3 (cadence once per request; floor structural >=1 entry; cut derived from the incoming prompt
+    and the pool's own rate). §9: no Rust. Verified 2026-12-08: suite `4814 passed, 94 skipped` (391.74s), collect-only 4908,
+    `config_local.py` md5 `caae6ccf...` unchanged, six cgroup files `49 passed`, dense gates 1B ppl 11.90 (6.45s) and
+    70B-exl3 ppl 8.87 (176.55s), 8 passed each. Basis call 61 us median capped, 101 us live. Detail:
+    `docs/2026-12-08-SVC-REGRESSION-BUG2-RESULTS.md`.
+    **FIX WAVE 2026-12-08 after the final whole-branch review (APPROVE WITH FIXES), 8 items, all off-device.** The one that
+    mattered: **the per-request cut asked for a FULL WINDOW whenever the client omitted `max_tokens`.** The gate summed
+    `len(j.prompt_ids) + (j.cap or 0)`, and `stopping.resolve_max_tokens` returns `max_seq_len - prompt_len` on an omitted
+    `max_tokens` — "the NORMAL case for a coding agent" by its own docstring — so the sum was exactly `max_seq_len` for ANY
+    prompt length: on this box (`MAX_SEQ_LEN=32768`, `PREFIX_COMPRESS=9`, ~144 kB/token pooled) a **~4.7 GB cut, one whole
+    full-length entry, on a 500-token request.** That inverts spec Goal 3 / §6 (a short request must not pay for a long one)
+    and disabled the first of §9 risk 1's three mitigations — the one load-bearing against anti-goal 1, reuse collapse, which
+    Plan I / row 31 price at 25.0 → 51.3 s TTFT, not a proportional cost. **FIX: price the PROMPT only**
+    (`incoming_tokens = sum(len(j.prompt_ids) for j in members)`); the generated tail is backstopped where its size is
+    actually known, in `store()`'s phase 2 at the real measured entry size right before the host copy, and the headroom the
+    gate buys is for the PREFILL, which is prompt-sized. **The acceptance driver could never have exposed it:**
+    `docs/2026-12-04-sustained-load-driver.py` sends `max_tokens: 8`, so every request it makes takes the small-cut regime
+    and the full-window path is unreached. Pinned by
+    `tests/test_scheduler_prefix_rebudget_hook.py::test_the_cut_prices_the_prompt_only_not_the_permitted_window`, which takes
+    its premise from the real resolver and FAILS (verified) with the `cap` term restored. Also in the wave: `protect` now
+    protects the key the pool would actually SERVE via a new `PrefixCacheStore.peek_key` over `_select_locked` (it was the raw
+    `session_key`, which is `None` for an unnamed turn while the pool keys it under `_auto_session_id(ids)`, so `protect` was
+    `{None}` and the cut evicted by pure LRU — spec §4 anti-goal 2; reachable only with `REQUIRE_SESSION_ID=False`, the
+    default server refuses unnamed requests with 400, cost is TTFT not correctness); `_rebudget_prefix_pool` returns `None`
+    when the budget did not move and nothing was evicted (spec §7.2's shape, was `steady` unconditionally); the
+    uncapped-basis-below-resident eviction path now HAS a test (`cap_evictions > 0`, deliberate — a falling `psutil`
+    `available` is real foreign demand, since that figure already counts reclaimable page cache as available) and the two
+    tests that asserted "evicts nothing" were renamed `…evicts_nothing_for_the_cut`, because that claim is false in general;
+    `documentation/server.md` corrected (the `safe_prefix_chain` budget is re-sized on EVERY served request, so the advertised
+    chain now moves WITHIN a boot, not only boot to boot) plus `cap_evict=N` added to its only-when-non-zero counter table,
+    and `documentation/TUNING.md`'s `POOL_BUDGET_GB` pointer demoted to a starting point; `store()`'s docstring now says a
+    failing copy after phase 2 can leave the pool with ZERO entries (the ≥1 rule is transiently breakable on that one path);
+    two test hardenings (the persister-pool negative test now runs the REAL check body, and the expert-pool flip test pins
+    `_EXPERT_POOL_N = 8` so its "host would give 8" premise cannot go vacuous, with that premise now asserted rather than
+    commented). **`ENABLE_PREFIX_CACHE = True` is the SERVER default** (`vaayu/server/config.py:300`): every server user is on
+    this path, and the "off by default" framing is true only of the engine/library default (`vaayu_base.py:2597`).
+    **Minor 7 DEFERRED, not fixed:** two tests patch module-global `torch.empty` / `psutil.virtual_memory`
+    (`tests/test_expert_pool_cgroup_aware.py`, `tests/test_direct_io_cgroup_aware.py`); correctly undone by `monkeypatch` and
+    harmless under single-threaded pytest, a hazard only if a parallel runner (`pytest-xdist`) is ever adopted. Re-open then.
+    **CORRECTIONS to this row's own text above (verified against `logs/run-2026-12-04T08-38-15Z`):** the basis was NOT
+    "consulted once at load and returned host"; it never memoizes and equalled host-free (16.58 GB) because the cgroup held
+    nearly everything, and the arena was resident BEFORE the pool sized, so no double-spend. Real cause: standing pool
+    authorisation + each request's own transient vs a cap that binds later. Pool held ~9.3 GB (not 12.82) at the kill, THREE
+    entries (so Task 3's floor did not bind); pinned load-time = arena 9.34 + staging 2048+32 MB + buffer pool 68 MB = 11.49 GB
+    vs shmem 10.87 at the kill, the arena did NOT grow ("~1.75 GB above budget" is wrong); cgroup test files are 21, not 20.
+    **LIMITS:** N>1 could peak at `budget + 2 x incoming` (unreachable, `batched_generate` not wired); the cut prices the
+    request's own entry, not the ~3.4 GB transient (27.85 GB peak vs ~24.4 GB standing), so if the run still nears the cap the
+    reserve is the next lever; prediction error is `F*(len/mean_len - 1)` with F=33,423,360 B (1,632 tokens KV,
+    Qwen3.6-35B) — bounded by ONE F only when UNDER-predicting, while OVER-prediction grows linearly in `len/mean_len`
+    (~0.5 GB for a 32k store against a 2k-mean pool) and over-prediction is the direction that evicts needlessly; the
+    old "bounded by one term, does not scale with context" gloss was wrong that way (corrected 2026-12-08; the same
+    wrong gloss is still in `vaayu_base.py`'s `_pool_bytes_per_token` docstring, outside the fix wave's allowed scope);
+    uncapped box: a falling basis still lowers the standing budget (deliberate); empty pool + recurrent: first cut
+    under-prices ~33 MB once. `tests/test_multiturn.py` does NOT exist (deleted `5affe1b`); pool gates are
+    `test_prefix_cache.py`, `test_prefix_cache_capacity_warning.py`, `test_prefix_cache_budget.py`,
+    `test_prefix_floor_warning.py`, `test_prefix_restore_on_abort.py`.
+    **WHAT UNBLOCKS THE ROW (user-driven):** ONE sustained three-session MiniMax run under `vaayu.service` with
+    `docs/2026-12-04-sustained-load-driver.py` UNCHANGED (divergent heads, no growth cap `120+40*len(convo[s])`: reached 27,725
+    tokens, killed at turn 23 in ~16 min, so the 2026-12-04 run IS the pre-fix control, no extra boot; capping the chain would
+    weaken the pressure under test). PASS = `memory.events` `oom_kill` delta 0 and `memory.current` clear of `MemoryMax`;
+    a 130 s token is a PASS. The run must ALSO settle (a) the lever stop rule above (`resident_bytes()` minus one full-length
+    entry; est ~6.2 GB; under ~2 GB => pool not a sufficient consumer, row re-decides) and (b) the frozen-`gc` check: `gc`
+    is frozen after load, so an evicted entry still reachable from an exception traceback is cyclic garbage whose bytes do
+    not return; a shrink must lower RSS by roughly what `cap_evict` reports; if not, FILE A FINDING, not a silent pass.
+    **SECOND ARM REQUIRED (added 2026-12-08 by the fix wave): one arm with `max_tokens` OMITTED.** The driver sends
+    `max_tokens: 8`, so it exercises only the small-cut regime and could not have exposed the full-window cut above; an
+    omitted `max_tokens` is also the normal Rudra/coding-agent shape. Method is the repo's own
+    `uncapped-admission-probe-method` note: omitting `max_tokens` makes the resolved cap `max_seq_len - prompt_len`, so
+    admission asks the FULL window at any prompt length — a cheap probe, and count CONTENT chunks because heartbeats are
+    chunks too. Read `cap_evict` in `/health`'s `prefix_cache` string TOGETHER WITH `requests.jsonl`'s `prefix_hit` and
+    `decode.prefix_pool_bytes`, so the cut's REUSE cost is observable and not just its safety: `cap_evict` rising while
+    `prefix_hit` falls is the cut paying for safety in reuse, which is exactly anti-goal 1. `cap_evict == 0` is a refutation
+    of pressure ONLY if `decode.prefix_pool_bytes` shows the pool was non-empty at the time.
+  - [ ] **SVC-REGRESSION-IDS-IDENTICAL, deferred acceptance criterion: generated ids identical to a pre-`801dcd0` run.** Needs a
+    fixed-prompt greedy A/B against a pre-`801dcd0` checkout, i.e. a second MiniMax boot of hours; not checkable from any run
+    folder (no ids/completion text by the support-artifact rule). Deferred by the user 2026-12-08. WEAK bar: eviction policy
+    changes WHICH prefix is reused, not the arithmetic. Re-open only if the on-device run shows a quality doubt.
 **Live note, not a task — no longer blocks `OOMD-KILL` item 3** — that block was "a server in a boot loop cannot be profiled", and
   Bug 1 is fixed + verified on-device (2026-11-02), so the sustained repro carrying Bug 2's probe is now RUNNABLE.
   It is the next action and belongs to the user (Rudra drives the load). **REJECTED as the fix** (user, 2026-11-02):

@@ -105,6 +105,10 @@ def snapshot(model) -> dict:
         "expert_vram_misses": vram_misses,
         "peak_rss_gb": _safe(peak_rss),
         "peak_vram_gb_process": _safe(peak_vram),
+        # Point-in-time, NOT in MONOTONIC_KEYS: the pool's resident bytes fall
+        # on eviction as well as rise, so `diff` must refuse this key. None
+        # when the model has no pool (or the read fails -- see `_safe`).
+        "prefix_pool_bytes": _safe(lambda: model._prefix_cache.resident_bytes()),
         "decode_stats_reset": _safe(lambda: model._decode_stats_reset),
     }
 
@@ -176,6 +180,8 @@ def decode_block(before: dict, after: dict, tokens: int) -> dict:
         "peak_rss_gb": after.get("peak_rss_gb"),
         # PROCESS high-water mark, not this request's -- see snapshot().
         "peak_vram_gb_process": after.get("peak_vram_gb_process"),
+        # Pooled prefix KV resident in host RAM at the end of the request.
+        "prefix_pool_bytes": after.get("prefix_pool_bytes"),
     }
 
 

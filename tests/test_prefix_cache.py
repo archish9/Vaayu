@@ -343,8 +343,18 @@ def test_store_failure_does_not_fail_the_request(capsys):
     assert "WARNING" in out and "sess" in out and "OutOfMemoryError" in out
 
 
-def test_store_failure_keeps_the_entry_already_under_that_id(capsys):
-    """A failed store may NOT delete the entry sitting under its own id.
+def test_store_failure_loses_the_entry_under_that_id_but_not_its_bytes(capsys):
+    """CHANGED 2026-12-08 (host-RAM pool Task 3): store() now drops the session's
+    own entry BEFORE the host copy, so a copy that raises leaves that entry gone
+    (one prefill for the session, in exchange for a peak that never holds old +
+    new). What must still hold: no half-converted entry stays pooled and
+    `_current_bytes` does not drift. The original concern, a `drop()` in the
+    failure handler deleting a VALID entry this store never inserted, is
+    ACCEPTED AS COST, not moot, for the same-id entry: a borrowed hit leaves its
+    source in the pool, so with budget to spare a failed store now deletes a
+    valid entry. OTHER ids are still guarded by the test above.
+
+    Before the change: a failed store may NOT delete the entry sitting under its own id.
 
     `lookup()` does not always pop: a BORROWED hit (`key != session_id and m <
     len(entry.token_ids)`) hands back a copy and leaves the entry in the pool,
@@ -369,9 +379,9 @@ def test_store_failure_keeps_the_entry_already_under_that_id(capsys):
     fake = types.SimpleNamespace(_kv_writer=None, config=None)
     VaayuBaseModel._persist_and_store(fake, pc, "sess", c, [1, 2, 3, 4, 5])
     assert "WARNING" in capsys.readouterr().out, "premise: the store failed"
-    assert pc.peek_match("sess", [1, 2, 3, 4, 5, 6]) == 6, (
-        "the failed store deleted the entry already pooled under its id")
-    assert pc._current_bytes == kept
+    assert pc.peek_match("sess", [1, 2, 3, 4, 5, 6]) == 0, (
+        "the old entry should be gone: store() made room before the copy")
+    assert pc._current_bytes == 0 and kept > 0, "no byte drift, nothing half-pooled"
 
 
 def test_a_persist_failure_still_propagates():

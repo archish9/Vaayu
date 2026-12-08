@@ -71,6 +71,15 @@ class PrefixCacheStore:
         # turn, so per-eviction warning would emit hundreds of lines per run and
         # bury the first one.
         self._capacity_warned = False
+        # The cap-driven twins of `evictions` / `_capacity_warned`, charged ONLY
+        # by `set_budget`. Kept apart on purpose: the absence of the over-capacity
+        # warning in a production log is the evidence that the pool stayed inside
+        # its budget while the process was killed anyway. A shrink forced by the
+        # cgroup burning that latch would destroy that inference for every later
+        # run, and would conflate "the workload outgrew the pool" with "the
+        # kernel squeezed the pool".
+        self.cap_evictions = 0
+        self._cap_warned = False
 
     def _select_locked(self, session_id, input_ids: list):
         """The entry `lookup` would serve for `input_ids`, and at what length.
@@ -251,7 +260,74 @@ class PrefixCacheStore:
                     best_m = m
             return best_m
 
+    def peek_key(self, session_id, input_ids: list):
+        """The POOL KEY `lookup` would serve for `input_ids`, or None when
+        nothing is servable. Non-destructive: no pop, no counters, nothing
+        allocated -- `peek_match`'s sibling, answering which entry rather than
+        how much.
+
+        `_select_locked` is the one place `lookup` and `peek_restore` agree on
+        that choice, so this cannot disagree with either. It exists because a
+        caller that wants to PROTECT the entry about to be reused cannot derive
+        the key itself: an unnamed turn is pooled under `_auto_session_id(ids)`,
+        a named one that misses can still be served by another session's entry
+        through auto-matching, and only `_select_locked` knows which.
+
+        Same locking convention as `peek_match`: takes `_lock` itself, so never
+        call it while holding `_lock` (it is non-reentrant)."""
+        with self._lock:
+            return self._select_locked(session_id, input_ids)[0]
+
     def store(self, session_id: str, token_ids: list, cache) -> None:
+        """Pool `cache` for `session_id`, making room BEFORE the host copy.
+
+        Three phases. (1) Predict the entry's pooled size outside the lock: the
+        pool's measured bytes/token times this prompt's length when the pool has
+        entries, else `cache.resident_bytes()` when the cache offers it, else
+        nothing (no pre-eviction, exactly the old behaviour). The measured rate
+        is preferred over the bound on purpose: under PREFIX_COMPRESS=9 the bound
+        over-states by ~1.63x (2.000 vs ~1.19 B/element), which at the pressure
+        point is a whole session of needless eviction. (2) Under the lock, drop
+        this session's own entry (it is replaced unconditionally) and evict LRU
+        down to `budget - predicted`. (3) Copy, insert at the REAL size, then
+        the post-insert eviction as before, which absorbs a prediction error.
+
+        Behaviour change, deliberate: if the copy raises after phase 2, the
+        session's old entry is already gone, where it used to survive. Under
+        budget pressure the cost is one full prefill for that session -- what
+        the eviction would have cost anyway. With budget to spare it is a real
+        loss: a borrowed lookup() hit leaves its source entry in the pool, and
+        when this store resolves to that same id a failed copy now deletes a
+        VALID entry. Accepted. The benefit is that the peak never holds old +
+        new: in run logs/run-2026-12-04T08-38-15Z a 27,725-token store() copied
+        on top of a pool already at budget and the process was killed at
+        28.25 GB of a 30.06 GB cgroup.
+
+        Phase 2 evicts with `floor=0`: the own-entry pop can leave exactly one
+        OTHER entry, and the one-entry floor would then free nothing, leaving a
+        peak of that entry + the new copy. Phase 3 evicts that same entry anyway
+        (the pool is then {other, own_new}, two entries), so phase 2 only
+        changes WHEN, not whether. Budget 0 still ends with one entry.
+
+        That `floor=0` is also the ONE path on which the pool's "at least one
+        entry at any budget" rule is transiently broken to ZERO: phase 2 pops
+        this session's own entry and may then evict every other, so a copy that
+        raises there -- plausible precisely under the host-memory pressure this
+        evict-before-insert exists for -- leaves the pool empty where before it
+        kept one entry. Deliberate, and the right trade: the bytes are freed,
+        which is the point, and the next turn of each dropped session re-fills
+        the pool at one full prefill each."""
+        incoming = None
+        rate = self.measured_bytes_per_token()
+        if rate is not None:
+            incoming = int(len(token_ids) * rate)
+        elif hasattr(cache, "resident_bytes"):
+            incoming = cache.resident_bytes()
+        with self._lock:
+            if session_id in self._pool:
+                self._current_bytes -= self._pool.pop(session_id).nbytes
+            _evicted_early = (incoming is not None and self._evict_to_locked(
+                self.budget_bytes - incoming, frozenset(), floor=0) > 0)
         if self.compress_bits is None:
             cache.to_cpu()
             payload, nbytes = cache, cache.resident_bytes()
@@ -263,18 +339,81 @@ class PrefixCacheStore:
             self.compressions += 1
         with self._lock:
             if session_id in self._pool:
+                # A concurrent store() for the same session landed meanwhile.
                 self._current_bytes -= self._pool.pop(session_id).nbytes
             self._pool[session_id] = _Entry(list(token_ids), payload, nbytes)
             self._current_bytes += nbytes
-            _evicted_here = 0
-            while self._current_bytes > self.budget_bytes and len(self._pool) > 1:
-                _k, ev = self._pool.popitem(last=False)  # evict LRU
-                self._current_bytes -= ev.nbytes
-                self.evictions += 1
-                _evicted_here += 1
+            # Budget pressure in EITHER phase is the one-shot warning's signal:
+            # phase 2 now does most of the evicting, phase 3 only the remainder.
+            _evicted_here = self._evict_to_locked(
+                self.budget_bytes, frozenset()) > 0 or _evicted_early
             if _evicted_here and not self._capacity_warned:
                 self._capacity_warned = True
                 self._warn_over_capacity(nbytes)
+
+    def _evict_to_locked(self, target: int, protect: frozenset, *,
+                         cap_driven: bool = False, floor: int = 1) -> int:
+        """Evict LRU entries while the pool holds more than `target` bytes,
+        skipping keys in `protect` and never going below `floor` entries
+        (default one; `store()`'s pre-copy phase passes 0). Returns the
+        bytes evicted. Called with `_lock` held.
+
+        One pass over the LRU order, so it terminates even when every entry is
+        protected. `store()` calls it with the default `cap_driven=False` and
+        keeps charging `evictions`; `set_budget` passes True and charges
+        `cap_evictions` (see `__init__` for why the two never mix). The loop
+        cannot tell its callers apart, so the call site says which it is."""
+        freed = 0
+        for key in list(self._pool):
+            if self._current_bytes <= target or len(self._pool) <= floor:
+                break
+            if key in protect:
+                continue
+            ev = self._pool.pop(key)
+            self._current_bytes -= ev.nbytes
+            freed += ev.nbytes
+            if cap_driven:
+                self.cap_evictions += 1
+            else:
+                self.evictions += 1
+        return freed
+
+    def set_budget(self, new_bytes: int, *, evict_to: int | None = None,
+                   protect=()) -> int:
+        """Re-budget the pool and evict LRU down to `evict_to` (default: the new
+        budget), skipping `protect`. Returns the bytes evicted.
+
+        `evict_to` is clamped into [0, new_bytes]: a target above the budget would
+        leave the pool over it, and a negative one means nothing. The pool keeps
+        at least one entry at any budget, budget 0 included -- the degraded but
+        working state `vaayu_base.py` documents. Counts on `cap_evictions` and
+        warns at most once through `_cap_warned`; never touches `evictions` or
+        `_capacity_warned`."""
+        new_bytes = max(0, int(new_bytes))
+        target = new_bytes if evict_to is None else min(max(0, int(evict_to)), new_bytes)
+        with self._lock:
+            self.budget_bytes = new_bytes
+            before = self.cap_evictions
+            freed = self._evict_to_locked(target, frozenset(protect),
+                                          cap_driven=True)
+            if self.cap_evictions > before and not self._cap_warned:
+                self._cap_warned = True
+                # History (kept out of the user-facing text): measured in
+                # logs/run-2026-12-04T08-38-15Z, a store() on a pool already at
+                # budget was SIGKILLed at 28.25 GB of a 30.06 GB cgroup cap.
+                print(f"[Vaayu-Prefix] WARNING: prefix pool shrunk to "
+                      f"{self._current_bytes / 1e9:.2f} GB (budget "
+                      f"{new_bytes / 1e9:.2f} GB, target {target / 1e9:.2f} GB); "
+                      f"{len(self._pool)} session(s) kept. The memory cap this "
+                      f"process runs under (its cgroup's memory.max/high) leaves "
+                      f"less room for the pool than it was holding, so it handed "
+                      f"bytes back rather than let the kernel kill the process. "
+                      f"This is not the capacity warning (the workload outgrowing "
+                      f"the pool): raise the cgroup memory cap or lower "
+                      f"max_seq_len. Cross-turn reuse for the evicted sessions is "
+                      f"lost. Further shrinks are counted in cap_evict, not "
+                      f"repeated.")
+        return freed
 
     def drop(self, session_id: str) -> None:
         """Forget this session's entry, if the pool holds one.
@@ -324,6 +463,16 @@ class PrefixCacheStore:
               f"the others. {remedy} Run tune_advisor.py with "
               f"POOL_BUDGET_GB={self.budget_bytes / 1e9:.2f} for the full trade-off. "
               f"(a real capacity limit, not a bug)")
+
+    def resident_bytes(self) -> int:
+        """Host bytes the pool holds right now, read under the lock. The one
+        public door to `_current_bytes`, so no other module reaches into it.
+
+        Do NOT call this while holding `_lock`: the lock is a plain
+        non-reentrant `threading.Lock`, so it deadlocks. Inside a locked section
+        read `self._current_bytes` directly."""
+        with self._lock:
+            return self._current_bytes
 
     def measured_bytes_per_token(self):
         """Pooled host bytes per token across every live entry, or None when
@@ -413,6 +562,8 @@ class PrefixCacheStore:
                 out += f" borrow={self.borrows}"
             if self.declines:
                 out += f" declined={self.declines}"
+            if self.cap_evictions:
+                out += f" cap_evict={self.cap_evictions}"
             if self.recurrent_partial_misses:
                 out += f" recurrent_partial={self.recurrent_partial_misses}"
             if self.compress_bits is not None:
@@ -488,6 +639,7 @@ class PrefixCacheStore:
             self.hits = 0
             self.misses = 0
             self.evictions = 0
+            self.cap_evictions = 0
             self.matched_tokens = 0
             self.lookup_tokens = 0
             self.declines = 0
@@ -527,6 +679,10 @@ def restore_on_abort(store, session_id: str, token_ids: list, cache,
     retry diverge in 95 of 172 cache tensors (I4). DeepSeek-V4's attention
     writes its Compressor / Indexer state before it advances the layer's length
     -- the same shape. Dropping costs that session's next turn a full prefill.
+
+    Not always a pool no-op on failure: it goes through `store()`, which drops
+    this session's own entry before the copy, so a failed restore can delete an
+    entry that was already pooled under this id.
 
     Never raises: this runs on an exception path, and a failure here would
     replace the real error the caller is about to re-raise. Returns True only

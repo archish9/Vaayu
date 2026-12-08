@@ -23,6 +23,11 @@ MODEL_PATH=/path/to/your-model K_SESSIONS=3 TOKENS_PER_SESSION=8000 python tune_
 
 For a better estimate, load the model once, copy the figure from the line
 `cross-turn prefix cache ENABLED: X.XX GB budget`, and add `POOL_BUDGET_GB=X.XX`.
+That line is the budget **at load**, which is a good starting point and not a fixed
+property of the server: while it runs, the pool is re-sized against live free memory on
+every request, so the amount it actually holds moves up and down around that figure.
+Use it to get advice out of `tune_advisor.py`; read `/health` for what the pool is
+authorised to hold now.
 
 ---
 
