@@ -91,8 +91,9 @@ Nothing is refused above it. It is advice; `max_seq_len` is unchanged.
 ratio are not a result for your model.**
 
 `tokens` is `(pool budget / PREFIX_SESSIONS - fixed bytes per entry) / packed bytes
-per token`, capped at `max_seq_len`, where the pool budget is *the memory the pool is
-authorised to hold right now, minus the host reserve*.
+per token`, capped at `max_seq_len`, where the pool budget is *the memory available to the pool
+right now — live free memory plus what the pool itself already holds — minus the host
+reserve*.
 **That budget is re-sized against live free memory on every request Vaayu serves, so
 the number moves within a run as well as from boot to boot** — it falls when the box
 (or the memory cap Vaayu runs under) has less room to give, and rises again when the

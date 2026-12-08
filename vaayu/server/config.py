@@ -37,9 +37,11 @@ QUEUE_DEPTH = 8
 REQUIRE_SESSION_ID = True
 
 # Refuse to start while another process holds GPU memory on DEVICE. Vaayu sizes
-# its pinning and cache budgets ONCE, from what is free at load, so a forgotten
-# container costs every token for the life of the run -- and the loss is
-# invisible in the output. See "Vaayu needs the machine to itself" in the
+# its PINNED budgets (the expert arena, the staging buffers) ONCE, from what is
+# free at load, so a forgotten container costs every token for the life of the
+# run -- and the loss is invisible in the output. (The cross-turn prefix POOL is
+# the exception since 2026-12-08: it is re-sized against a live basis on every
+# served request, so it recovers room that comes back. Nothing pinned does.) See "Vaayu needs the machine to itself" in the
 # top-level README.md. Set False for a box you deliberately share; it then only warns.
 REQUIRE_EXCLUSIVE_GPU = True
 

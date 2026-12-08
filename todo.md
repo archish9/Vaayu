@@ -616,6 +616,26 @@ not "no rows"; check each pid's `cmd` before calling it a failure.
       (87.9 s here), and heartbeats cannot help it. Hand back to Rudra.
 
 
+## [bug] PEEK-KEY-COUPLED-AND-UNTESTED — two residuals from `feat/host-ram-elastic-prefix-pool`'s fix-wave re-review (2026-12-08). **PARKED with rulings, NOT fixed; neither gates anything.**
+
+1. **The protect-key peek shares the re-budget's `try`.** `vaayu/server/scheduler.py:532-537` calls
+   `pool.peek_key(...)` inside the same best-effort `try` as `rebudget(...)`, so a raise during pool
+   SELECTION would skip that request's whole cgroup-pressure cut, not just its protection — coupling a
+   refinement to the safety mechanism the branch exists for. The sibling `_peek` (`:236-248`) gives the
+   identical `peek_match` call its OWN `try` returning 0, precisely because "a formation heuristic must
+   never fail a request". **Ruling: park.** `_select_locked` is pure reads and is the same code `lookup`
+   runs on every request anyway, so the probability is low and a skip PRINTS (`[Vaayu-RAM] ... skipped`).
+   Re-open if the handed-back run shows a skip line. Fix is three lines: a local `try` around the protect
+   loop falling back to `{j.session_key}`.
+2. **`peek_key` has no direct test, and the case reachable on SHIPPED DEFAULTS has none either.**
+   `grep -rn peek_key tests/` is empty; it is covered only indirectly by the unnamed-session scheduler
+   test, which needs `REQUIRE_SESSION_ID=False`. The re-review established that the bug `peek_key` fixes
+   is NOT opt-out-only: `AUTO_PREFIX_MATCH = True` (`config.py:310`) and `_select_locked:97-99` run
+   auto-match for a NAMED session that misses, so at defaults a named session served from another
+   session's entry also had `protect` pointing at a key the pool does not hold. That case is the one with
+   no coverage. **Ruling: park.** The fix is shipped and correct; what is missing is a test for its
+   larger half. Re-open with the named-session-served-by-auto-match test.
+
 ## [bug] BUDGET-GUARD-SHORT-CIRCUITS-ON-EFF — `tests/test_budget_sites_cgroup_aware.py`'s AST guard stops examining a sizing-helper argument the moment it finds ONE `effective_available_bytes()` call anywhere inside it, so any other term beside it is never checked. **PRE-EXISTING, found 2026-12-08 by the `feat/host-ram-elastic-prefix-pool` final whole-branch review; filed, NOT fixed. It gates nothing today** — every live call site is clean (`test_vaayu_base_budget_reads_go_through_effective_available` passes) — but this branch leans on that guard harder than before, because the pool add-back deliberately widened it to accept `basis + pool_cur`.
 
 **Mechanism, read off the code 2026-12-08:** `_guard_problems` runs `if _calls_eff(arg): continue`, and `_calls_eff` is `_calls(node, "effective_available_bytes")`, i.e. "contains such a call ANYWHERE in the subtree" — not "is such a call". So the per-name origin analysis below it, and the `basis + pool` Add shape check, are both skipped for the whole argument.
