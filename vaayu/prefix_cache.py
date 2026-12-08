@@ -371,20 +371,21 @@ class PrefixCacheStore:
                                           cap_driven=True)
             if self.cap_evictions > before and not self._cap_warned:
                 self._cap_warned = True
+                # History (kept out of the user-facing text): measured in
+                # logs/run-2026-12-04T08-38-15Z, a store() on a pool already at
+                # budget was SIGKILLed at 28.25 GB of a 30.06 GB cgroup cap.
                 print(f"[Vaayu-Prefix] WARNING: prefix pool shrunk to "
                       f"{self._current_bytes / 1e9:.2f} GB (budget "
                       f"{new_bytes / 1e9:.2f} GB, target {target / 1e9:.2f} GB); "
-                      f"{len(self._pool)} session(s) kept. The pool's ROOM shrank, "
-                      f"not the pool's appetite: the memory cap this process runs "
-                      f"under (its cgroup's memory.max/high) leaves less for the "
-                      f"pool than it was holding, so it hands bytes back rather "
-                      f"than let the kernel kill the process -- measured 28.25 GB "
-                      f"of a 30.06 GB cap in logs/run-2026-12-04T08-38-15Z. This is "
-                      f"NOT the capacity warning (which says the WORKLOAD outgrew "
-                      f"the pool); raise the cap or lower max_seq_len, not the "
-                      f"session count. Cross-turn reuse for the evicted sessions is "
-                      f"lost (a real limit, not a bug). Further shrinks are counted "
-                      f"in cap_evict, not repeated.")
+                      f"{len(self._pool)} session(s) kept. The memory cap this "
+                      f"process runs under (its cgroup's memory.max/high) leaves "
+                      f"less room for the pool than it was holding, so it handed "
+                      f"bytes back rather than let the kernel kill the process. "
+                      f"This is not the capacity warning (the workload outgrowing "
+                      f"the pool): raise the cgroup memory cap or lower "
+                      f"max_seq_len. Cross-turn reuse for the evicted sessions is "
+                      f"lost. Further shrinks are counted in cap_evict, not "
+                      f"repeated.")
         return freed
 
     def drop(self, session_id: str) -> None:

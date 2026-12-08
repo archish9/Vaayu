@@ -23,6 +23,11 @@ def _calls(node, name):
                == name for n in ast.walk(node))
 
 
+def _is_direct_call(node, name):
+    return (isinstance(node, ast.Call)
+            and getattr(node.func, "id", getattr(node.func, "attr", None)) == name)
+
+
 def _calls_eff(node):
     return _calls(node, "effective_available_bytes")
 
@@ -77,6 +82,7 @@ def _guard_problems(src: str):
         params = {a.arg for a in fn.args.args + fn.args.kwonlyargs} if fn else set()
         callees = {id(n.func) for n in ast.walk(arg) if isinstance(n, ast.Call)}
         sources = set()
+        kinds = {}
         for nm in {n.id for n in ast.walk(arg)
                    if isinstance(n, ast.Name) and id(n) not in callees}:
             if nm in params:
@@ -89,17 +95,25 @@ def _guard_problems(src: str):
                     or (isinstance(a.value, ast.Constant) and a.value.value is None)  # except-path sentinel
                     for a in assigns):
                 sources.add("basis")
-            elif assigns and all(_calls(a.value, POOL_ADDBACK) for a in assigns):
+                kinds[nm] = "basis"
+            elif assigns and all(_is_direct_call(a.value, POOL_ADDBACK) for a in assigns):
+                # A DIRECT call, not "contains one": otherwise
+                # `x = psutil...available + y.resident_bytes()` is classified
+                # as the pool and launders a raw .available read.
                 sources.add("pool")
+                kinds[nm] = "pool"
             else:
                 problems.append(f"{where}: '{nm}' does not originate from effective_available_bytes")
         # The pool's own resident bytes are an add-back, never a basis: they are
         # only sanctioned ADDED to a cgroup-aware term. Anything else that
         # reaches a sizing helper carrying them alone -- or multiplied, or
         # subtracted from something unrelated -- is a site that forgot the cap.
+        # Exactly `<basis name> + <pool name>` (either order): no scaling, no
+        # chained terms.
         if "pool" in sources and not (
                 isinstance(arg, ast.BinOp) and isinstance(arg.op, ast.Add)
-                and "basis" in sources):
+                and isinstance(arg.left, ast.Name) and isinstance(arg.right, ast.Name)
+                and {kinds.get(arg.left.id), kinds.get(arg.right.id)} == {"basis", "pool"}):
             problems.append(f"{where}: the pool's {POOL_ADDBACK}() reaches a sizing "
                             f"helper without being added to a cgroup-aware basis")
     return problems, checked
@@ -138,6 +152,8 @@ def test_the_guard_accepts_the_pool_add_back():
     ("pool_cur * 2", "an Add of the two terms, not any BinOp over them"),
     ("pool_cur - basis", "subtracting the basis is not adding the pool back"),
     ("basis + other", "an unsanctioned name is still rejected inside an Add"),
+    ("basis + pool_cur * 2", "the pool term may not be scaled inside the Add"),
+    ("basis + basis + pool_cur", "no chained terms: exactly basis + pool"),
 ])
 def test_the_guard_still_rejects(expr, why):
     problems, _ = _guard_problems(_snippet(expr))
@@ -192,3 +208,15 @@ def test_projection_and_sizing_use_the_same_margin():
             margins.append(ast.dump(kw))
     assert len(margins) == 2, f"expected two budget call sites, found {len(margins)}"
     assert margins[0] == margins[1]
+
+
+def test_the_guard_rejects_a_pool_assignment_that_launders_available():
+    """`pool_cur` is only the pool when its RHS IS a direct resident_bytes()
+    call; a raw .available read added to one must not become a `pool` source."""
+    src = (
+        "def f(self):\n"
+        "    basis = effective_available_bytes()\n"
+        "    pool_cur = psutil.virtual_memory().available + self._p.resident_bytes()\n"
+        "    return compute_prefix_cache_budget(basis + pool_cur)\n"
+    )
+    assert _guard_problems(src)[0]

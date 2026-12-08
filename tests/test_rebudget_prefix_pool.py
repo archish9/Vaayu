@@ -217,6 +217,39 @@ def test_an_uncapped_basis_adjusts_the_budget_but_evicts_nothing(tmp_path, monke
     assert pool.resident_bytes() == 3_000_000_000
 
 
+def test_an_uncapped_box_with_a_lower_basis_than_host_still_evicts_nothing(tmp_path, monkeypatch):
+    """Pins the CAP clause of the binding predicate alone. The host read is
+    larger than the basis (memory was consumed between the two reads), so
+    `basis < host` is TRUE and only `cgroup_cap_bytes() is not None` stops the
+    cut. Without that clause every user outside systemd loses cross-turn reuse."""
+    pool = _filled()
+    basis = 1_000_000_000 + RESERVE
+    _use(monkeypatch, _tree(tmp_path, "uncapped_lower", basis=None, cap=None),
+         host=HOST)
+    monkeypatch.setattr(vb, "effective_available_bytes", lambda **kw: basis)
+    assert vb.cgroup_cap_bytes() is None and basis < HOST
+    new = _model(pool)._rebudget_prefix_pool(incoming_tokens=1500)
+    assert new == 4_000_000_000 == pool.budget_bytes
+    assert pool.cap_evictions == 0
+    assert pool.resident_bytes() == 3_000_000_000
+
+
+def test_a_capped_but_not_binding_cgroup_evicts_nothing(tmp_path, monkeypatch):
+    """Pins the BINDING clause alone. A cap exists, but the basis equals host
+    available -- the cap is not the limiting term -- so only `basis < host`
+    stops the cut. Same pool, basis and cut as the binding mirror."""
+    pool = _filled()
+    basis = 1_000_000_000 + RESERVE
+    _use(monkeypatch, _tree(tmp_path, "capped_loose", basis=basis, cap=CAP),
+         host=basis)
+    assert vb.cgroup_cap_bytes() is not None
+    assert vb.effective_available_bytes() >= basis
+    new = _model(pool)._rebudget_prefix_pool(incoming_tokens=1500)
+    assert new == 4_000_000_000 == pool.budget_bytes
+    assert pool.cap_evictions == 0
+    assert pool.resident_bytes() == 3_000_000_000
+
+
 def test_a_binding_cap_does_evict(tmp_path, monkeypatch):
     """The mirror: identical pool, identical basis, identical cut, but the
     cgroup cap is the binding term -- so the request's bytes are made room for."""
