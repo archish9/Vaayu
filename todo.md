@@ -772,11 +772,43 @@ cgroup OOM, peak 12.7 G vs `MemoryMax=28G`.
     reports it per request. The derived estimate is ~6.2 GB, never measured. **If the handed-back sustained run measures the
     lever under ~2 GB, the pool is not a sufficient consumer and this row re-decides the shape** (spec §7.6) rather than
     building the shrink anyway.
-    **BANKED, NOT SHIPPED (CLAUDE.md §8), 2026-12-08 — host-RAM elastic prefix pool, Task 2 (`7894a37` + `6c264b7`):**
-    `PrefixCacheStore.set_budget(new, *, evict_to, protect)` is the shrink lever, with its own `cap_evictions` counter and
-    one-shot latch kept separate from the capacity ones (so the absence of an over-capacity warning stays usable as evidence
-    that the pool was inside its budget). It has NO production caller yet — Task 4 drives it from a live
-    `effective_available_bytes()` reading, Task 5 wires that to `BatchScheduler._run`. Until then this is banked, not shipped.
+    **SHIPPED 2026-12-08 (`24fef79`; branch `feat/host-ram-elastic-prefix-pool`, `0944d89..00b03e2`) — host-RAM elastic prefix pool;
+    OFF-DEVICE HALF CLOSED, ON-DEVICE ACCEPTANCE PENDING (user), same status as `SSE-PREFILL-HEARTBEAT`.** Four parts:
+    `PrefixCacheStore.set_budget(new, *, evict_to, protect)` (own `cap_evictions` counter + latch); `store()` now predicts ->
+    makes room -> copies -> inserts; `_rebudget_prefix_pool()` re-reads a live basis, adds the pool's own resident bytes
+    back, and cuts for the incoming request only when a cgroup cap binds; hook at `BatchScheduler._run` (the live
+    one-at-a-time gate; `EngineHandle.slot()` has no production caller). `00b03e2` also sizes the pinned expert buffer pool
+    from the cgroup basis (inert here: `_EXPERT_POOL_N=8`, 0.5 GB floor dominates; the RESIDUAL bug above said "~1 buffer",
+    wrong, it is 8). §8: no knob x3 (cadence once per request; floor structural >=1 entry; cut derived from the incoming prompt
+    and the pool's own rate). §9: no Rust. Verified 2026-12-08: suite `4814 passed, 94 skipped` (391.74s), collect-only 4908,
+    `config_local.py` md5 `caae6ccf...` unchanged, six cgroup files `49 passed`, dense gates 1B ppl 11.90 (6.45s) and
+    70B-exl3 ppl 8.87 (176.55s), 8 passed each. Basis call 61 us median capped, 101 us live. Detail:
+    `docs/2026-12-08-SVC-REGRESSION-BUG2-RESULTS.md`.
+    **CORRECTIONS to this row's own text above (verified against `logs/run-2026-12-04T08-38-15Z`):** the basis was NOT
+    "consulted once at load and returned host"; it never memoizes and equalled host-free (16.58 GB) because the cgroup held
+    nearly everything, and the arena was resident BEFORE the pool sized, so no double-spend. Real cause: standing pool
+    authorisation + each request's own transient vs a cap that binds later. Pool held ~9.3 GB (not 12.82) at the kill, THREE
+    entries (so Task 3's floor did not bind); pinned load-time = arena 9.34 + staging 2048+32 MB + buffer pool 68 MB = 11.49 GB
+    vs shmem 10.87 at the kill, the arena did NOT grow ("~1.75 GB above budget" is wrong); cgroup test files are 21, not 20.
+    **LIMITS:** N>1 could peak at `budget + 2 x incoming` (unreachable, `batched_generate` not wired); the cut prices the
+    request's own entry, not the ~3.4 GB transient (27.85 GB peak vs ~24.4 GB standing), so if the run still nears the cap the
+    reserve is the next lever; prediction error is one fixed per-entry term F=33,423,360 B (1,632 tokens KV, Qwen3.6-35B);
+    uncapped box: a falling basis still lowers the standing budget (deliberate); empty pool + recurrent: first cut
+    under-prices ~33 MB once. `tests/test_multiturn.py` does NOT exist (deleted `5affe1b`); pool gates are
+    `test_prefix_cache.py`, `test_prefix_cache_capacity_warning.py`, `test_prefix_cache_budget.py`,
+    `test_prefix_floor_warning.py`, `test_prefix_restore_on_abort.py`.
+    **WHAT UNBLOCKS THE ROW (user-driven):** ONE sustained three-session MiniMax run under `vaayu.service` with
+    `docs/2026-12-04-sustained-load-driver.py` UNCHANGED (divergent heads, no growth cap `120+40*len(convo[s])`: reached 27,725
+    tokens, killed at turn 23 in ~16 min, so the 2026-12-04 run IS the pre-fix control, no extra boot; capping the chain would
+    weaken the pressure under test). PASS = `memory.events` `oom_kill` delta 0 and `memory.current` clear of `MemoryMax`;
+    a 130 s token is a PASS. The run must ALSO settle (a) the lever stop rule above (`resident_bytes()` minus one full-length
+    entry; est ~6.2 GB; under ~2 GB => pool not a sufficient consumer, row re-decides) and (b) the frozen-`gc` check: `gc`
+    is frozen after load, so an evicted entry still reachable from an exception traceback is cyclic garbage whose bytes do
+    not return; a shrink must lower RSS by roughly what `cap_evict` reports; if not, FILE A FINDING, not a silent pass.
+  - [ ] **SVC-REGRESSION-IDS-IDENTICAL, deferred acceptance criterion: generated ids identical to a pre-`801dcd0` run.** Needs a
+    fixed-prompt greedy A/B against a pre-`801dcd0` checkout, i.e. a second MiniMax boot of hours; not checkable from any run
+    folder (no ids/completion text by the support-artifact rule). Deferred by the user 2026-12-08. WEAK bar: eviction policy
+    changes WHICH prefix is reused, not the arithmetic. Re-open only if the on-device run shows a quality doubt.
 **Live note, not a task — no longer blocks `OOMD-KILL` item 3** — that block was "a server in a boot loop cannot be profiled", and
   Bug 1 is fixed + verified on-device (2026-11-02), so the sustained repro carrying Bug 2's probe is now RUNNABLE.
   It is the next action and belongs to the user (Rudra drives the load). **REJECTED as the fix** (user, 2026-11-02):
