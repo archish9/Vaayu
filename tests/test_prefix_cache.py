@@ -708,3 +708,98 @@ def test_a_decline_after_lookup_is_byte_identical_to_today():
     d = _decline_deltas(s, lambda: s.record_declined_restore(4))
     assert d == {"hits": -1, "misses": 1, "declines": 1,
                  "matched_tokens": -4, "lookup_tokens": 0}
+
+
+# --- fixed_bytes_per_entry (SAFE-PREFIX-CHAIN-UNCOMPRESSED-OPTIMISTIC) --------
+#
+# `store()` charges an uncompressed entry `cache.resident_bytes()`, which is the
+# entry's KV PLUS any fixed per-entry term the cache carries -- on a hybrid model,
+# the conv/recurrent state of every linear-attention layer. The pooled-chain
+# advert prices an entry at `tokens * pooled_kv_bytes_per_token()`, which is the
+# KV alone, so it needs the fixed term from the pool to price an entry the way the
+# pool charges for one.
+
+
+def _hybrid_cache(seq=64, layers=8, interval=4):
+    """A REAL recurrent cache: the conv/recurrent state is produced by running
+    transformers' own gated-delta mixer, never synthesized here, because its
+    shape is the mixer's to decide (CLAUDE.md §5)."""
+    import torch
+    from vaayu.vaayu_base import FP8DynamicCache
+    from transformers.models.qwen3_next.configuration_qwen3_next import Qwen3NextConfig
+    from transformers.models.qwen3_next.modeling_qwen3_next import Qwen3NextGatedDeltaNet
+    cfg = Qwen3NextConfig(
+        num_hidden_layers=layers, full_attention_interval=interval,
+        hidden_size=256, num_attention_heads=4, num_key_value_heads=2, head_dim=64,
+        linear_num_key_heads=2, linear_num_value_heads=4,
+        linear_key_head_dim=32, linear_value_head_dim=32, vocab_size=256,
+        num_experts=2, num_experts_per_tok=2, moe_intermediate_size=8,
+        shared_expert_intermediate_size=8)
+    c = FP8DynamicCache(quantize=False, config=cfg)
+    hs = torch.randn(1, seq, cfg.hidden_size, dtype=torch.bfloat16)
+    with torch.no_grad():
+        for i, kind in enumerate(cfg.layer_types):
+            if kind == "linear_attention":
+                mx = Qwen3NextGatedDeltaNet(cfg, layer_idx=i).to(torch.bfloat16).eval()
+                mx(hidden_states=hs, cache_params=c, attention_mask=None)
+                del mx
+            else:
+                k = torch.randn(1, cfg.num_key_value_heads, seq, cfg.head_dim,
+                                dtype=torch.bfloat16)
+                c.update(k, k, i)
+    return c, cfg
+
+
+def _state_bytes(cache):
+    return sum(l.conv_states.nbytes + l.recurrent_states.nbytes
+               for _i, l in cache._recurrent_state_layers())
+
+
+def test_fixed_bytes_per_entry_is_none_on_an_empty_pool():
+    """Nothing to measure from: the caller must not read 0 as 'no fixed cost'."""
+    from vaayu.prefix_cache import PrefixCacheStore
+    assert PrefixCacheStore(budget_bytes=10 ** 9).fixed_bytes_per_entry(1000) is None
+
+
+def test_fixed_bytes_per_entry_is_zero_on_an_ordinary_cache():
+    """An FP8DynamicCache with no recurrent layers is compacted to its used
+    length by `to_cpu()`, so the entry is EXACTLY its KV and nothing else."""
+    from vaayu.prefix_cache import PrefixCacheStore
+    store = PrefixCacheStore(budget_bytes=10 ** 12)
+    seq, heads, dim, layers = 64, 4, 128, 3
+    store.store("a", list(range(seq + 1)),
+                _bf16_cache(seq=seq, heads=heads, dim=dim, layers=layers))
+    per_token = layers * heads * dim * 2 * 2          # K+V, bf16
+    assert store.fixed_bytes_per_entry(per_token) == 0
+
+
+def test_fixed_bytes_per_entry_is_the_recurrent_state():
+    """On a hybrid cache the fixed term is exactly the conv/recurrent state the
+    pool charged for and the analytic per-token figure leaves out."""
+    from vaayu.prefix_cache import PrefixCacheStore
+    cache, cfg = _hybrid_cache(seq=64)
+    state = _state_bytes(cache)
+    assert state > 0, "the fixture produced no recurrent state"
+    kv = cache.resident_bytes() - state
+    store = PrefixCacheStore(budget_bytes=10 ** 12)
+    store.store("a", list(range(65)), cache)
+    assert store.fixed_bytes_per_entry(kv // 64) == state
+
+
+def test_fixed_bytes_per_entry_takes_the_largest_entry():
+    """One model per process, so every entry carries the same fixed term; `max`
+    keeps a mis-measured short entry from under-charging the advert."""
+    from vaayu.prefix_cache import PrefixCacheStore, _Entry
+    store = PrefixCacheStore(budget_bytes=10 ** 12)
+    store._pool["a"] = _Entry([1] * 101, object(), 100 * 10 + 500)
+    store._pool["b"] = _Entry([1] * 201, object(), 200 * 10 + 900)
+    assert store.fixed_bytes_per_entry(10) == 900
+
+
+def test_fixed_bytes_per_entry_never_goes_negative():
+    """A per-token figure above the entry's real cost must read 0, not a
+    negative credit that would widen the advertised chain."""
+    from vaayu.prefix_cache import PrefixCacheStore, _Entry
+    store = PrefixCacheStore(budget_bytes=10 ** 12)
+    store._pool["a"] = _Entry([1] * 101, object(), 1000)
+    assert store.fixed_bytes_per_entry(10 ** 6) == 0

@@ -87,9 +87,15 @@ def test_measured_overrides_analytic_and_says_so():
 
 
 def test_uncompressed_pool_uses_the_exact_analytic_cost():
-    """On an uncompressed pool pooled_kv_bytes_per_token() is exact per token by
+    """On an uncompressed pool pooled_kv_bytes_per_token() is exact PER TOKEN by
     construction, so a measured figure (which folds in fixed per-entry overhead
-    a short pool misweights) is ignored: ratio 1.0, source analytic."""
+    a short pool misweights) is ignored: ratio 1.0, source analytic.
+
+    "Exact" is per token, NOT per entry: an entry also costs whatever fixed-size
+    state its cache carries, which this fake pool has none of. That gap was
+    SAFE-PREFIX-CHAIN-UNCOMPRESSED-OPTIMISTIC -- measured at 33,423,360 B, i.e.
+    1,632 tokens of KV, on Qwen3.6-35B -- and is charged separately now; see
+    `test_the_advert_never_exceeds_what_the_real_pool_can_hold` below."""
     m = FakeModel(budget=60_000_000, sessions=3, per_token=1000, compress_bits=None,
                   measured=1980.0)
     p = safe_prefix_chain_payload(m, 32768)
@@ -208,3 +214,142 @@ def test_derived_from_key_set_is_identical_across_all_six_labels():
         assert p["binding_constraint"] == label
         keysets.add(frozenset(p["derived_from"]))
     assert len(keysets) == 1
+
+
+# ---- SAFE-PREFIX-CHAIN-UNCOMPRESSED-OPTIMISTIC -------------------------------
+#
+# `PrefixCacheStore.store()` charges an uncompressed entry `resident_bytes()` --
+# its KV plus any FIXED per-entry term the cache carries. On a hybrid model that
+# term is the conv/recurrent state of every linear-attention layer, and
+# `pooled_kv_bytes_per_token()` is KV only, so pricing an entry at
+# `tokens * per_token` alone advertised a chain the pool cannot hold.
+
+
+class FixedPC(FakePC):
+    """A pool that can report its per-entry fixed cost, as the real one does."""
+
+    def __init__(self, budget, compress_bits, measured, fixed):
+        super().__init__(budget, compress_bits, measured)
+        self._fixed = fixed
+
+    def fixed_bytes_per_entry(self, kv_bytes_per_token):
+        return self._fixed
+
+
+def _model(budget, fixed, sessions=3, per_token=1000, compress_bits=None,
+           measured=None, recurrent=True):
+    m = FakeModel(budget=budget, sessions=sessions, per_token=per_token,
+                  compress_bits=compress_bits, measured=measured)
+    m._prefix_cache = FixedPC(budget, compress_bits, measured, fixed)
+    m._cache_holds_recurrent_state = recurrent
+    return m
+
+
+def test_the_advert_charges_the_pools_fixed_per_entry_cost():
+    """60e6 / 3 = 20e6 per session. 5e6 of that is the fixed term, so 15,000
+    tokens fit, not 20,000."""
+    p = safe_prefix_chain_payload(_model(budget=60_000_000, fixed=5_000_000), 32768)
+    assert p["tokens"] == 15_000
+    assert p["binding_constraint"] == "prefix_pool_capacity"
+    assert p["derived_from"]["fixed_bytes_per_entry"] == 5_000_000
+
+
+def test_a_pool_with_no_fixed_cost_keeps_the_exact_analytic_answer():
+    """The control: 0 must not shift the number that SAFE-WINDOW-ADVERT measured."""
+    p = safe_prefix_chain_payload(_model(budget=60_000_000, fixed=0,
+                                         recurrent=False), 32768)
+    assert p["tokens"] == 20_000
+    assert p["derived_from"]["fixed_bytes_per_entry"] == 0
+
+
+def test_an_unmeasurable_fixed_cost_is_reported_as_none_not_zero():
+    """An empty pool on a recurrent model: the term is real but unmeasured, and
+    the advert must SAY so rather than report a silently optimistic number.
+    The payload is recomputed per GET, so it self-corrects once an entry exists."""
+    p = safe_prefix_chain_payload(_model(budget=60_000_000, fixed=None), 32768)
+    assert p["tokens"] == 20_000
+    assert p["derived_from"]["fixed_bytes_per_entry"] is None
+
+
+def test_a_non_recurrent_model_with_an_empty_pool_reports_zero():
+    """Nothing to charge: an ordinary cache is exactly its KV once compacted."""
+    p = safe_prefix_chain_payload(_model(budget=60_000_000, fixed=None,
+                                         recurrent=False), 32768)
+    assert p["derived_from"]["fixed_bytes_per_entry"] == 0
+    assert p["tokens"] == 20_000
+
+
+def test_a_fixed_cost_larger_than_a_session_is_below_one_session():
+    p = safe_prefix_chain_payload(_model(budget=60_000_000, fixed=30_000_000), 32768)
+    assert p["binding_constraint"] == "prefix_pool_below_one_session"
+    assert p["tokens"] == 32768
+
+
+def test_a_pool_that_cannot_answer_the_fixed_cost_does_not_raise():
+    """/health must never be the thing that fails: an older pool object has no
+    such method, and one that raises is no different."""
+    class Raises(FakePC):
+        def fixed_bytes_per_entry(self, kv_bytes_per_token):
+            raise RuntimeError("x")
+    for pc in (FakePC(60_000_000, None, None), Raises(60_000_000, None, None)):
+        m = FakeModel(budget=60_000_000, sessions=3, per_token=1000,
+                      compress_bits=None)
+        m._prefix_cache = pc
+        m._cache_holds_recurrent_state = False
+        p = safe_prefix_chain_payload(m, 32768)
+        assert p["tokens"] == 20_000 and p["binding_constraint"] == "prefix_pool_capacity"
+
+
+def test_a_compressed_pool_does_not_subtract_it_twice():
+    """On a compressed pool the MEASURED bytes/token already folds the fixed cost
+    in, amortized over the entry's length -- and compression is dropped on every
+    cache that carries one (`_build_prefix_store`), so there is nothing to charge."""
+    p = safe_prefix_chain_payload(_model(budget=30_000_000, fixed=5_000_000,
+                                         compress_bits=9, measured=500.0), 32768)
+    assert p["tokens"] == 20_000                        # 30e6 // 3 // 500
+    assert p["derived_from"]["ratio_source"] == "measured"
+
+
+@pytest.mark.parametrize("layers,interval", [(8, 4), (12, 3)],
+                         ids=["qwen3-next-like", "denser-full-attention"])
+def test_the_advert_never_exceeds_what_the_real_pool_can_hold(layers, interval):
+    """End to end over the REAL store and a REAL recurrent cache, on two
+    geometries (CLAUDE.md §5). The oracle is the pool's own arithmetic: a
+    session's share of the budget must hold `tokens` of KV AND the fixed term.
+    """
+    from vaayu.prefix_cache import PrefixCacheStore
+    from tests.test_prefix_cache import _hybrid_cache, _state_bytes
+
+    SEQ, SESSIONS = 64, 3
+    cache, _cfg = _hybrid_cache(seq=SEQ, layers=layers, interval=interval)
+    state = _state_bytes(cache)
+    assert state > 0
+    kv_per_token = (cache.resident_bytes() - state) // SEQ
+    assert kv_per_token > 0
+
+    store = PrefixCacheStore(budget_bytes=10 ** 12, compress_bits=None)
+    store.store("s0", list(range(SEQ + 1)), cache)
+    charged = store._current_bytes
+    assert charged == SEQ * kv_per_token + state, "the pool charges KV plus the state"
+
+    # A budget the pool BINDS in: a session's share must be a few entries' worth.
+    budget = SESSIONS * (state + 400 * kv_per_token)
+    store.budget_bytes = budget
+
+    class M(FakeModel):
+        def pooled_kv_bytes_per_token(self):
+            return kv_per_token
+    m = M(budget=budget, sessions=SESSIONS, per_token=kv_per_token,
+          compress_bits=None)
+    m._prefix_cache = store
+    m._cache_holds_recurrent_state = True
+
+    p = safe_prefix_chain_payload(m, 32768)
+    adv = p["tokens"]
+    assert p["binding_constraint"] == "prefix_pool_capacity", p
+    assert p["derived_from"]["fixed_bytes_per_entry"] == state
+    assert adv * kv_per_token + state <= budget // SESSIONS, (
+        f"advertised {adv} tokens = {adv * kv_per_token + state} B against a "
+        f"{budget // SESSIONS} B session share -- the advert exceeds the pool")
+    # And it is not needlessly pessimistic: one more token would not fit.
+    assert (adv + 1) * kv_per_token + state > budget // SESSIONS

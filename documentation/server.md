@@ -81,22 +81,35 @@ Nothing is refused above it. It is advice; `max_seq_len` is unchanged.
                    "pool_budget_bytes": 2800000000,
                    "pooled_kv_bytes_per_token": 253952.0,
                    "compress_bits": 9, "packing_ratio": 0.6053,
-                   "ratio_source": "measured"}
+                   "ratio_source": "measured", "fixed_bytes_per_entry": null}
 }
 ```
 
 **Those figures are illustrative — the budget is invented and the per-token cost and
 ratio are not a result for your model.**
 
-`tokens` is `pool budget / PREFIX_SESSIONS / packed bytes per token`, capped at
-`max_seq_len`, where the pool budget is *free RAM at load minus the host reserve*.
+`tokens` is `(pool budget / PREFIX_SESSIONS - fixed bytes per entry) / packed bytes
+per token`, capped at `max_seq_len`, where the pool budget is *free RAM at load minus
+the host reserve*.
 **The budget follows free RAM, so the number moves from boot to boot** — read the
 field, never copy a figure out of a document. The packed bytes per token start from an
 analytic estimate and switch to the pool's measured value once an entry exists, but
 only on a compressed pool (`compress_bits` set); `ratio_source` then reads `analytic`
 or `measured`. If the packing ratio cannot be computed at all it falls back to 1.0, the
 uncompressed worst case, and `ratio_source` reads `analytic_unpacked`. It is recomputed
-on every GET, so it cannot go stale. **There is no knob** — it is derived, exactly like
+on every GET, so it cannot go stale.
+
+`fixed_bytes_per_entry` is what a pooled entry costs *on top of* its per-token KV. On a
+hybrid model (linear-attention layers) that is the conv/recurrent state the cache
+carries, which does not grow with context and which the per-token figure leaves out;
+the pool is what charged it, so the pool is what reports it. It is `0` on an ordinary
+cache — measured, a compacted entry is its KV to the byte — and `null` when the pool is
+still empty on a model that *does* carry such a term, i.e. the one case where `tokens`
+is above what the pool can hold. It settles on the next GET after the first turn is
+stored. On a compressed pool it is `null` and nothing is charged: the measured
+bytes/token already folds it in, and compression is dropped on every cache that carries
+one. **Measured on Qwen3.6-35B-A3B-EXL3: 33,423,360 bytes, i.e. 1,632 tokens of that
+model's KV, per entry.** **There is no knob** — it is derived, exactly like
 `max_seq_len`'s own advertisement.
 
 `binding_constraint` says why `tokens` has the value it has:
@@ -110,9 +123,9 @@ on every GET, so it cannot go stale. **There is no knob** — it is derived, exa
 | `pooled_kv_cost_unknown` | the per-token KV cost could not be read | **no** — `tokens` is the hard window, meaning "no advice available" |
 | `underived` | something else was unreadable, or `PREFIX_SESSIONS` is 0 on a live pool | **no** — `tokens` is the hard window, meaning "no advice available" |
 
-`derived_from` always carries the same seven keys (`max_seq_len`, `prefix_sessions`,
+`derived_from` always carries the same eight keys (`max_seq_len`, `prefix_sessions`,
 `pool_budget_bytes`, `pooled_kv_bytes_per_token`, `compress_bits`, `packing_ratio`,
-`ratio_source`), `null` where unknown or not applicable.
+`ratio_source`, `fixed_bytes_per_entry`), `null` where unknown or not applicable.
 
 ## 3. Configuration reference
 

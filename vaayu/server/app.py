@@ -625,9 +625,12 @@ def safe_prefix_chain_payload(model, max_seq_len: int) -> dict:
     `derived_from` always carries the same keys, None where unknown.
 
     The store's MEASURED bytes/token is trusted only on a compressed pool:
-    `pooled_kv_bytes_per_token()` is exact per token by construction for an
-    uncompressed cache, whereas the measured figure folds in fixed per-entry
-    overhead that a short pool misweights. If the packing ratio cannot be
+    `pooled_kv_bytes_per_token()` is exact PER TOKEN by construction for an
+    uncompressed cache (measured: a compacted entry's KV is that figure to the
+    byte), whereas the measured figure folds in fixed per-entry overhead that a
+    short pool misweights. Per token is not per ENTRY, though -- an entry also
+    costs whatever fixed-size state its cache carries -- so the uncompressed
+    branch charges `fixed_bytes_per_entry` from the pool on top. If the packing ratio cannot be
     computed it falls back to 1.0 (uncompressed, the conservative worst case),
     reported as ratio_source "analytic_unpacked". Total (never raises), like
     `batching_hint_payload`: /health must never be the thing that fails.
@@ -635,7 +638,8 @@ def safe_prefix_chain_payload(model, max_seq_len: int) -> dict:
     window = int(max_seq_len)
     d = {"max_seq_len": window, "prefix_sessions": None, "pool_budget_bytes": None,
          "pooled_kv_bytes_per_token": None, "compress_bits": None,
-         "packing_ratio": None, "ratio_source": None}
+         "packing_ratio": None, "ratio_source": None,
+         "fixed_bytes_per_entry": None}
 
     def _out(tokens, why):
         return {"tokens": int(tokens), "binding_constraint": why,
@@ -691,7 +695,24 @@ def safe_prefix_chain_payload(model, max_seq_len: int) -> dict:
                 ratio = per_token / per_token_full
         d["packing_ratio"] = ratio
         d["ratio_source"] = source
-        pool_tokens = int(budget // sessions // per_token)
+        # An uncompressed entry costs the pool its KV PLUS any fixed per-entry
+        # term the cache carries (a hybrid model's conv/recurrent state), which
+        # `pooled_kv_bytes_per_token()` leaves out -- so ask the pool, which
+        # charged it, rather than price the entry below what it holds. None =
+        # the pool is empty and a term is expected but unmeasured: reported, not
+        # silently treated as zero, and self-correcting because this payload is
+        # recomputed per GET.
+        fixed = None
+        if bits is None:
+            try:
+                fixed = pc.fixed_bytes_per_entry(int(per_token))
+            except Exception:
+                fixed = 0
+            if fixed is None and not getattr(model, "_cache_holds_recurrent_state",
+                                             False):
+                fixed = 0
+        d["fixed_bytes_per_entry"] = fixed
+        pool_tokens = int((budget // sessions - int(fixed or 0)) // per_token)
         if pool_tokens < 1:
             return _out(window, "prefix_pool_below_one_session")
         if pool_tokens < window:

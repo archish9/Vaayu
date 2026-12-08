@@ -336,6 +336,38 @@ class PrefixCacheStore:
                 return None
             return sum(e.nbytes for e in self._pool.values()) / tokens
 
+    def fixed_bytes_per_entry(self, kv_bytes_per_token: int):
+        """Host bytes a pooled entry costs ON TOP of its KV, or None when the
+        pool holds nothing to measure it from.
+
+        `store()` charges an uncompressed entry `cache.resident_bytes()`, which
+        is the entry's KV PLUS whatever fixed-size state the cache carries --
+        on a hybrid model, the conv/recurrent state of every linear-attention
+        layer, which does not grow with context. An analytic per-token figure
+        (`pooled_kv_bytes_per_token`) is KV only, so a caller pricing an entry
+        from it needs this term as well or it prices the entry below what the
+        pool charged for it.
+
+        Derived, never assumed (CLAUDE.md §5): the residual of this pool's own
+        entries against the per-token figure the caller is using. `max` across
+        entries because one model per process means every entry carries the same
+        term, and a short entry measures it least reliably; floored at 0 so a
+        per-token figure above an entry's real cost cannot read as a credit that
+        WIDENS a chain. An entry holds `len(token_ids) - 1` positions -- the last
+        sampled token was never fed through the model.
+
+        For the UNCOMPRESSED pool only: a compressed entry's payload is a packed
+        container whose bytes are not `tokens * kv_bytes_per_token` at all, so
+        the residual means nothing there. `_build_prefix_store` drops compression
+        on every cache that carries a fixed term, so the two never meet.
+        """
+        with self._lock:
+            if not self._pool:
+                return None
+            return max(max(0, e.nbytes - max(0, len(e.token_ids) - 1)
+                           * int(kv_bytes_per_token))
+                       for e in self._pool.values())
+
     def stats(self) -> str:
         """One grep-able line: pool hit/miss/evict, plus the share of requested
         prompt tokens the cache let us skip.

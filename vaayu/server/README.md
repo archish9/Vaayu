@@ -255,17 +255,28 @@ Illustrative sample (invented budget; not a measurement for any model):
 {"tokens": 6071, "binding_constraint": "prefix_pool_capacity",
  "derived_from": {"max_seq_len": 8192, "prefix_sessions": 3,
                   "pool_budget_bytes": 2800000000, "pooled_kv_bytes_per_token": 253952.0,
-                  "compress_bits": 9, "packing_ratio": 0.6053, "ratio_source": "measured"}}
+                  "compress_bits": 9, "packing_ratio": 0.6053, "ratio_source": "measured",
+                  "fixed_bytes_per_entry": null}}
 ```
 
 **The unit is the length of ONE pooled chain,
-not a window**: the client compacts when its chain reaches `tokens` (the advertised number is the chain cap, not a window to multiply). `tokens` = `pool budget
-(free RAM at load - host reserve) / PREFIX_SESSIONS / packed bytes per token`, capped at
-`max_seq_len`; the packed bytes per token start analytic and switch to the pool's
+not a window**: the client compacts when its chain reaches `tokens` (the advertised number is the chain cap, not a window to multiply). `tokens` = `(pool budget
+(free RAM at load - host reserve) / PREFIX_SESSIONS - fixed bytes per entry) / packed
+bytes per token`, capped at `max_seq_len`; the packed bytes per token start analytic and switch to the pool's
 measured value once an entry exists, **only on a compressed pool** (`ratio_source`:
 `analytic` / `measured`, or `analytic_unpacked` when the packing ratio could not be
 computed and 1.0, the uncompressed worst case, is used). The budget follows free RAM,
-so it moves per boot: read the field, do not copy a number. **Nothing is refused above it**; it is advice, and `max_seq_len` is
+so it moves per boot: read the field, do not copy a number.
+
+`fixed_bytes_per_entry` is what a pooled entry costs *beyond* its per-token KV — on a
+hybrid model, the conv/recurrent state its cache carries, which does not grow with
+context and which `pooled_kv_bytes_per_token` leaves out. The pool charged it, so the
+pool reports it. `0` on an ordinary cache (measured: a compacted entry is its KV to the
+byte); `null` when the pool is empty on a model that does carry one — the single case
+where `tokens` sits above what the pool can hold — and it settles on the next GET once
+a turn is stored. `null` and uncharged on a compressed pool: the measured bytes/token
+folds it in already, and compression is dropped on every cache that carries one.
+Measured on Qwen3.6-35B-A3B-EXL3: **33,423,360 B = 1,632 tokens of its KV, per entry**. **Nothing is refused above it**; it is advice, and `max_seq_len` is
 unchanged. No knob: derived, like `max_seq_len`'s own advertisement.
 
 `binding_constraint`: `prefix_pool_capacity` (the pool is the limit; `tokens` is the
@@ -274,7 +285,7 @@ derived bound), `max_seq_len` (the window is the limit), `prefix_cache_disabled`
 window; deliberate, because the pool keeps one entry regardless of budget, so
 single-session reuse still works while concurrent reuse does not),
 `pooled_kv_cost_unknown` and `underived` (including `PREFIX_SESSIONS=0` on a live pool) (**`tokens` is NOT a derived bound** — it is the hard window, meaning
-"no advice available"). `derived_from` always has the same seven keys, `null` where
+"no advice available"). `derived_from` always has the same eight keys, `null` where
 unknown or not applicable.
 
 ## Reading the logs
