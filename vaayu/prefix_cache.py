@@ -260,6 +260,24 @@ class PrefixCacheStore:
                     best_m = m
             return best_m
 
+    def peek_key(self, session_id, input_ids: list):
+        """The POOL KEY `lookup` would serve for `input_ids`, or None when
+        nothing is servable. Non-destructive: no pop, no counters, nothing
+        allocated -- `peek_match`'s sibling, answering which entry rather than
+        how much.
+
+        `_select_locked` is the one place `lookup` and `peek_restore` agree on
+        that choice, so this cannot disagree with either. It exists because a
+        caller that wants to PROTECT the entry about to be reused cannot derive
+        the key itself: an unnamed turn is pooled under `_auto_session_id(ids)`,
+        a named one that misses can still be served by another session's entry
+        through auto-matching, and only `_select_locked` knows which.
+
+        Same locking convention as `peek_match`: takes `_lock` itself, so never
+        call it while holding `_lock` (it is non-reentrant)."""
+        with self._lock:
+            return self._select_locked(session_id, input_ids)[0]
+
     def store(self, session_id: str, token_ids: list, cache) -> None:
         """Pool `cache` for `session_id`, making room BEFORE the host copy.
 
@@ -289,7 +307,16 @@ class PrefixCacheStore:
         OTHER entry, and the one-entry floor would then free nothing, leaving a
         peak of that entry + the new copy. Phase 3 evicts that same entry anyway
         (the pool is then {other, own_new}, two entries), so phase 2 only
-        changes WHEN, not whether. Budget 0 still ends with one entry."""
+        changes WHEN, not whether. Budget 0 still ends with one entry.
+
+        That `floor=0` is also the ONE path on which the pool's "at least one
+        entry at any budget" rule is transiently broken to ZERO: phase 2 pops
+        this session's own entry and may then evict every other, so a copy that
+        raises there -- plausible precisely under the host-memory pressure this
+        evict-before-insert exists for -- leaves the pool empty where before it
+        kept one entry. Deliberate, and the right trade: the bytes are freed,
+        which is the point, and the next turn of each dropped session re-fills
+        the pool at one full prefill each."""
         incoming = None
         rate = self.measured_bytes_per_token()
         if rate is not None:

@@ -6551,7 +6551,11 @@ class VaayuBaseModel(GenerationMixin):
                               protect=()) -> Optional[int]:
         """Re-size the cross-turn prefix pool against a LIVE memory basis, and
         make room for the request about to run. Returns the new standing
-        budget, or None when there is no pool to budget.
+        budget, or None when it did nothing -- there is no pool to budget, or
+        the budget did not move and nothing was evicted. Same
+        return-None-when-it-did-nothing shape as `_refund_expert_tier` above
+        (spec §7.2), so a caller can tell a real re-budget from a no-op without
+        comparing numbers it would have to read back off the pool.
 
         The bug this closes, measured: the pool's budget is chosen ONCE at load
         (`__init__`'s `compute_prefix_cache_budget(effective_available_bytes())`)
@@ -6612,15 +6616,17 @@ class VaayuBaseModel(GenerationMixin):
         # BYTES, not a count -- the expert tier's `set_budget` returns a count,
         # and a cgroup cap is denominated in bytes. Named so the unit is visible.
         freed_bytes = pool.set_budget(steady, evict_to=_target, protect=protect)
-        if steady != _old or freed_bytes:
-            # Only on a move: at N=1 this hook runs once per request, and an
-            # unchanged budget is the common case.
-            print(f"[Vaayu-Prefix] pool re-budget: {_old / 1e9:.2f} -> "
-                  f"{steady / 1e9:.2f} GB (basis {basis / 1e9:.2f} GB, cgroup cap "
-                  f"binding: {'yes' if _binding else 'no'}, cut {_cut / 1e9:.2f} GB "
-                  f"for {int(incoming_tokens)} incoming tokens), evicted "
-                  f"{freed_bytes / 1e9:.2f} GB, pool now "
-                  f"{pool.resident_bytes() / 1e9:.2f} GB")
+        if steady == _old and not freed_bytes:
+            # Did nothing: same return as `_refund_expert_tier` makes on a
+            # no-op, and nothing to print either -- at N=1 this hook runs once
+            # per request and an unchanged budget is the common case.
+            return None
+        print(f"[Vaayu-Prefix] pool re-budget: {_old / 1e9:.2f} -> "
+              f"{steady / 1e9:.2f} GB (basis {basis / 1e9:.2f} GB, cgroup cap "
+              f"binding: {'yes' if _binding else 'no'}, cut {_cut / 1e9:.2f} GB "
+              f"for {int(incoming_tokens)} incoming tokens), evicted "
+              f"{freed_bytes / 1e9:.2f} GB, pool now "
+              f"{pool.resident_bytes() / 1e9:.2f} GB")
         return steady
 
     @torch.no_grad()

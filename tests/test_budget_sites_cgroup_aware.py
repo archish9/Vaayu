@@ -122,28 +122,47 @@ def _guard_problems(src: str):
     return problems, checked
 
 
-def test_persister_pool_sizing_reads_go_through_effective_available():
-    """The pinned expert buffer pool is sized in `init_model_io` from a free-RAM
+def _persister_pool_problems(src: str):
+    """Problems with the persister's pool sizing, for one source text.
+
+    The pinned expert buffer pool is sized in `init_model_io` from a free-RAM
     figure that must be the cgroup basis. The raw `.available` read there is
-    what the guard did not see: it feeds `_pool_budget_gb`, not a helper call,
-    so it is checked on its own, scoped to that function."""
-    tree = ast.parse(PERSISTER_SRC.read_text())
-    fn = next(n for n in ast.walk(tree)
-              if isinstance(n, ast.FunctionDef) and n.name == "init_model_io")
-    assert _calls_eff(fn), "init_model_io no longer reads effective_available_bytes"
+    what the guard above did not see: it feeds `_pool_budget_gb`, not a helper
+    call, so it is checked on its own, scoped to that function.
+
+    Factored out of the test below so the negative test can run THIS BODY
+    against a reverted site, rather than re-asserting the predicates it is
+    built from on a snippet -- which would leave the real check untested and
+    still green with its assertions deleted."""
+    tree = ast.parse(src)
+    fn = next((n for n in ast.walk(tree)
+               if isinstance(n, ast.FunctionDef) and n.name == "init_model_io"),
+              None)
+    if fn is None:
+        return ["init_model_io not found"]
+    problems = []
+    if not _calls_eff(fn):
+        problems.append("init_model_io no longer reads effective_available_bytes")
     raw = [n.lineno for n in ast.walk(fn)
            if isinstance(n, ast.Attribute) and n.attr == "available"]
-    assert not raw, f"init_model_io reads .available directly at lines {raw}"
+    if raw:
+        problems.append(f"init_model_io reads .available directly at lines {raw}")
+    return problems
+
+
+def test_persister_pool_sizing_reads_go_through_effective_available():
+    assert _persister_pool_problems(PERSISTER_SRC.read_text()) == []
 
 
 def test_the_persister_pool_check_rejects_a_raw_available_read():
-    """The scoped check above must be able to fail: a reverted site is caught."""
+    """The scoped check must be able to fail: a reverted site is caught. Runs
+    `_persister_pool_problems` itself, so it covers the check and not a
+    paraphrase of it."""
     src = ("def init_model_io(d, u):\n"
            "    _avail_gb = psutil.virtual_memory().available / 1024**3\n")
-    fn = ast.parse(src).body[0]
-    assert any(isinstance(n, ast.Attribute) and n.attr == "available"
-               for n in ast.walk(fn))
-    assert not _calls_eff(fn)
+    problems = _persister_pool_problems(src)
+    assert any("effective_available_bytes" in p for p in problems), problems
+    assert any(".available directly" in p for p in problems), problems
 
 
 def test_vaayu_base_budget_reads_go_through_effective_available():

@@ -206,18 +206,56 @@ def _mirrored(tmp_path, monkeypatch, name, *, cap):
     return pool
 
 
-def test_an_uncapped_basis_adjusts_the_budget_but_evicts_nothing(tmp_path, monkeypatch):
+def test_an_uncapped_basis_adjusts_the_budget_but_evicts_nothing_for_the_cut(tmp_path, monkeypatch):
     """Review Focus 2 -- every ordinary user machine. Uncapped, the basis is
     plain host-available and moves with page cache and other desktop
     processes; cutting on that would hand cross-turn reuse, the top TTFT lever
     here, to noise. The cut is large enough that a wrong binding test WOULD
-    evict, so this cannot pass by the cut being zero."""
+    evict, so this cannot pass by the cut being zero.
+
+    "Evicts nothing" is true of THE CUT only, and only because `steady` is at or
+    above what the pool holds in this fixture. An uncapped box whose basis falls
+    below the pool's resident bytes DOES evict -- deliberately, and that is the
+    path most users are on; see
+    `test_an_uncapped_basis_below_what_the_pool_holds_does_evict` below."""
     pool = _mirrored(tmp_path, monkeypatch, "uncapped", cap=None)
     assert pool.cap_evictions == 0
     assert pool.resident_bytes() == 3_000_000_000
 
 
-def test_an_uncapped_box_with_a_lower_basis_than_host_still_evicts_nothing(tmp_path, monkeypatch):
+def test_an_uncapped_basis_below_what_the_pool_holds_does_evict(tmp_path, monkeypatch):
+    """INTENDED, and the path that fires for most users. Uncapped, with NO cut
+    at all (`incoming_tokens=0`), a basis that leaves a standing budget below
+    what the pool is holding evicts down to it -- `set_budget` holds the pool
+    at its budget, and the spec's `evict_to=steady` says so.
+
+    Why that is right rather than a bug: a falling `psutil` `available` is real
+    foreign demand, because that figure already counts reclaimable page cache as
+    available, and a local-first engine should not hoard RAM its user's other
+    applications are asking for. What the binding predicate protects is the
+    per-request CUT -- the part that would fire on every request and chase
+    noise -- not the standing budget.
+
+    Its two siblings above assert that nothing is evicted and pass only because
+    `steady >= resident` in their fixtures; without this test a reader concludes
+    "uncapped never evicts", which is false, and the composed path with no
+    coverage at all would be the common one."""
+    pool = _filled()                                   # 3 x 1e9 resident
+    _use(monkeypatch, _tree(tmp_path, "uncapped_falling", basis=None, cap=None),
+         host=2 * G)
+    assert vb.cgroup_cap_bytes() is None               # no cap: never binding
+    steady = 2 * G + pool.resident_bytes() - RESERVE
+    assert 0 < steady < pool.resident_bytes()          # the premise of the test
+
+    new = _model(pool)._rebudget_prefix_pool(incoming_tokens=0)
+
+    assert new == steady == pool.budget_bytes
+    assert pool.cap_evictions > 0                      # it DID evict, by design
+    assert pool.resident_bytes() <= steady
+    assert pool.evictions == 0                         # on the cap counter only
+
+
+def test_an_uncapped_box_with_a_lower_basis_than_host_evicts_nothing_for_the_cut(tmp_path, monkeypatch):
     """Pins the CAP clause of the binding predicate alone. The host read is
     larger than the basis (memory was consumed between the two reads), so
     `basis < host` is TRUE and only `cgroup_cap_bytes() is not None` stops the
@@ -269,8 +307,11 @@ def test_protected_sessions_survive_the_shrink(tmp_path, monkeypatch):
 # ── no pool, and no noise ────────────────────────────────────────────────────
 
 def test_no_pool_is_a_silent_no_op_returning_none(tmp_path, monkeypatch, capsys):
-    """Review Focus 1: `enable_prefix_cache` is OFF by default, so this is the
-    engine default and most library runs."""
+    """Review Focus 1: the ENGINE's `enable_prefix_cache` defaults to False
+    (`vaayu_base.py:2597`), so this is the shape of a library call that did not
+    ask for the pool. It is NOT the server's shape: `ENABLE_PREFIX_CACHE = True`
+    (`vaayu/server/config.py:300`), so every server user has a pool and takes
+    the re-budget path above."""
     _use(monkeypatch, _tree(tmp_path, "cap", basis=6 * G))
     m = _model(None)
     assert m._rebudget_prefix_pool(incoming_tokens=10 ** 6) is None
@@ -289,6 +330,20 @@ def test_a_second_call_at_the_same_basis_prints_nothing(tmp_path, monkeypatch, c
     assert "re-budget" in capsys.readouterr().out          # the move IS announced
     m._rebudget_prefix_pool()
     assert capsys.readouterr().out == ""                   # the no-move is not
+
+
+def test_a_call_that_moves_nothing_returns_none(tmp_path, monkeypatch):
+    """Spec §7.2's shape, shared with `_refund_expert_tier`: the new standing
+    budget on a real re-budget, `None` when it did nothing. A method that always
+    returns a number cannot be asked whether it acted."""
+    pool = _filled()
+    m = _model(pool)
+    _use(monkeypatch, _tree(tmp_path, "cap", basis=10 * G))
+    first = m._rebudget_prefix_pool()
+    assert first == 10 * G + pool.resident_bytes() - RESERVE   # it moved
+    assert m._rebudget_prefix_pool() is None                   # same basis, no-op
+    assert pool.budget_bytes == first                          # and nothing changed
+    assert pool.cap_evictions == 0
 
 
 # ── two geometries (CLAUDE.md §5) ────────────────────────────────────────────

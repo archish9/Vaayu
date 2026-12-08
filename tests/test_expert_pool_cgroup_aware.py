@@ -22,6 +22,11 @@ def init(monkeypatch):
     monkeypatch.setattr(smp, "_EXPERT_BUF_POOL", queue.Queue())
     monkeypatch.setattr(smp, "_EXPERT_PINNED_SIZE", 0)
     monkeypatch.setattr(smp, "_EXPERT_POOL_ACTUAL_N", 1)
+    # PIN the cap the "host would give 8" premise rides on. It is 8 today
+    # (`safetensor_model_persister.py:194`) but it is a tunable, and at 1 the
+    # two bases would agree on the count and the flip test below would pass
+    # vacuously.
+    monkeypatch.setattr(smp, "_EXPERT_POOL_N", 8)
     monkeypatch.setattr(smp, "expert_read_buffer_bytes", lambda d: BUF_BYTES)
     monkeypatch.setattr(smp.torch, "empty", lambda *a, **k: object())
     vm = types.SimpleNamespace(total=128 * GIB, available=HOST_AVAIL)
@@ -38,6 +43,14 @@ def test_expert_buffer_pool_sizes_from_the_effective_basis_not_host_available(in
     # Host basis would give 8; the cgroup basis gives 1. Fails if the site reads
     # psutil's .available again.
     assert init() == 1
+
+
+def test_the_host_basis_would_have_given_the_pool_cap(init, monkeypatch):
+    """The flip test's premise, EXECUTED rather than left in a comment: on the
+    host figure the count is the `_EXPERT_POOL_N` cap, so the 1 above is the
+    cgroup basis speaking and not the two bases quietly agreeing."""
+    monkeypatch.setattr(smp, "effective_available_bytes", lambda: HOST_AVAIL)
+    assert init() == smp._EXPERT_POOL_N == 8
 
 
 def test_the_logged_avail_reports_the_effective_basis(init, capsys):
