@@ -346,3 +346,59 @@ def test_speculative_raising_peek_serves_a_full_prefill_not_a_crash(capsys):
     assert forwards[0][1] == _PROMPT.shape[1], "full prefill, not a tail"
     assert "s1" in pc._pool
     assert "peek blew up" in capsys.readouterr().out
+
+
+def _lookup_that_counts_the_hit_then_raises(pc):
+    """A rebuild failing INSIDE lookup(): the hit is already counted (and the
+    entry popped) when it raises -- the case `counted_hit=True` exists for."""
+    real = pc.lookup
+
+    def lookup(*a, **k):
+        real(*a, **k)
+        raise RuntimeError("lookup blew up")
+
+    pc.lookup = lookup
+
+
+def test_a_raising_lookup_serves_a_full_prefill_not_a_crash(monkeypatch, capsys):
+    seen = []
+    monkeypatch.setattr(
+        GenerationMixin, "generate",
+        lambda self, *a, **k: seen.append(k["past_key_values"]) or torch.tensor([[9]]))
+    pc = _parked_pool()
+    before = (pc.hits, pc.matched_tokens, pc.misses, pc.declines)
+    _lookup_that_counts_the_hit_then_raises(pc)
+    VaayuBaseModel.generate(_gen_model(pc, admit=True), input_ids=_PROMPT,
+                            session_id="s1", max_new_tokens=3)
+    assert seen == [_FRESH]
+    out = capsys.readouterr().out
+    assert "lookup raised" in out and "lookup blew up" in out
+    assert (pc.hits, pc.matched_tokens) == before[:2], "the counted hit is taken back"
+    assert (pc.misses, pc.declines) == (before[2] + 1, before[3] + 1)
+
+
+def test_speculative_raising_lookup_serves_a_full_prefill_not_a_crash(capsys):
+    from tests.test_speculative_prefix_reuse import _FakeSpecCache
+    pc = _parked_pool()
+    before = (pc.hits, pc.matched_tokens, pc.misses, pc.declines)
+    _lookup_that_counts_the_hit_then_raises(pc)
+    model = _FakeSpecModel(pc)
+    model._admit_prefix_restore = lambda *a, **k: True
+    fresh = _FakeSpecCache(seq_len=0)
+    model._create_kv_cache = lambda: fresh
+    forwards = []
+    real_forward = model.forward
+
+    def forward(input_ids, past_key_values=None, **k):
+        forwards.append((past_key_values, input_ids.shape[1]))
+        return real_forward(input_ids, past_key_values=past_key_values, **k)
+
+    model.forward = forward
+    VaayuBaseModel.speculative_generate(model, _PROMPT, max_new_tokens=2,
+                                        session_id="s1")
+    assert forwards[0][0] is fresh
+    assert forwards[0][1] == _PROMPT.shape[1], "full prefill, not a tail"
+    out = capsys.readouterr().out
+    assert "lookup raised" in out and "lookup blew up" in out
+    assert (pc.hits, pc.matched_tokens) == before[:2]
+    assert (pc.misses, pc.declines) == (before[2] + 1, before[3] + 1)

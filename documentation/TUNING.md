@@ -49,7 +49,12 @@ Use `9`; lower values fail the quality check and warn. Some architectures cannot
 ignored and the load log prints `prefix_compress ignored on this model`.
 
 A restore is admitted against VRAM before the packed entry is rebuilt, so a hit that does not fit
-falls back to a full prefill without having paid for the rebuild. There is no new setting for this.
+falls back to a full prefill without having paid for the rebuild. That ordering only matters
+with `PREFIX_COMPRESS` set; unset, nothing is rebuilt. Every install gets the pricing change:
+a restore is charged for the prompt's unmatched tail, resuming from the entry's size, instead
+of a cold prefill of the whole prompt. Charging the whole prompt is what used to decline hits
+that fitted, and what used to evict the expert tier to cover a prefill the hit never runs.
+There is no new setting for this.
 
 ## 3. `ENABLE_KV_PERSIST`
 

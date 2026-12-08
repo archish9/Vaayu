@@ -6287,8 +6287,10 @@ class VaayuBaseModel(GenerationMixin):
         allocating (`PrefixCacheStore.peek_restore`):
 
         * the tail prefill -- `prompt_len` total context, RESUMING at
-          `match_len` done and `cap_start` capacity, under the KV ceiling the
-          restored cache will be given. Charging a cold prefill of the whole
+          `min(match_len, cap_start)` done (an entry's `token_ids` run one past
+          its cache, and `crop` is length-only with a `min`, so the loop resumes
+          at the cache's length) and `cap_start` capacity, under the KV ceiling
+          the restored cache will be given. Charging a cold prefill of the whole
           prompt (what this did until 2026-12-07) over-priced the KV by the
           whole matched prefix and declined HITs that fit.
         * the expert retention that tail prefill will take -- the tier's
@@ -6345,7 +6347,8 @@ class VaayuBaseModel(GenerationMixin):
                     resident_expert_bytes=max(int(shape.resident_expert_bytes),
                                               retention)),
                 int(prompt_len),
-                start_done=int(match_len), start_cap=int(cap_start),
+                start_done=min(int(match_len), int(cap_start)),
+                start_cap=int(cap_start),
                 cap_ceiling=planned_cap_ceiling(self)))
             # A compressed entry is rebuilt inside `lookup`, BEFORE the first tail
             # chunk -- so its peak is a MAX against the prefill's too, not a sum.
@@ -7480,16 +7483,26 @@ class VaayuBaseModel(GenerationMixin):
                           f"cannot be restored; full prefill")
                     declined = True
             if not declined:
-                # device= so a compressed entry is rebuilt straight onto the GPU; the
-                # store raises rather than handing back a packed container.
-                kv, match_len = pc.lookup(session_id, ids_list, device=self.running_device)
-                if kv is not None:
-                    match_len = self._adopt_prefix_hit(
-                        kv, match_len, prompt_len, session_id, ids_list)
-                    if match_len == 0:
-                        # A zero-length match adopted nothing. Take the MISS
-                        # branch so the prefill starts from a fresh cache.
-                        kv, declined = None, True
+                try:
+                    # device= so a compressed entry is rebuilt straight onto the GPU; the
+                    # store raises rather than handing back a packed container.
+                    kv, match_len = pc.lookup(session_id, ids_list, device=self.running_device)
+                    if kv is not None:
+                        match_len = self._adopt_prefix_hit(
+                            kv, match_len, prompt_len, session_id, ids_list)
+                        if match_len == 0:
+                            # A zero-length match adopted nothing. Take the MISS
+                            # branch so the prefill starts from a fresh cache.
+                            kv, declined = None, True
+                except Exception as exc:
+                    # lookup() rebuilds a compressed entry; an OOM or a corrupt
+                    # entry there is no reason to fail the request. lookup already
+                    # counted the hit, so take it back.
+                    print(f"[Vaayu-Prefix] WARNING: lookup raised {exc!r}; "
+                          f"serving session={session_id} as a MISS (full prefill)")
+                    pc.record_declined_restore(m, counted_hit=True,
+                                               prompt_len=prompt_len)
+                    kv, match_len, declined = None, 0, True
             if kv is None:
                 kv = self._create_kv_cache()
                 if not declined:
@@ -7841,19 +7854,29 @@ class VaayuBaseModel(GenerationMixin):
                                   f"prefix cannot be restored; full prefill")
                             declined = True
                     if not declined:
-                        kv, match_len = pc.lookup(session_id, ids_list,
-                                                  device=self.running_device)
-                        if kv is not None:
-                            # The CLAMPED length, not lookup()'s raw value: that is
-                            # what crop() used, so it is what the log line may claim
-                            # and what an abort must restore to. Discarding it is how
-                            # this path came to print nothing and restore nothing.
-                            match_len = self._adopt_prefix_hit(
-                                kv, match_len, prompt_len, session_id, ids_list)
-                            if match_len == 0:
-                                # A zero-length match adopted nothing. Take the
-                                # MISS branch for a fresh cache.
-                                kv, declined = None, True
+                        try:
+                            kv, match_len = pc.lookup(session_id, ids_list,
+                                                      device=self.running_device)
+                            if kv is not None:
+                                # The CLAMPED length, not lookup()'s raw value: that is
+                                # what crop() used, so it is what the log line may claim
+                                # and what an abort must restore to. Discarding it is how
+                                # this path came to print nothing and restore nothing.
+                                match_len = self._adopt_prefix_hit(
+                                    kv, match_len, prompt_len, session_id, ids_list)
+                                if match_len == 0:
+                                    # A zero-length match adopted nothing. Take the
+                                    # MISS branch for a fresh cache.
+                                    kv, declined = None, True
+                        except Exception as exc:
+                            # Same fallback as generate(): lookup already counted
+                            # the hit, so take it back and prefill in full.
+                            print(f"[Vaayu-Prefix] WARNING: lookup raised {exc!r}; "
+                                  f"serving session={session_id} as a MISS "
+                                  f"(full prefill)")
+                            pc.record_declined_restore(m, counted_hit=True,
+                                                       prompt_len=prompt_len)
+                            kv, match_len, declined = None, 0, True
                     if kv is None:
                         kv = self._create_kv_cache()
                         if not declined:
@@ -8270,8 +8293,9 @@ class VaayuBaseModel(GenerationMixin):
                 kv, m = None, 0
             else:
                 # A pool hit arrives compacted to its used positions with no
-                # ceiling (same as _adopt_prefix_hit, which this path does not
-                # call: it handles decline/crop/truncate its own way). Without
+                # ceiling (the one _adopt_prefix_hit sets on a restored cache; this
+                # path does not call it, since it sets the ceiling, moves the cache
+                # and crops it itself, for N rows). Without
                 # it the first decode position doubles every layer, N rows wide.
                 kv._cap_ceiling = planned_cap_ceiling(self)
                 kv.to_device(device)
