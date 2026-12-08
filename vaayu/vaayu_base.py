@@ -7614,7 +7614,9 @@ class VaayuBaseModel(GenerationMixin):
 
     def _adopt_prefix_hit(self, kv, match_len: int, prompt_len: int,
                           session_id, token_ids) -> int:
-        """Take ownership of a prefix-cache HIT. Returns the clamped match_len.
+        """Take ownership of a prefix-cache HIT. Returns the ADOPTED length:
+        the positions the cache holds afterward, which is what every caller
+        reports and what the counter behind the wire is corrected to.
 
         Every caller of PrefixCacheStore.lookup() owes the same three steps, and
         H7 was one caller doing only two of them: generate() cropped the on-disk
@@ -7637,7 +7639,8 @@ class VaayuBaseModel(GenerationMixin):
         gates an allocation already made. The call sites also decline a
         1-token prompt, where the clamp below would leave 0 positions; so this
         returns >= 1 for any restore it is handed, and 0 only for a zero-length
-        match.
+        match -- or for an entry whose cache holds nothing, which the call
+        sites then treat as the MISS it is.
         """
         # decompress_cache and kv_persist.build_cache construct the cache
         # themselves (bypassing _create_kv_cache) and return it compacted to
@@ -7649,6 +7652,27 @@ class VaayuBaseModel(GenerationMixin):
         if match_len >= prompt_len:
             match_len = prompt_len - 1   # leave >=1 position to run
         kv.crop(match_len)
+        # ASK the cache what it kept rather than assuming the crop took. `crop`
+        # is length-only with its own `min`, and an entry's `token_ids` run one
+        # past its cache (the last sampled token was never fed), so a match
+        # that consumes the WHOLE entry lands one position short of what it
+        # asked for -- and the clamp above does not notice, because that shape
+        # has a prompt LONGER than the match. The forward was always right (it
+        # feeds `input_ids[:, kv.get_seq_length():]`); the figures were not, so
+        # return the adopted length and hand the difference back to the counter
+        # the wire reads (CACHED-TOKENS-ONE-LENGTH-OVERREPORT).
+        adopted = int(kv.get_seq_length())
+        if adopted < match_len:
+            pc = getattr(self, "_prefix_cache", None)
+            if pc is not None:
+                pc.record_adopted_match(match_len, adopted)
+            match_len = adopted
+        # `adopted`, not the raw match: the record's next append starts at the
+        # truncated boundary, so truncating to a length the cache does not hold
+        # would leave the position between them holding the PREVIOUS turn's
+        # bytes. Equivalent today -- enqueue_truncate early-returns on
+        # `match_len >= nrec` and nrec is already the cache's length -- but it
+        # is the contract that makes it equivalent, so state it.
         if self._kv_writer is not None and session_id is not None:
             self._kv_writer.enqueue_truncate(session_id, match_len)
         return match_len

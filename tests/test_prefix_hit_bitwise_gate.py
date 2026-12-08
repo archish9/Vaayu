@@ -117,13 +117,22 @@ def _walk(model, ids, kv, steps=STEPS):
     return logits, fed
 
 
-def _turns(model, extra_tokens):
+def _turns(model, extra_tokens, whole_entry=False):
     """turn-1 prompt, and turn 2 = turn 1 (+ new text, when extra_tokens > 0).
 
-    Turn 2's first new token is forced away from turn 1's sampled token so the
-    match length is exactly len(turn1): the stored key is turn1 + that sampled
-    token, and a collision there would move the match by one and make the
-    savings assertion wrong for a reason that is not a defect.
+    `whole_entry` picks which of the two continuation shapes turn 2 has, and
+    they are NOT equivalent -- the difference is one token and it is the whole
+    of CACHED-TOKENS-ONE-LENGTH-OVERREPORT:
+
+      * False -- turn 2's first new token is forced AWAY from turn 1's sampled
+        token, so the match stops at len(turn1), which is exactly what the
+        cache holds. The clamp never engages and raw == adopted.
+      * True -- turn 2 CONTAINS turn 1's sampled token, which is the shape the
+        real workload has (the previous reply is in the next prompt). The match
+        then consumes the WHOLE stored entry, whose `token_ids` run one past
+        its cache (the last sampled token was never fed), while `crop`'s own
+        `min` leaves the cache one position shorter. The clamp does not engage
+        either, because the prompt is longer -- so nothing else corrects it.
     """
     torch.manual_seed(7)
     ids1 = torch.randint(0, VOCAB, (1, TURN1_TOKENS))
@@ -131,7 +140,7 @@ def _turns(model, extra_tokens):
         return ids1, ids1
     extra = torch.randint(0, VOCAB, (1, extra_tokens))
     _kv, seed = _head(model, ids1)
-    extra[0, 0] = (seed + 1) % VOCAB
+    extra[0, 0] = seed if whole_entry else (seed + 1) % VOCAB
     return ids1, torch.cat([ids1, extra], dim=1)
 
 
@@ -163,15 +172,21 @@ def _hit_arm(model, ids1, ids2, pc):
     return logits, int(match), fed
 
 
-@pytest.mark.parametrize("extra_tokens", [0, NEW_TOKENS])
-def test_a_prefix_hit_is_bitwise_identical_to_the_same_turn_without_the_pool(extra_tokens):
+@pytest.mark.parametrize("extra_tokens,whole_entry", [
+    (0, False), (NEW_TOKENS, False), (NEW_TOKENS, True),
+], ids=["resend", "append", "continuation"])
+def test_a_prefix_hit_is_bitwise_identical_to_the_same_turn_without_the_pool(
+        extra_tokens, whole_entry):
     model = _model()
-    ids1, ids2 = _turns(model, extra_tokens)
+    ids1, ids2 = _turns(model, extra_tokens, whole_entry)
     pc = PrefixCacheStore(budget_bytes=1 << 30)
 
     hit_logits, match, fed = _hit_arm(model, ids1, ids2, pc)
-    # extra=0: the match covers the whole prompt, so the clamp crops it by one.
-    # extra>0: the match stops at turn 1's length, well short of the clamp.
+    # resend: the match covers the whole prompt, so the clamp crops it by one.
+    # append: the match stops at turn 1's length, well short of the clamp.
+    # continuation: the match consumes the whole entry, which runs one past the
+    #   cache, and the prompt is longer so the clamp does not engage -- the
+    #   adopted length is still turn 1's, and that is what must be reported.
     expected_match = (TURN1_TOKENS - 1 if extra_tokens == 0 else TURN1_TOKENS)
     assert match == expected_match, match
     # The savings, asserted: the first forward after a HIT prefills only the

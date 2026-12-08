@@ -192,10 +192,18 @@ def cached_prompt_tokens(matched_delta: int, prompt_tokens: int) -> int:
     suppressed batched path.
 
     The clamp is `prompt_tokens - 1`, not the raw match: the engine always
-    re-runs at least the last prompt token (vaayu_base.py:7507, "leave >=1
-    position to run"), so on a full match the raw diff equals the whole prompt
-    while one position was in fact prefilled. A client computing
-    `prompt_tokens - cached_tokens` must never read 0.
+    re-runs at least the last prompt token (vaayu_base.py:7653, "leave >=1
+    position to run"), so a diff that equals the whole prompt would claim no
+    position was prefilled. A client computing `prompt_tokens - cached_tokens`
+    must never read 0.
+
+    It is a BACKSTOP, not the mechanism. `_adopt_prefix_hit` asks the adopted
+    cache what it kept and hands the difference back to the counter
+    (`PrefixCacheStore.record_adopted_match`), so the diff this sees is already
+    the served length -- including the one position a whole-entry match asks
+    for and does not get, which the clamp could not see because that shape has
+    a prompt LONGER than the match (CACHED-TOKENS-ONE-LENGTH-OVERREPORT, fixed
+    2026-12-08). The clamp still covers the process-wide inflation above.
     """
     return max(0, min(matched_delta, prompt_tokens - 1))
 

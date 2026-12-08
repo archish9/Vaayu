@@ -311,6 +311,46 @@ def test_the_speculative_path_logs_its_prefix_miss_and_hit(capsys):
         f"the clamped match_len (4), not lookup's raw 5; got: {hit_out!r}"
 
 
+def test_the_hit_line_claims_only_the_positions_the_cache_kept(capsys):
+    """CACHED-TOKENS-ONE-LENGTH-OVERREPORT (2026-12-08), the log-line surface.
+
+    The shape above forces turn 2's prompt to stop at turn 1's own length, so
+    the match never consumes the whole entry. The REAL agentic shape does:
+    turn 2 carries the previous reply, so the match covers every stored id --
+    and an entry's `token_ids` run one past its cache, because the last sampled
+    token was never fed. `crop` then lands one position short with no clamp to
+    notice, and the line claimed a reuse the cache did not hold. A mailed
+    `logs/run-*/` folder is what Vaayu is debugged from
+    (`logs-are-a-support-artifact`), so the line is a reported figure, not
+    decoration.
+    """
+    pc = PrefixCacheStore(budget_bytes=10 ** 9)
+    model = _FakeSpecModel(pc)
+    prompt = torch.tensor([[1, 2, 3, 4, 5]])
+
+    reply = VaayuBaseModel.speculative_generate(model, prompt, max_new_tokens=3,
+                                                session_id="s1")
+    capsys.readouterr()
+    stored = pc._pool["s1"]
+    kept = stored.cache.get_seq_length()
+    assert kept == len(stored.token_ids) - 1, (
+        "premise: the stored entry's ids run one past its cache")
+
+    # Turn 2 = the whole of turn 1 and its reply, plus one new token.
+    turn2 = torch.cat([reply, torch.tensor([[9]])], dim=1)
+    VaayuBaseModel.speculative_generate(model, turn2, max_new_tokens=1,
+                                        session_id="s1")
+    out = capsys.readouterr().out
+    assert pc.hits == 1, "premise: turn 2 must be a HIT"
+    assert f"match_len={kept}/{turn2.shape[1]}" in out, (
+        f"the HIT line must claim the {kept} positions the cache kept, not the "
+        f"{len(stored.token_ids)} the match asked for; got: {out!r}")
+    assert f"prefill only {turn2.shape[1] - kept} new positions" in out, out
+    # The same correction reaches the counter the wire's cached_tokens is
+    # derived from -- one number, five reported figures.
+    assert pc.matched_tokens == kept, pc.matched_tokens
+
+
 def test_a_one_token_speculative_completion_still_stamps_the_first_token_clock():
     """D6: speculative_generate returns BEFORE its loop when the seeded first
     token already ends the completion (max_new_tokens=1 or EOS), and the loop

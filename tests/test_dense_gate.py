@@ -325,7 +325,7 @@ def test_an_exact_replay_reports_the_clamped_cached_tokens(client):
     This is the only on-device proof that the reported count is the CLAMPED
     adopted length rather than the raw `matched_tokens` counter. On an exact
     replay the pool matches the whole stored entry, so the raw counter diff
-    equals the prompt length; `_adopt_prefix_hit` (vaayu_base.py:7505-7507)
+    equals the prompt length; `_adopt_prefix_hit` (vaayu_base.py:7652-7653)
     always leaves one position to run, so the true number of cached positions is
     one lower. Shipping the raw value would tell a client that zero prompt
     positions were prefilled, which is never true. The partial-match test above

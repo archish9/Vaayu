@@ -326,10 +326,13 @@ The client-side half of the same point is on the wire:
 `usage.prompt_tokens_details.cached_tokens` (non-streaming, and streaming when the
 request sends `stream_options.include_usage`). It is **always on, no knob**. It is
 `prefix_match_tokens` on a partial match and exactly 1 lower on a full match (the
-engine always re-runs the last prompt token, `vaayu_base.py:7507`), so
-`prompt_tokens - cached_tokens` is the number of positions actually prefilled
-(on a recurrent / linear-attention model that figure can read 1 too low; known
-bug `CACHED-TOKENS-ONE-LENGTH-OVERREPORT`).
+engine always re-runs the last prompt token, `vaayu_base.py:7653`), so
+`prompt_tokens - cached_tokens` is the number of positions actually prefilled.
+Both figures are the length the adopted cache HOLDS, asked of it rather than
+assumed: a match that consumes a whole pooled entry asks for one position more
+than the entry's cache has, and until 2026-12-08 that was reported
+(`CACHED-TOKENS-ONE-LENGTH-OVERREPORT` — always on a recurrent /
+linear-attention model, which is served by nothing else).
 **In a genuine multi-member batch it is absent** (the block is omitted, not zeroed): the
 prefix-cache counter is process-wide, so the figure belongs to no single stream.
 Every batch of one is served serially, so a lone request has it at any

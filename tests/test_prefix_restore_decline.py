@@ -11,21 +11,25 @@ from vaayu.vaayu_base import VaayuBaseModel
 
 
 class _Kv:
-    def __init__(self, seq_len=10):
+    def __init__(self, seq_len=12):
         self.calls = []
         self.seq_len = int(seq_len)
 
     def get_seq_length(self, layer_idx: int = 0) -> int:
-        """The capacity the restore has already allocated -- what
-        _adopt_prefix_hit hands the guard as `cap_start`, the cache being
-        rebuilt and in hand by then."""
+        """The positions this cache holds -- the capacity the restore has
+        already allocated (what _adopt_prefix_hit hands the guard as
+        `cap_start`), and after `crop` the length it kept, which is what
+        _adopt_prefix_hit reports."""
         return self.seq_len
 
     def to_device(self, device):
         self.calls.append(("to_device", device))
 
     def crop(self, n):
+        """Length-only, with the `min` every real cache class takes: a crop
+        above what the cache holds is a no-op, not a lengthening."""
         self.calls.append(("crop", n))
+        self.seq_len = min(self.seq_len, int(n))
 
 
 class _Writer:
@@ -76,6 +80,19 @@ def test_an_admitted_restore_is_unchanged(monkeypatch):
     assert m.asked == [], "the guard now runs before lookup, not in adopt"
     assert m._kv_writer.truncates == [("s", 11)]
     assert seen == []
+
+
+def test_a_crop_that_lands_short_reports_what_the_cache_kept(monkeypatch):
+    """CACHED-TOKENS-ONE-LENGTH-OVERREPORT: a cache shorter than the match it
+    was cropped to reports its own length, the on-disk record is truncated to
+    the same, and the store's counter gives the difference back."""
+    _spy_restore(monkeypatch)
+    kv, m = _Kv(seq_len=9), _model(True)
+    m._prefix_cache.matched_tokens = 12
+    assert _adopt(m, kv, match_len=12, prompt_len=20) == 9
+    assert kv.calls == [("to_device", "cpu"), ("crop", 12)]
+    assert m._kv_writer.truncates == [("s", 9)]
+    assert m._prefix_cache.matched_tokens == 9
 
 
 # --- the two call sites: a declined HIT must run as a MISS ------------------

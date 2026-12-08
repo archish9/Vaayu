@@ -344,13 +344,16 @@ class PrefixCacheStore:
         been looked up yet.
 
         NOTE on precision: matched_tokens records the raw match length computed
-        here. The caller (the generate override in vaayu_base.py that prints
-        "[Vaayu-Prefix] HIT") afterward clamps that value down by one position
-        when the new prompt is a complete prefix of the cached one, so at least
-        one token is left for the model to run. `saved` therefore over-reports
-        by at most 1 token per hit, and only in that exact-replay case. The
-        clamp stays in the caller on purpose: needing a token to run is a
-        generation concern, not a caching one.
+        here, and the caller hands back whatever its crop did not keep
+        (`record_adopted_match`, called from `_adopt_prefix_hit`), so `saved`
+        counts positions the model did NOT have to run. Two things take
+        positions off the raw match and both come back: the clamp that leaves
+        at least one token for the model to run when the new prompt is a
+        complete prefix of the cached one, and the one position an entry's
+        `token_ids` run past its cache (the last sampled token was never fed).
+        Deciding those stays in the caller on purpose -- needing a token to run
+        is a generation concern, not a caching one -- but the correction does
+        not, because the counter lives here.
 
         NOTE on hit_rate asymmetry: "hit" means different things on the two
         lookup() paths. On a named session, the key is set whenever the
@@ -408,6 +411,35 @@ class PrefixCacheStore:
                 self.lookup_tokens += prompt_len
             self.misses += 1
             self.declines += 1
+
+    def record_adopted_match(self, matched: int, adopted: int) -> None:
+        """Take back the matched positions the caller's crop did not keep.
+
+        `lookup` counts the RAW match. The caller then crops the cache to it,
+        and the cache can land SHORT: an entry's `token_ids` run one past its
+        cache (the last sampled token was never fed through a forward), so a
+        match that consumes the WHOLE entry asks for one position more than
+        exists, and `crop` -- length-only, with its own `min` -- silently gives
+        the shorter answer. The forward is unaffected, because the engine
+        prefills `input_ids[:, kv.get_seq_length():]`; only the COUNT was
+        wrong, and four reported figures read off it: the wire's
+        `usage.prompt_tokens_details.cached_tokens` and `requests.jsonl`'s
+        `prefix_match_tokens`, `new_positions` and `matched_fraction`
+        (CACHED-TOKENS-ONE-LENGTH-OVERREPORT, 2026-12-08). A one-length /
+        recurrent entry is served only by a whole-entry match, so it hit this
+        on EVERY continuation; an ordinary entry hits it whenever the new
+        prompt contains the previous reply's last token too.
+
+        `hits` does not move: a hit that served `adopted` positions is a real
+        hit, and `declines` would claim a full prefill that did not happen.
+        Only the token count is corrected. Idempotent for a caller that kept
+        everything it matched -- `adopted >= matched` is a no-op, so the call
+        is unconditional at the one site that owes it.
+        """
+        if adopted >= matched:
+            return
+        with self._lock:
+            self.matched_tokens -= (matched - adopted)
 
     def reset_stats(self) -> None:
         """Zero the counters, leaving the pool untouched. Called between

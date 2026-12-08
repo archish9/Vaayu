@@ -302,8 +302,11 @@ request it arrives in the final chunk only if you send `stream_options:
 {"include_usage": true}`. `langchain_openai` surfaces it as
 `usage_metadata.input_token_details.cache_read` on both paths. On a full match it reads
 `prompt_tokens - 1`, never `prompt_tokens`, because the engine always re-runs the last
-prompt token; on a recurrent / linear-attention model it can be 1 too high (known bug
-`CACHED-TOKENS-ONE-LENGTH-OVERREPORT`). A real cold turn reports `0`, or a few dozen
+prompt token. It is the number of positions the restored cache actually holds, asked of
+the cache rather than taken from the match: until 2026-12-08 a turn whose prompt
+contained the whole of the previous one, reply included, read 1 too high
+(`CACHED-TOKENS-ONE-LENGTH-OVERREPORT` — every such turn on a recurrent /
+linear-attention model, which can be served no other way). A real cold turn reports `0`, or a few dozen
 for the shared chat-template header. When your request runs inside a multi-member batch
 the underlying counter belongs to no single stream, so the `prompt_tokens_details`
 block is absent rather than wrong. A lone request always gets it, whatever
