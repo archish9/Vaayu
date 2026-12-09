@@ -56,12 +56,20 @@ def test_out_of_range_sampling_values_are_rejected(field, bad):
         _req(**{field: bad})
 
 
-def test_n_greater_than_one_is_rejected_with_a_named_reason():
-    # Concurrency is 1 on this box (N>=2 at long context is a settled hardware
-    # refusal). Silently returning one choice for n=3 would be a lie.
-    with pytest.raises(ValidationError) as exc:
-        _req(n=3)
-    assert "n=1" in str(exc.value)
+def test_n_is_refused_by_the_route_not_the_schema():
+    # A pydantic validator answers 422; OpenAI answers 400, so `app.py` refuses
+    # `n != 1` itself (tests/test_server_app.py). The schema must still parse it.
+    assert _req(n=3).n == 3
+
+
+@pytest.mark.parametrize("value,verdict", [
+    (None, "accept"), ("auto", "accept"), ("none", "unenforced"),
+    ("required", "refuse"), ("AUTO", "refuse"), ({}, "refuse"),
+    ({"type": "function", "function": {"name": "f"}}, "refuse"),
+    (5, "refuse"), (True, "refuse"), (["auto"], "refuse")])
+def test_classify_tool_choice(value, verdict):
+    from vaayu.server.schemas import classify_tool_choice
+    assert classify_tool_choice(value) == verdict
 
 
 def test_empty_messages_is_rejected():

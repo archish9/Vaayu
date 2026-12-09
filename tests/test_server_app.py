@@ -310,9 +310,49 @@ def test_a_speculative_sampling_warning_is_surfaced_on_the_response():
     assert "top_p" in b["warnings"][0]
 
 
-def test_n_greater_than_one_is_a_422_from_validation():
-    r = _client(FakeEngine()).post("/v1/chat/completions", json=dict(BODY, n=4))
-    assert r.status_code == 422
+def _post(**extra):
+    return _client(FakeEngine()).post("/v1/chat/completions", json=dict(BODY, **extra))
+
+
+def test_n_other_than_one_is_a_400_invalid_request_error():
+    for n in (4, 0, -1):
+        r = _post(n=n)
+        assert r.status_code == 400, n
+        assert r.json()["error"]["type"] == "invalid_request_error"
+        assert "n" in r.json()["error"]["message"]
+
+
+def test_n_one_or_omitted_is_not_refused():
+    assert _post(n=1).status_code == 200
+    assert _post().status_code == 200
+
+
+@pytest.mark.parametrize("tc", [None, "auto", "none"])
+def test_a_non_constraining_tool_choice_is_not_refused(tc):
+    assert _post(tool_choice=tc).status_code == 200
+
+
+@pytest.mark.parametrize("tc", [
+    "required", {"type": "function", "function": {"name": "f"}},
+    {"type": "allowed_tools"}, {}, 5, True, ["auto"], "AUTO", "other"])
+def test_a_constraining_tool_choice_is_a_400(tc):
+    r = _post(tool_choice=tc)
+    assert r.status_code == 400
+    err = r.json()["error"]
+    assert err["type"] == "invalid_request_error"
+    assert "tool_choice" in err["message"] and '"auto"' in err["message"]
+
+
+def test_the_tool_choice_refusal_does_not_echo_the_value():
+    r = _post(tool_choice="secret-marker-value")
+    assert r.status_code == 400
+    assert "secret-marker-value" not in r.text
+
+
+def test_a_defaults_only_request_is_not_refused():
+    r = _post(n=1, seed=None, tool_choice=None, temperature=0.0, top_p=1.0,
+              top_k=0, stop=[])
+    assert r.status_code == 200
 
 
 def _sse_events(raw: str):

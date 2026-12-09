@@ -21,7 +21,7 @@ from .scheduler import BatchScheduler, Job
 from .schemas import (ChatCompletionChunk, ChatCompletionRequest,
                       ChatCompletionResponse, Choice, ChunkChoice, Delta,
                       PromptTokensDetails, ResponseMessage, Usage,
-                      make_completion_id)
+                      classify_tool_choice, make_completion_id)
 from .stopping import ContextTooLong
 from .wire import WireMeter, cancel_fields, client_field, client_shape, FORWARDING_HEADERS
 from ..utils import freeze_after_load
@@ -1040,6 +1040,25 @@ def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
                           "on one entry and evict each other -- reuse then "
                           "collapses to zero rather than degrading. Set "
                           "REQUIRE_SESSION_ID = False to allow unnamed requests.",
+                          "invalid_request_error")
+        # Fields the server cannot honour are refused, not silently ignored.
+        # Here and not as a pydantic validator: that answers 422, OpenAI 400.
+        # Messages name the field and the accepted set, never the client's value.
+        if req.n != 1:
+            _refusal_row(e, req, "UnsupportedN",
+                         "n != 1: one completion per request",
+                         stream=streaming, meter=meter)
+            return _error(400,
+                          "this server serves one completion per request. "
+                          "`n` must be 1 or omitted.",
+                          "invalid_request_error")
+        if classify_tool_choice(req.tool_choice) == "refuse":
+            _refusal_row(e, req, "UnsupportedToolChoice",
+                         "tool_choice is not one of the accepted values",
+                         stream=streaming, meter=meter)
+            return _error(400,
+                          "this server cannot force or constrain a tool call. "
+                          "`tool_choice` must be \"auto\", \"none\" or omitted.",
                           "invalid_request_error")
         # `warning` is the WIRE's word for it (SSE `: warning`, and the
         # non-streaming body's `warnings` array) -- kept, though nothing is
