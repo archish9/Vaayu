@@ -214,8 +214,13 @@ Every setting is a constant in [`config.py`](../vaayu/server/config.py). Overrid
 | `seed` | none | makes sampling reproducible (below) |
 | `tool_choice` | none | `"auto"` or `"none"`; see below |
 
-**`seed`** seeds the random generator just before the model runs, so two requests with
-the same prompt, the same sampling settings and the same `seed` give the same output. At
+**`seed`** seeds the random generator just before the model runs, so a given `seed`
+always starts the same sequence of random draws. Two seeded requests give the same output
+only when the model does the same work for both, and sending the same request twice
+usually does not: the second reuses the first one's work (`ENABLE_PREFIX_CACHE`, which
+reuses the previous turn's work), and the answer can differ. If you need the same
+output from a repeated request, set `ENABLE_PREFIX_CACHE = False`; that gives up the reuse
+that makes later turns fast. At
 `temperature` `0.0` it changes nothing, since that is already deterministic. It must be an
 integer from `-9223372036854775808` to `18446744073709551615` (`-2**63` to `2**64 - 1`),
 or omitted; anything else is refused with a `400`. Two things to know. The generator is
