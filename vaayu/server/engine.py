@@ -200,9 +200,26 @@ def notice_if_fields_ignored(req):
         return None
     msg = f"this server ignores request field(s): {', '.join(ignored)}."
     if load_time:
-        msg += (f" {' and '.join(load_time)} are server settings, set in "
-                f"config.py, not per request.")
+        msg += (f" Server settings, set in config.py and not per request: "
+                f"{' and '.join(load_time)}.")
     return msg
+
+
+def seed_if_requested(req):
+    """Seed the process RNG from `req.seed`, immediately before a model call.
+
+    `generate()` takes no `generator`, so the process RNG is the only handle;
+    it is process-global, so seeding on the asyncio frame covers the worker
+    thread started right after. `None` means unseeded; `0` IS a seed.
+
+    Called at the two SERIAL sites (generate, stream) and deliberately NOT in
+    `run_batch`: one sampling call there serves every member, so a seeded
+    request could not own its draw -- the scheduler's `_form` never batches a
+    seeded job, which is what makes that correct rather than a hole.
+    """
+    if req.seed is not None:
+        import torch
+        torch.manual_seed(req.seed)
 
 
 def cached_prompt_tokens(matched_delta: int, prompt_tokens: int) -> int:
@@ -906,6 +923,7 @@ class EngineHandle:
             kwargs = self.build_generate_kwargs(req, prompt_ids, cap, cancel=cancel,
                                                 first_token_clock=clock,
                                                 stall_watch=stall_ticket)
+            seed_if_requested(req)
             loop = asyncio.get_running_loop()
             # An OWN thread, not a run_in_executor pool worker: `quiesce()` joins
             # what is published here, and a pool thread never exits, so joining one
@@ -1074,6 +1092,7 @@ class EngineHandle:
             stall_ticket = self._stall.new_arm()
             kwargs = self.build_generate_kwargs(req, prompt_ids, cap, cancel=cancel,
                                                 stall_watch=stall_ticket)
+            seed_if_requested(req)
             input_ids = kwargs.pop("input_ids")
             temperature = kwargs.get("temperature", 0.0)
             top_p = kwargs.get("top_p", 1.0)

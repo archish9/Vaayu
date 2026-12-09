@@ -393,15 +393,30 @@ class BatchScheduler:
             return []
         if not self.batching_enabled or len(self._waiting) < 2:
             return self._waiting[:1]
+        # A seeded request is never a batch member (one sampling call serves
+        # the whole batch, so it could not own its draw): cut the window at the
+        # first seeded job. A seeded HEAD runs alone; a seeded later job becomes
+        # head on a later formation. Truncating keeps the window a contiguous
+        # prefix of `_waiting`, which select_width and _admit both assume.
+        # getattr: scheduler tests build Jobs with lightweight fake requests.
+        window = self._waiting
+        for i, j in enumerate(window):
+            if getattr(j.req, "seed", None) is not None:
+                if i == 0:
+                    return self._waiting[:1]
+                window = window[:i]
+                break
+        if len(window) < 2:
+            return self._waiting[:1]
         self._formation_attempts += 1
         cands = [Candidate(prompt_ids=j.prompt_ids, own_match=j.peek_len)
-                 for j in self._waiting]
+                 for j in window]
         width = select_width(cands, max_batch_size=self.max_batch_size,
                              chunk=self.prefill_chunk_size)
         if width < 2:
             self._note_if_never_admitting()
             return self._waiting[:1]
-        admitted = self._admit(self._waiting[:width])
+        admitted = self._admit(window[:width])
         if len(admitted) < 2:
             self.gate1_refused += 1
             self._note_if_never_admitting()

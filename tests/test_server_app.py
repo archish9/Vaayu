@@ -1582,3 +1582,9 @@ def test_with_keepalive_off_the_warning_can_only_come_from_the_buffered_window(
     assert r.status_code == 200
     assert meters[-1].row()["max_silence_s"] >= 45.0   # the silence was real
     assert "WARNING" not in capsys.readouterr().out
+
+
+def test_the_notice_agrees_with_the_count_of_load_time_fields():
+    assert "are server" not in _ignored(kv_cache_mode="bf16")
+    assert "kv_cache_mode and drafter_model_path" in _ignored(
+        kv_cache_mode="bf16", drafter_model_path="/x/y")
