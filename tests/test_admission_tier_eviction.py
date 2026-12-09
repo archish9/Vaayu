@@ -606,7 +606,10 @@ def test_restore_does_not_cap_the_budget_on_a_decline(geo, gpu, cuda_reads):
     assert m._rebase_cut == 0
 
 
-def test_restore_is_a_noop_without_a_tier(gpu, cuda_reads, capsys):
+def test_restore_without_a_tier_is_a_noop_for_an_uncompressed_entry(gpu, cuda_reads,
+                                                                    capsys):
+    """An uncompressed entry adds no rebuild, so a tier-less load has no excess
+    over the already-admitted prefill to price and never reads the driver."""
     m = _fake_restore_model(None, shape_for(ALL[0]))
     assert m._admit_prefix_restore(**_restore_call(ALL[0])) is True
     assert cuda_reads["n"] == 0
@@ -893,12 +896,13 @@ def test_a_tiny_tail_on_a_huge_entry_is_priced_on_the_restore_not_the_tail(
 @pytest.mark.parametrize("geo", ALL)
 def test_the_rebuild_peak_is_pinned_to_turboquant_reconstruct_widths(
         geo, gpu, cuda_reads):
-    """Pins the exact byte figure. turboquant.reconstruct holds, per element of
-    ONE K (or V) tensor, an int64 idx (8) + float32 `out` (4) + float32 signs
-    (4) + float32 `s @ gauss` (4) + one float32 temp (4) = 24 B against bf16's
-    2 B -- 12x one tensor's bf16 size, and one tensor is entry/(2*n_kv_layers).
-    So rebuild = entry + ceil(entry * 6 / n_kv_layers). A change to the
-    multiplier has to change this number on purpose."""
+    """Pins the exact byte figure. turboquant.reconstruct's per-element widths
+    DERIVE 24 B against bf16's 2 B, but that figure measures SHORT: the real
+    allocator peak is 27.1876 B/elem at n_kv_layers=16 and 29.0949 at 80
+    (2026-12-09). So the charge is 28 B/element (7/n of the entry) PLUS
+    entry/128, each term over its measured counterpart:
+    rebuild = entry + ceil(entry * 7 / n_kv_layers) + ceil(entry / 128). A
+    change to either multiplier has to change this number on purpose."""
     call = RESTORE_CELLS["short_match_long_entry"]
     shape = shape_for(geo)
     n = GEOMETRIES[geo]["kv_layers"]
@@ -906,7 +910,7 @@ def test_the_rebuild_peak_is_pinned_to_turboquant_reconstruct_widths(
     tier = FakeTier(2 * GB, gpu)
     m = _hit_model(shape, tier)
     need = _priced(m, tier, gpu, n_kv_layers=n, compressed=True, **call)
-    assert need == entry + -(-entry * 6 // n)
+    assert need == entry + -(-entry * 7 // n) + -(-entry // 128)
     assert need > _tail_need(shape, m, call["prompt_len"], call["match_len"],
                              call["cap_start"]), "premise: the rebuild dominates"
 
@@ -949,14 +953,196 @@ def test_an_unreported_kv_layer_count_skips_the_rebuild_refinement(geo, gpu,
 
 
 @pytest.mark.parametrize("geo", ALL)
-def test_a_dense_model_admits_without_reading_cuda(geo, gpu, monkeypatch):
-    """Review Focus 3: dense has no expert tier, so there is nothing to yield
-    and no reason to touch the driver. A mem_get_info that raises proves it."""
+def test_a_dense_restore_that_asks_for_nothing_new_reads_no_cuda(geo, gpu,
+                                                                 monkeypatch):
+    """Review Focus 3, NARROWED by the tier-less pricing path: a dense load has
+    no tier to yield, so its only question is whether the rebuild wants MORE
+    than the prefill already admitted upstream. At this cell it does not -- the
+    premise is asserted, not assumed, so the test cannot go vacuous -- and a
+    restore that asks for nothing new is admitted with the driver never read. A
+    mem_get_info that raises proves it. (A dense restore whose rebuild DOES
+    exceed the admitted prefill reads the driver once: the arms at the end of
+    this file.)"""
+    shape = shape_for(geo)
+    m = _dense_model(shape)
+    entry = int(shape.kv_per_token * HIT_CAP_START)
+    rebuild = (entry + -(-entry * 7 // GEOMETRIES[geo]["kv_layers"])
+               + -(-entry // 128))
+    assert rebuild <= _tail_need(shape, m, HIT_PROMPT_LEN,
+                                 min(HIT_MATCH_LEN, HIT_CAP_START),
+                                 HIT_CAP_START), \
+        "premise: at this cell the admitted prefill already covers the rebuild"
+
     def boom(*a, **k):
-        raise AssertionError("a dense model's restore must read no CUDA")
+        raise AssertionError("a restore that asks for nothing new reads no CUDA")
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "mem_get_info", boom)
-    assert _dense_model(shape_for(geo))._admit_prefix_restore(
+    assert m._admit_prefix_restore(
         HIT_PROMPT_LEN, HIT_MATCH_LEN, HIT_CAP_START,
         GEOMETRIES[geo]["kv_layers"], compressed=True) is True
+
+
+# --- a tier-less (dense) load: DECLINE is the only action, so price only the excess ---
+
+# The four measured dense arms of 2026-12-09 (docs/2026-12-09-dense-prefix-rebuild-
+# pricing-RESULTS.md; artifacts docs/2026-12-09-dense-prefix-rebuild-artifacts/,
+# which git does not carry). Shapes are each arm's recorded `live.vram_shape`,
+# `free` its recorded `driver_free_at_admit`, `measured_peak` the allocator delta
+# `peak_allocated_across_rebuild - allocated_before` the rebuild actually took.
+# Both shapes are DENSE: resident_expert_bytes 0, score_elem_bytes 0.0
+# (flash_attention_2).
+_DENSE_COMMON = dict(N=1, chunk=512, vocab=128256, elem_bytes=2,
+                     score_elem_bytes=0.0, alloc_factor=1.0, kv_growth_factor=2,
+                     kv_capacity_buckets=True, resident_expert_bytes=0,
+                     layer_major_prefill=False, score_bytes_per_key=0.0,
+                     kv_constant_bytes=0)
+DENSE_SHAPES = {
+    # Llama-3.2-1B-Instruct
+    "llama_1b": VramShape(kv_per_token=32768, hidden=2048, n_heads=32,
+                          head_bytes=525336688, **_DENSE_COMMON),
+    # Llama-3.3-70B-Instruct-exl3-4.5bpw
+    "llama_70b": VramShape(kv_per_token=327680, hidden=8192, n_heads=64,
+                           head_bytes=788278076, **_DENSE_COMMON),
+}
+DENSE_MAX_SEQ_LEN = {"llama_1b": 65536, "llama_70b": 8192}
+DENSE_DRAFT_TOKENS = 5          # so planned_cap_ceiling is max_seq_len + 6
+# The hardware margin a dense load carries: _RESIDENCY_FIRST_PIN_MARGIN_BYTES.
+DENSE_MARGIN = int(0.20 * GB)
+
+DENSE_ARMS = {
+    "t1": dict(shape="llama_1b", prompt_len=32785, match_len=32767,
+               cap_start=32766, n_kv_layers=16, free=10666967040,
+               measured_peak=1529781248),
+    "t1-cross": dict(shape="llama_1b", prompt_len=63970, match_len=63952,
+                     cap_start=63951, n_kv_layers=16, free=8819376128,
+                     measured_peak=2985746944),
+    "t2": dict(shape="llama_70b", prompt_len=2005, match_len=1987,
+               cap_start=1986, n_kv_layers=80, free=2947350528,
+               measured_peak=709941760),
+    "t2-cross": dict(shape="llama_70b", prompt_len=8080, match_len=8062,
+                     cap_start=8061, n_kv_layers=80, free=904724480,
+                     measured_peak=2881584640),
+}
+
+
+def _dense_arm_model(arm, margin=DENSE_MARGIN):
+    """The guard's surface on a tier-less load: the arm's plan shape, its plan
+    and draft width (so `planned_cap_ceiling` resolves), and NO
+    `_expert_vram_cache` at all."""
+    m = VaayuBaseModel.__new__(VaayuBaseModel)
+    m._vram_shape = DENSE_SHAPES[arm["shape"]]
+    m._expert_tier_margin_bytes = int(margin)
+    m._elastic_tier = None
+    m._rebase_cut = 0
+    m._vram_plan = types.SimpleNamespace(
+        max_seq_len=DENSE_MAX_SEQ_LEN[arm["shape"]])
+    m.draft_tokens = DENSE_DRAFT_TOKENS
+    return m
+
+
+def _dense_arm_call(arm):
+    return dict(prompt_len=arm["prompt_len"], match_len=arm["match_len"],
+                cap_start=arm["cap_start"], n_kv_layers=arm["n_kv_layers"],
+                compressed=True)
+
+
+def _arm_prefill_need(arm):
+    """The prefill `_assert_context_fits` already admitted upstream, through the
+    repo's own predict_peak_vram -- never a hard-coded figure."""
+    m = _dense_arm_model(arm)
+    return _tail_need(DENSE_SHAPES[arm["shape"]], m, arm["prompt_len"],
+                      min(arm["match_len"], arm["cap_start"]), arm["cap_start"])
+
+
+def _arm_entry_bytes(arm):
+    return int(DENSE_SHAPES[arm["shape"]].kv_per_token * arm["cap_start"])
+
+
+def _arm_rebuild_need(arm):
+    """The guard's charge: 28 B/element (7/n of the entry) plus entry/128."""
+    entry, n = _arm_entry_bytes(arm), arm["n_kv_layers"]
+    return entry + -(-entry * 7 // n) + -(-entry // 128)
+
+
+def _arm_excess(arm):
+    return max(0, _arm_rebuild_need(arm) - _arm_prefill_need(arm))
+
+
+@pytest.mark.parametrize("name", list(DENSE_ARMS))
+def test_a_tier_less_load_admits_every_measured_dense_arm(name, gpu, cuda_reads):
+    """ACCEPTANCE: all four measured dense arms are admitted at the driver-free
+    they really ran at. Pricing the whole `need` here instead of the rebuild's
+    EXCESS over the admitted prefill declines t2-cross -- the 3.685 -> 80.171 s
+    TTFT regression (21.8x) this branch exists to avoid."""
+    arm = DENSE_ARMS[name]
+    gpu["free"] = arm["free"]
+    m = _dense_arm_model(arm)
+    assert m._admit_prefix_restore(**_dense_arm_call(arm)) is True
+
+
+def test_a_tier_less_load_prices_only_the_rebuilds_excess(gpu, cuda_reads, capsys):
+    """t1-cross is the one measured arm whose rebuild exceeds the admitted
+    prefill. Its excess + the hardware margin is the exact admit/decline
+    boundary, and the decline names the excess."""
+    arm = DENSE_ARMS["t1-cross"]
+    excess = _arm_excess(arm)
+    assert excess > 0, "premise: this arm's rebuild is the larger of the two"
+    m = _dense_arm_model(arm)
+    gpu["free"] = excess + DENSE_MARGIN
+    assert m._admit_prefix_restore(**_dense_arm_call(arm)) is True
+    assert capsys.readouterr().out == ""
+    gpu["free"] = excess + DENSE_MARGIN - 1
+    assert m._admit_prefix_restore(**_dense_arm_call(arm)) is False
+    out = capsys.readouterr().out
+    assert ("[Vaayu-VRAM] prefix restore declined: no expert tier to evict"
+            in out)
+    assert f"rebuild excess {excess / MB:.0f} MiB" in out
+
+
+def test_a_zero_excess_is_admitted_without_reading_the_driver(gpu, cuda_reads,
+                                                              capsys):
+    """t2-cross: the rebuild sits UNDER the prefill already admitted, so the
+    restore asks for nothing new -- admitted at a driver-free of zero, with the
+    driver never read."""
+    arm = DENSE_ARMS["t2-cross"]
+    assert _arm_excess(arm) == 0, "premise: the admitted prefill covers it"
+    gpu["free"] = 0
+    m = _dense_arm_model(arm)
+    assert m._admit_prefix_restore(**_dense_arm_call(arm)) is True
+    assert cuda_reads["n"] == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_a_tier_less_decline_touches_no_tier_state(gpu, cuda_reads):
+    """There is no tier object to cap on a tier-less decline, so the guard must
+    leave `_rebase_cut` at 0 and invent no tier."""
+    arm = DENSE_ARMS["t1-cross"]
+    gpu["free"] = _arm_excess(arm) + DENSE_MARGIN - 1
+    m = _dense_arm_model(arm)
+    assert m._admit_prefix_restore(**_dense_arm_call(arm)) is False
+    assert m._rebase_cut == 0
+    assert not hasattr(m, "_expert_vram_cache")
+
+
+@pytest.mark.parametrize("name", list(DENSE_ARMS))
+def test_the_rebuild_charge_covers_the_measured_peak_on_every_arm(name, gpu,
+                                                                  cuda_reads):
+    """Why the constant moved: the superseded 24 B/element form (entry +
+    ceil(entry * 6 / n)) is BELOW the allocator peak the rebuild really took on
+    all four arms -- optimistic, which is the OOM direction. The charge in force
+    covers every one of them."""
+    arm = DENSE_ARMS[name]
+    rebuild = _arm_rebuild_need(arm)
+    entry, n = _arm_entry_bytes(arm), arm["n_kv_layers"]
+    superseded = entry + -(-entry * 6 // n)
+    assert rebuild >= arm["measured_peak"]
+    assert superseded < arm["measured_peak"]
+    # Tie the figure above to the guard's own: with a tier present the need it
+    # evicts for is max(prefill, rebuild).
+    tier = FakeTier(2 * GB, gpu)
+    m = _hit_model(DENSE_SHAPES[arm["shape"]], tier, 0,
+                   max_seq_len=DENSE_MAX_SEQ_LEN[arm["shape"]],
+                   draft_tokens=DENSE_DRAFT_TOKENS)
+    need = _priced(m, tier, gpu, **_dense_arm_call(arm))
+    assert need == max(_arm_prefill_need(arm), rebuild)

@@ -6308,9 +6308,12 @@ class VaayuBaseModel(GenerationMixin):
           could not report its KV layers, and the per-layer refinement is
           SKIPPED rather than divided by.
 
-        A no-op (True) with no tier, no CUDA, an elastic tier (it owns the
-        budget per request) or no plan shape -- a diagnostic never becomes the
-        crash, and a dense model (no tier) reads no CUDA at all.
+        A no-op (True) with no CUDA, an elastic tier (it owns the budget per
+        request) or no plan shape -- a diagnostic never becomes the crash. With
+        no tier (a dense load) there is nothing to evict, so DECLINE is the only
+        action available: only the rebuild's EXCESS over the prefill already
+        admitted upstream is priced, and a zero excess asks for nothing new and
+        reads no CUDA at all.
 
         The budget is capped to the tier's post-eviction usage ONLY after the
         eviction covered the need; a decline leaves the budget alone, because the
@@ -6323,7 +6326,7 @@ class VaayuBaseModel(GenerationMixin):
         match_len = min(int(match_len), int(prompt_len) - 1)
         tier = getattr(self, "_expert_vram_cache", None)
         shape = getattr(self, "_vram_shape", None)
-        if (tier is None or shape is None or not torch.cuda.is_available()
+        if (shape is None or not torch.cuda.is_available()
                 or getattr(self, "_elastic_tier", None) is not None):
             return True
         import dataclasses
@@ -6340,7 +6343,8 @@ class VaayuBaseModel(GenerationMixin):
             # Retention rides the term _peak_transient_bytes already keeps for a
             # retained layer, so it arrives as a MAX against the last chunk's
             # logits and nothing in vram_plan has to learn about the tier.
-            retention = int(getattr(self, "_expert_tier_planned_budget", 0))
+            retention = (0 if tier is None
+                         else int(getattr(self, "_expert_tier_planned_budget", 0)))
             prefill_need = int(predict_peak_vram(
                 dataclasses.replace(
                     shape, N=1,
@@ -6370,19 +6374,32 @@ class VaayuBaseModel(GenerationMixin):
                 entry_bytes = int(shape.kv_per_token * int(cap_start))
                 transient = 0
                 if int(n_kv_layers) > 0:
-                    _bytes_per_elem_peak = 8 + 4 + 4 + 4 + 4   # turboquant.reconstruct
+                    # 24 B/element is the DERIVED figure (the widths above) and
+                    # it measures SHORT: the real allocator peak is 27.1876
+                    # B/elem at n_kv_layers=16 and 29.0949 at 80 (2026-12-09,
+                    # docs/2026-12-09-dense-prefix-rebuild-pricing-RESULTS.md),
+                    # 13-21 % optimistic, and optimistic is the OOM direction.
+                    # The shortfall is not one factor: at fixed n the measured
+                    # transient is exactly proportional to the entry, but the
+                    # constant RISES with n (the two points fit
+                    # entry*(6.678/n + 0.007447)), so a flat multiplier fails at
+                    # a layer count neither point covers. Charge 28 B/element
+                    # (7/n of the entry, over the measured 6.678/n) PLUS
+                    # entry/128 (0.78125 %, over the measured 0.7447 %): each
+                    # term dominates its measured counterpart, so the figure is
+                    # an over-price at both geometries (+4.8 % headroom each)
+                    # and stays one at every n. Settling the true form in n
+                    # needs a THIRD dense n_kv_layers and there is no third
+                    # dense checkpoint on this box.
+                    _bytes_per_elem_peak = 28       # measured floor, not the derived 24
                     _bf16_bytes_per_elem = 2
-                    transient = -(-entry_bytes * _bytes_per_elem_peak
-                                  // (_bf16_bytes_per_elem * 2 * int(n_kv_layers)))
+                    _entry_fraction_divisor = 128   # the n-independent term
+                    transient = (-(-entry_bytes * _bytes_per_elem_peak
+                                   // (_bf16_bytes_per_elem * 2 * int(n_kv_layers)))
+                                 + -(-entry_bytes // _entry_fraction_divisor))
                 rebuild_need = entry_bytes + transient
             need = max(prefill_need, rebuild_need)
             margin = int(getattr(self, "_expert_tier_margin_bytes", 0))
-            target = need + margin
-            free_before = int(torch.cuda.mem_get_info()[0])
-            if target <= free_before:
-                return True
-            tier.evict_until_free(target)
-            free_after = int(torch.cuda.mem_get_info()[0])
             try:
                 entry = f"{int(shape.kv_per_token * int(cap_start)) / _mib:.0f} MiB"
             except Exception:              # noqa: BLE001
@@ -6392,6 +6409,40 @@ class VaayuBaseModel(GenerationMixin):
                       f"{rebuild_need / _mib:.0f}) MiB, retention "
                       f"{retention / _mib:.0f} MiB, match {int(match_len)}/"
                       f"{int(prompt_len)}, entry {entry}")
+            if tier is None:
+                # Tier-less (dense): nothing to evict, so DECLINE is the only
+                # action available -- and the only NEW exposure a rebuild adds is
+                # its EXCESS over the prefill `_assert_context_fits` already
+                # admitted upstream. That upstream check prices the window
+                # through `admission_headroom`, which counts the reusable
+                # reserved pool; `mem_get_info` is a DRIVER call and cannot see
+                # that pool, so pricing the whole `need` here declines a HIT the
+                # card is already running: measured on Llama-3.3-70B-exl3, need
+                # 3,484,346,172 + margin against a driver-free of only
+                # 904,724,480 held down by 15,015,608,320 reserved-but-
+                # unallocated bytes -- TTFT 3.685 -> 80.171 s (21.8x) for
+                # nothing. A zero excess asks for nothing new and is admitted
+                # without reading the driver at all; a real excess carries the
+                # same hardware margin as the tier path (the
+                # _RESIDENCY_FIRST_PIN_MARGIN_BYTES floor reached through
+                # _expert_tier_margin_bytes): same card, same allocator.
+                delta = max(0, rebuild_need - prefill_need)
+                if delta == 0:
+                    return True
+                free_now = int(torch.cuda.mem_get_info()[0])
+                if delta + margin <= free_now:
+                    return True
+                print(f"[Vaayu-VRAM] prefix restore declined: no expert tier to "
+                      f"evict, rebuild excess {delta / _mib:.0f} MiB + margin "
+                      f"{margin / _mib:.0f} MiB over driver-free "
+                      f"{free_now / _mib:.0f} MiB ({detail})")
+                return False
+            target = need + margin
+            free_before = int(torch.cuda.mem_get_info()[0])
+            if target <= free_before:
+                return True
+            tier.evict_until_free(target)
+            free_after = int(torch.cuda.mem_get_info()[0])
             if free_after < target:
                 print(f"[Vaayu-VRAM] prefix restore declined: need {need / _mib:.0f} MiB "
                       f"+ margin {margin / _mib:.0f} MiB, driver-free "

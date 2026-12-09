@@ -61,6 +61,14 @@ of a cold prefill of the whole prompt. Charging the whole prompt is what used to
 that fitted, and what used to evict the expert tier to cover a prefill the hit never runs.
 There is no new setting for this.
 
+On a dense model there is no expert cache to evict, so the only thing the check can do is
+fall back. It therefore charges just the part the context check did not already cover: how
+much more VRAM rebuilding the packed entry takes than the prefill it replaces. Measured on
+both dense checkpoints here, that excess was zero in three of four cases and 330 MiB in the
+fourth, with room to spare every time — the check only bites when free VRAM is genuinely
+short. Charging the whole rebuild instead would have turned a working 8,000-token hit on a
+70B model into a full prefill: 80.2 s to first token instead of 3.7 s.
+
 ## 3. `ENABLE_KV_PERSIST`
 
 **Default `False`.** Writes the cache to disk (`~/.cache/vaayu/kv`, or `KV_PERSIST_DIR`)
