@@ -210,10 +210,33 @@ Every setting is a constant in [`config.py`](../vaayu/server/config.py). Overrid
 | `stop` | `[]` | string or list |
 | `tools` | none | OpenAI function definitions |
 | `enable_thinking` | server setting | turn reasoning on or off for this request |
-| `n` | `1` | only `1` is accepted |
+| `n` | `1` | only `1` is accepted; any other value is refused with a `400` |
+| `seed` | none | makes sampling reproducible (below) |
+| `tool_choice` | none | `"auto"` or `"none"`; see below |
 
-`seed`, `tool_choice`, `kv_cache_mode` and `drafter_model_path` are accepted but have
-**no effect**. Set the last two in `config.py`.
+**`seed`** seeds the random generator just before the model runs, so two requests with
+the same prompt, the same sampling settings and the same `seed` give the same output. At
+`temperature` `0.0` it changes nothing, since that is already deterministic. It must be an
+integer from `-9223372036854775808` to `18446744073709551615` (`-2**63` to `2**64 - 1`),
+or omitted; anything else is refused with a `400`. Two things to know. The generator is
+shared by the whole server and is not restored afterwards, so a seeded request also
+re-bases the draws of later requests that send no `seed`. And a seeded request always
+runs alone, never in a batch, which matters only if you raised `MAX_BATCH_SIZE`.
+
+**`tool_choice`** takes `"auto"`, `"none"` or nothing. The server cannot force or forbid a
+tool call, so `"required"`, a named function (`{"type": "function", ...}`) or any other
+value is refused with a `400`. `"none"` is accepted but **not enforced**: when `tools` is
+also sent, the model may still call one, and the response carries a warning saying so.
+
+**`kv_cache_mode`** and **`drafter_model_path`** are server settings, not per-request
+fields. Sending them is not an error, but the request value is not used and the response
+carries a warning. Set them in `config.py`.
+
+A refused field gets the usual error body (`{"error": {...}}`, type
+`invalid_request_error`). An ignored field is named in the warning, which is the
+`warnings` field or the `: warning` comment line described under
+[speculative decoding](#speculative-decoding). A request that sends only default values
+gets no warning.
 
 ### `max_tokens`
 
