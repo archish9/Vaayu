@@ -314,12 +314,77 @@ def _post(**extra):
     return _client(FakeEngine()).post("/v1/chat/completions", json=dict(BODY, **extra))
 
 
+# -- fields the server accepts but does not read are NAMED, not swallowed ----
+
+_TOOL = {"type": "function", "function": {"name": "f"}}
+
+
+def _ignored(**fields):
+    from vaayu.server.engine import notice_if_fields_ignored
+    from vaayu.server.schemas import ChatCompletionRequest
+    return notice_if_fields_ignored(ChatCompletionRequest(**dict(BODY, **fields)))
+
+
+@pytest.mark.parametrize("fields,name", [
+    ({"tool_choice": "none", "tools": [_TOOL]}, "tool_choice"),
+    ({"kv_cache_mode": "bf16"}, "kv_cache_mode"),
+    ({"drafter_model_path": "/x/y"}, "drafter_model_path")])
+def test_each_ignored_field_is_named(fields, name):
+    assert name in _ignored(**fields)
+
+
+@pytest.mark.parametrize("fields", [
+    {}, {"tool_choice": "none"}, {"tool_choice": "auto", "tools": [_TOOL]},
+    {"seed": 0}, {"seed": 7}, {"user": "u", "session_id": "s"}])
+def test_nothing_is_named_when_nothing_is_ignored(fields):
+    assert _ignored(**fields) is None
+
+
+def test_the_notice_names_fields_not_values_and_points_load_time_ones_to_config():
+    msg = _ignored(kv_cache_mode="secret-mode", drafter_model_path="/secret/path",
+                   seed=12345)
+    assert "secret-mode" not in msg and "/secret/path" not in msg
+    assert "seed" not in msg and "12345" not in msg
+    assert "config.py" in msg
+    assert "config.py" not in _ignored(tool_choice="none", tools=[_TOOL])
+
+
+def test_an_ignored_field_is_a_warnings_entry_non_streaming():
+    b = _post(kv_cache_mode="bf16").json()
+    assert len(b["warnings"]) == 1 and "kv_cache_mode" in b["warnings"][0]
+
+
+def test_an_ignored_field_is_one_warning_comment_streaming():
+    r = _post(kv_cache_mode="bf16", stream=True)
+    lines = [l for l in r.text.splitlines() if l.startswith(": warning")]
+    assert len(lines) == 1 and "kv_cache_mode" in lines[0]
+
+
+def test_two_notices_are_a_two_element_array_and_one_stream_line():
+    engine = FakeEngine()
+    engine.warned = "speculative decoding is SKIPPED"
+    c = _client(engine)
+    b = c.post("/v1/chat/completions", json=dict(BODY, kv_cache_mode="bf16")).json()
+    assert len(b["warnings"]) == 2
+    assert "SKIPPED" in b["warnings"][0] and "kv_cache_mode" in b["warnings"][1]
+    r = c.post("/v1/chat/completions",
+               json=dict(BODY, kv_cache_mode="bf16", stream=True))
+    lines = [l for l in r.text.splitlines() if l.startswith(": warning")]
+    assert len(lines) == 1
+    assert "SKIPPED" in lines[0] and "kv_cache_mode" in lines[0]
+
+
+def test_a_defaults_only_request_gets_no_warning():
+    assert "warnings" not in _post().json()
+    assert ": warning" not in _post(stream=True).text
+
+
 def test_n_other_than_one_is_a_400_invalid_request_error():
     for n in (4, 0, -1):
         r = _post(n=n)
         assert r.status_code == 400, n
         assert r.json()["error"]["type"] == "invalid_request_error"
-        assert "n" in r.json()["error"]["message"]
+        assert "one choice per request" in r.json()["error"]["message"]
 
 
 def test_n_one_or_omitted_is_not_refused():

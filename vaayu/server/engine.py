@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from . import reqlog
 from .chat import NoChatTemplate, TemplateLacksToolSupport, render_prompt
 from .logs import clear_current_session, session_event, set_current_session
+from .schemas import classify_tool_choice
 from .stopping import ContextTooLong, finish_reason, resolve_max_tokens
 from .tools import (declared_tool_names, declared_tool_schemas,
                     derive_tool_format, detect_tool_format, parse_tool_calls)
@@ -175,6 +176,33 @@ class GenerationResult:
     # Prompt positions the prefix cache served (CACHED-TOKENS / D4). None means
     # "not known / not attributable", which is what the batched path reports.
     cached_tokens: int | None = None
+
+
+def notice_if_fields_ignored(req):
+    """Names the request fields this server accepts but does NOT read, else None.
+
+    Field names only, never values: the text lands in server.log and env.json.
+    `seed` is honoured and `n` / a constraining `tool_choice` are refused with
+    a 400 before this runs, so none of them is named here. `tool_choice="none"`
+    is named only when tools were declared -- without tools it is satisfied
+    trivially. `kv_cache_mode` and `drafter_model_path` are load-time settings.
+    """
+    ignored = []
+    if classify_tool_choice(req.tool_choice) == "unenforced" and req.tools:
+        ignored.append("tool_choice")
+    load_time = []
+    if req.kv_cache_mode is not None:
+        load_time.append("kv_cache_mode")
+    if req.drafter_model_path is not None:
+        load_time.append("drafter_model_path")
+    ignored += load_time
+    if not ignored:
+        return None
+    msg = f"this server ignores request field(s): {', '.join(ignored)}."
+    if load_time:
+        msg += (f" {' and '.join(load_time)} are server settings, set in "
+                f"config.py, not per request.")
+    return msg
 
 
 def cached_prompt_tokens(matched_delta: int, prompt_tokens: int) -> int:

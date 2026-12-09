@@ -15,7 +15,8 @@ from starlette.background import BackgroundTask
 
 from .chat import NoChatTemplate, TemplateLacksToolSupport
 from . import envinfo, reqlog
-from .engine import CancelToken, EngineHandle, QueueFull
+from .engine import (CancelToken, EngineHandle, QueueFull,
+                     notice_if_fields_ignored)
 from .logs import capture_stdio, collected_warnings, new_run_dir, sink_recoveries
 from .scheduler import BatchScheduler, Job
 from .schemas import (ChatCompletionChunk, ChatCompletionRequest,
@@ -1066,9 +1067,12 @@ def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
         # non-streaming body's `warnings` array) -- kept, though nothing is
         # wrong here: the request gets exactly what it asked for.
         with _row_if_raised(e, req, meter, streaming):
-            warning = e.notice_if_speculation_skipped(req)
-        if warning:
-            print(f"[Vaayu-Server] {warning}")
+            notices = [n for n in (e.notice_if_speculation_skipped(req),
+                                   notice_if_fields_ignored(req)) if n]
+        for n in notices:
+            print(f"[Vaayu-Server] {n}")
+        # `_sse` takes ONE string (one `: warning` per request, not per notice).
+        warning = " | ".join(notices) or None
 
         if resolve_stream(req, getattr(app.state, "config", None)):
             # The slot is acquired INSIDE _sse, not here: a StreamingResponse's
@@ -1295,7 +1299,7 @@ def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
             session_id=req.session_key,
         ).model_dump(exclude_none=True)
         if warning:
-            body["warnings"] = [warning]
+            body["warnings"] = notices
         return JSONResponse(content=body, headers=_session_header(req),
                             background=_after_response(e))
 
