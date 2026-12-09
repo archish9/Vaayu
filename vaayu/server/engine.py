@@ -181,7 +181,7 @@ class GenerationResult:
 def notice_if_fields_ignored(req):
     """Names the request fields this server accepts but does NOT read, else None.
 
-    Field names only, never values: the text lands in server.log and env.json.
+    Field names only, never values: the text lands in server.log.
     `seed` is honoured and `n` / a constraining `tool_choice` are refused with
     a 400 before this runs, so none of them is named here. `tool_choice="none"`
     is named only when tools were declared -- without tools it is satisfied
@@ -198,7 +198,13 @@ def notice_if_fields_ignored(req):
     ignored += load_time
     if not ignored:
         return None
-    msg = f"this server ignores request field(s): {', '.join(ignored)}."
+    names = ', '.join(ignored)
+    if ignored == load_time:
+        what = "a server setting" if len(load_time) == 1 else "server settings"
+        return (f"this server ignores request field(s): {names}, which "
+                f"{'is' if len(load_time) == 1 else 'are'} {what}, set in "
+                f"config.py and not per request.")
+    msg = f"this server ignores request field(s): {names}."
     if load_time:
         msg += (f" Server settings, set in config.py and not per request: "
                 f"{' and '.join(load_time)}.")

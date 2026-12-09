@@ -349,6 +349,19 @@ def test_the_notice_names_fields_not_values_and_points_load_time_ones_to_config(
     assert "config.py" not in _ignored(tool_choice="none", tools=[_TOOL])
 
 
+def test_the_notice_says_each_load_time_field_once_and_agrees_with_their_count():
+    assert _ignored(kv_cache_mode="bf16") == (
+        "this server ignores request field(s): kv_cache_mode, which is a "
+        "server setting, set in config.py and not per request.")
+    assert _ignored(kv_cache_mode="bf16", drafter_model_path="/x") == (
+        "this server ignores request field(s): kv_cache_mode, "
+        "drafter_model_path, which are server settings, set in config.py and "
+        "not per request.")
+    assert _ignored(tool_choice="none", tools=[_TOOL], kv_cache_mode="bf16") == (
+        "this server ignores request field(s): tool_choice, kv_cache_mode. "
+        "Server settings, set in config.py and not per request: kv_cache_mode.")
+
+
 def test_an_ignored_field_is_a_warnings_entry_non_streaming():
     b = _post(kv_cache_mode="bf16").json()
     assert len(b["warnings"]) == 1 and "kv_cache_mode" in b["warnings"][0]
@@ -1597,6 +1610,3 @@ def test_with_keepalive_off_the_warning_can_only_come_from_the_buffered_window(
     assert meters[-1].row()["max_silence_s"] >= 45.0   # the silence was real
     assert "WARNING" not in capsys.readouterr().out
 
-
-def test_the_notice_agrees_with_the_count_of_load_time_fields():
-    assert "are server" not in _ignored(kv_cache_mode="bf16")

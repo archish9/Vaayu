@@ -210,7 +210,7 @@ Every setting is a constant in [`config.py`](../vaayu/server/config.py). Overrid
 | `stop` | `[]` | string or list |
 | `tools` | none | OpenAI function definitions |
 | `enable_thinking` | server setting | turn reasoning on or off for this request |
-| `n` | `1` | only `1` is accepted; any other value is refused with a `400` |
+| `n` | `1` | only `1` is accepted; another integer is refused with a `400`, a value that is not an integer with a `422` |
 | `seed` | none | makes sampling reproducible (below) |
 | `tool_choice` | none | `"auto"` or `"none"`; see below |
 
@@ -223,7 +223,7 @@ output from a repeated request, set `ENABLE_PREFIX_CACHE = False`; that gives up
 that makes later turns fast. At
 `temperature` `0.0` it changes nothing, since that is already deterministic. It must be an
 integer from `-9223372036854775808` to `18446744073709551615` (`-2**63` to `2**64 - 1`),
-or omitted; anything else is refused with a `400`. Two things to know. The generator is
+or omitted. An integer outside that range is refused with a `400`; a value that is not an integer (`"abc"`, `1.5`, a list) is refused with a `422` and a `{"detail": [...]}` body instead of the usual error body. Two things to know. The generator is
 shared by the whole server and is not restored afterwards, so a seeded request also
 re-bases the draws of later requests that send no `seed`. And a seeded request always
 runs alone, never in a batch, which matters only if you raised `MAX_BATCH_SIZE`.
@@ -461,7 +461,7 @@ In order of effect:
 
 Requests that use `temperature` above 0, or `stop`, run without speculation. The server
 says so in its log and in the response: a `warnings` field, or a `: warning` comment line
-when streaming. Models with recurrent (linear-attention) layers cannot use speculation.
+when streaming. Ignored request fields use the same two channels. Models with recurrent (linear-attention) layers cannot use speculation.
 
 ### Turning it on
 

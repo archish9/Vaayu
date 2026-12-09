@@ -139,7 +139,8 @@ def test_a_missing_session_id_writes_a_refusal_row(client_requiring_session, run
 
 @pytest.mark.parametrize("extra,label,reason", [
     ({"n": 3}, "UnsupportedN", "n != 1: one completion per request"),
-    ({"tool_choice": "required"}, "UnsupportedToolChoice", None)])
+    ({"tool_choice": "required"}, "UnsupportedToolChoice", None),
+    ({"seed": 2**64}, "UnsupportedSeed", "seed outside the accepted range")])
 def test_an_unsupported_field_writes_a_refusal_row(client, run_dir, extra, label,
                                                    reason):
     r = client.post("/v1/chat/completions", json={
