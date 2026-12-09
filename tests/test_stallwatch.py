@@ -355,9 +355,19 @@ def test_a_disarm_that_overtakes_a_note_token_leaves_no_timer(tmp_path):
 
 
 def test_a_token_from_the_previous_request_cannot_schedule_into_the_new_one(tmp_path):
-    """The same guard on the arm side: `arm` bumps the epoch too, so a late
-    `note_token` carrying the old request's epoch is refused rather than
-    re-arming the NEW request's timer with the OLD request's decode gap."""
+    """The same guard on the arm side: `arm` bumps the epoch too, so a
+    scheduler call carrying the old request's epoch is refused rather than
+    re-arming the NEW request's timer with the OLD request's decode gap.
+
+    SCOPE, corrected 2026-12-09: this drives `_schedule_c` DIRECTLY, so it
+    proves the scheduler's guard and nothing more. It used to claim the
+    `_schedule_c(5.0, stale)` below was "exactly what a late note_token would
+    do", and that was FALSE -- `StallWatch.note_token` captures `self._epoch`
+    at CALL time, so a late token carried the NEW epoch and this guard could
+    not see it. That is why the hole survived behind a green test. The
+    caller-level claim this test's NAME makes now belongs to
+    `test_a_late_token_from_the_previous_request_does_not_stamp_the_next_one`,
+    which goes through the ticket `arm` hands out."""
     d = FakeDumper()
     w = StallWatch(tmp_path, _measured(), 3.0, 10.0, 5.0, dumper=d,
                    clock=lambda: 0.0)
@@ -366,7 +376,7 @@ def test_a_token_from_the_previous_request_cannot_schedule_into_the_new_one(tmp_
     w.arm("second", new_positions=100)
     assert w._epoch != stale, "a fresh arm must be a fresh epoch"
     d.scheduled.clear()
-    w._schedule_c(5.0, stale)           # exactly what a late note_token would do
+    w._schedule_c(5.0, stale)           # a stale epoch reaching the scheduler
     assert d.scheduled == []
     w._schedule_c(5.0, w._epoch)        # the live epoch still schedules
     assert d.scheduled == [(5.0, True)]
@@ -386,3 +396,87 @@ def test_warnings_are_rate_limited(tmp_path, capsys):
     lines = capsys.readouterr().err.strip().splitlines()
     assert 1 <= len(lines) <= 50 / 5.0 + 2
     w.disarm()
+
+
+# ── a late token must not be ATTRIBUTED to the next request ──────────────────
+# The epoch guard above is real but one-sided: `_schedule_c` refuses an epoch
+# that has moved, and `note_token` captures `self._epoch` at CALL time -- so a
+# token from a previous request's orphaned worker carries the NEW request's
+# epoch and sails through. Measured before the fix: it flipped `_seen_token`
+# False->True (swapping the 10.0 prefill gap for the 5.0 decode gap before the
+# new request had produced a token), stamped `_last_progress`, and installed
+# `(5.0, True)`. `arm` now hands out a TICKET bound to its own epoch, which is
+# what the per-request caller notes through.
+
+def test_a_late_token_from_the_previous_request_does_not_stamp_the_next_one(tmp_path):
+    d = FakeDumper()
+    clock = Clock()
+    w = StallWatch(tmp_path, _measured(), 3.0, 10.0, 5.0, dumper=d, clock=clock)
+    first = w.arm("first", new_positions=100)
+    second = w.arm("second", new_positions=100)
+    assert first is not None and second is not None
+    d.scheduled.clear()
+    clock.t = 1.0
+    first.note_token()                  # first's orphaned worker, after second armed
+    assert d.scheduled == [], (
+        "a stale token installed the NEW request's decode timer")
+    assert w._seen_token is False, (
+        "a stale token flipped the new request from the prefill gap to the "
+        "decode gap before it had produced a token")
+    assert w._last_progress == 0.0, (
+        "a stale token stamped the new request's progress clock")
+    w.disarm()
+
+
+def test_the_live_arms_own_ticket_still_rearms_the_decode_timer(tmp_path):
+    # The guard must not cost the real caller its re-arm.
+    d = FakeDumper()
+    clock = Clock()
+    w = StallWatch(tmp_path, _measured(), 3.0, 10.0, 5.0, dumper=d, clock=clock)
+    live = w.arm("only", new_positions=100)
+    d.scheduled.clear()
+    clock.t = 1.0
+    live.note_token()
+    assert d.scheduled == [(5.0, True)]
+    assert w._seen_token is True and w._last_progress == 1.0
+    w.disarm()
+
+
+def test_a_ticket_made_before_the_arm_is_bound_by_it(tmp_path):
+    # The ordering the engine actually has: every arm site builds the stopping
+    # criteria (which closes over the noter) BEFORE calling arm, so a ticket
+    # must be creatable first and bound when the arm happens.
+    d = FakeDumper()
+    clock = Clock()
+    w = StallWatch(tmp_path, _measured(), 3.0, 10.0, 5.0, dumper=d, clock=clock)
+    ticket = w.new_arm()
+    clock.t = 0.5
+    ticket.note_token()                 # before any arm: nothing to note
+    assert d.scheduled == [] and w._last_progress == 0.0
+    assert w.arm("r", new_positions=100, ticket=ticket) is ticket
+    d.scheduled.clear()
+    clock.t = 1.5
+    ticket.note_token()
+    assert d.scheduled == [(5.0, True)], "the arm did not bind the ticket"
+    w.disarm()
+
+
+def test_a_ticket_notes_nothing_after_its_own_disarm(tmp_path):
+    d = FakeDumper()
+    clock = Clock()
+    w = StallWatch(tmp_path, _measured(), 3.0, 10.0, 5.0, dumper=d, clock=clock)
+    ticket = w.arm("r", new_positions=100)
+    w.disarm()
+    d.scheduled.clear()
+    clock.t = 1.0
+    ticket.note_token()
+    assert d.scheduled == [], "a token after disarm installed an uncancellable timer"
+
+
+def test_a_disabled_watch_still_hands_back_a_usable_noter(tmp_path):
+    # enabled=False must not make the engine's per-token call an AttributeError.
+    d = FakeDumper()
+    w = _watch(tmp_path, d, enabled=False)
+    ticket = w.arm("r", new_positions=100)
+    ticket.note_token()
+    assert d.scheduled == [] and d.cancelled == 0

@@ -46,6 +46,17 @@ class RecordingEstimate:
                                min_positions=min_positions))
 
 
+class RecordingTicket:
+    """Mirrors stallwatch._ArmTicket: a noter bound to ONE arm."""
+
+    def __init__(self, watch):
+        self.watch, self.bound = watch, False
+
+    def note_token(self):
+        self.watch.notes += 1
+        self.watch.noted_through.append(self)
+
+
 class RecordingWatch:
     """Exactly the StallWatch surface the engine is allowed to use."""
 
@@ -53,17 +64,30 @@ class RecordingWatch:
         self.armed = []                 # (request_id, new_positions)
         self.disarms = 0
         self.notes = 0
+        self.tickets = []               # every ticket handed out, in order
+        self.bound = []                 # the tickets an arm actually bound
+        self.noted_through = []         # which ticket each note came through
         self.est = RecordingEstimate()
 
     @property
     def armed_ids(self):
         return [rid for rid, _ in self.armed]
 
-    def arm(self, request_id, new_positions):
+    def new_arm(self):
+        t = RecordingTicket(self)
+        self.tickets.append(t)
+        return t
+
+    def arm(self, request_id, new_positions, ticket=None):
         self.armed.append((request_id, new_positions))
+        ticket = self.new_arm() if ticket is None else ticket
+        ticket.bound = True
+        self.bound.append(ticket)
+        return ticket
 
     def note_token(self):
         self.notes += 1
+        self.noted_through.append(None)     # not through any ticket
 
     def disarm(self):
         self.disarms += 1
@@ -459,3 +483,34 @@ def test_stall_dump_off_reaches_the_engine_too(monkeypatch):
     app = create_app(ServerConfig(model_path="/ckpt", stall_dump=False))
     with TestClient(app):
         assert app.state.engine._stall._enabled is False
+
+
+# ── every per-token note must come through the arm that owns it ──────────────
+# The engine builds its stopping criteria BEFORE it arms, so the hook cannot
+# capture an epoch at build time. If it notes through the bare watch instead of
+# through a ticket the arm binds, a token outliving its own request is
+# attributed to the NEXT one -- measured: it stamped `_last_progress`, flipped
+# `_seen_token` and installed the new request's decode timer.
+
+def test_every_route_notes_through_the_ticket_its_arm_bound():
+    for name, run in (
+        ("generate", lambda e: asyncio.run(e.generate(_req()))),
+        ("stream", lambda e: asyncio.run(_consume(e.stream(_req())))),
+    ):
+        e, watch = _engine()
+        run(e)
+        assert watch.notes > 0, f"{name}: nothing was noted at all"
+        assert watch.bound, f"{name}: the arm bound no ticket"
+        assert None not in watch.noted_through, (
+            f"{name}: a token was noted through the bare watch, so it carries "
+            f"whichever arm is live rather than its own")
+        assert set(watch.noted_through) == {watch.bound[-1]}, (
+            f"{name}: notes did not come through the ticket the arm bound")
+        assert watch.bound[-1] is watch.tickets[0], (
+            f"{name}: the arm bound a DIFFERENT ticket than the one the "
+            f"criteria closed over -- the hook is still unowned")
+
+
+async def _consume(agen):
+    async for _ in agen:
+        pass

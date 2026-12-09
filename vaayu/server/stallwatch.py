@@ -51,6 +51,17 @@ caller discipline: `arm`/`disarm` bump `_epoch` under the lock and `_schedule_c`
 re-verifies it there, so a `note_token` arriving after a `disarm` -- however
 late, from whatever thread -- cannot install a timer nothing would cancel.
 
+That guard was one-sided until 2026-12-09. It refuses a STALE epoch, but
+`StallWatch.note_token` captures `self._epoch` at CALL time, so a token from a
+previous request's orphaned worker carried the epoch of whichever arm was live
+and sailed through -- stamping `_last_progress`, flipping `_seen_token`
+False->True (the prefill gap swapped for the decode gap on a request that had
+produced nothing) and installing that timer. It could not LEAK a timer, so the
+direction was benign, but it dumped EARLY and named the wrong request. `arm`
+now returns an `_ArmTicket` carrying ITS OWN epoch, and the per-request caller
+notes through that; `note_token` is kept for a caller that cannot outlive its
+own arm.
+
 Methods of StallWatch do not raise; a failure to arm is written to stderr so it
 is visible.
 """
@@ -153,6 +164,35 @@ def derive_gap(est, new_positions, *, phase, margin, prefill_floor_s, decode_flo
     raise ValueError(f"unknown phase {phase!r}")
 
 
+class _ArmTicket:
+    """The per-request handle `arm` hands back: a token-noter bound to THAT arm.
+
+    `StallWatch.note_token` captures `self._epoch` at CALL time, not the epoch
+    its own request was armed under, so a token from a PREVIOUS request's
+    orphaned worker carries the CURRENT epoch and `_schedule_c`'s re-check
+    cannot refuse it. Measured before this existed: such a token stamped
+    `_last_progress`, flipped `_seen_token` False->True (swapping the prefill
+    gap for the decode gap on a request that had produced nothing) and
+    installed that timer. The timer was never the worst of it -- the gap swap
+    is what dumps EARLY on a request that is still prefilling.
+
+    Creatable BEFORE the arm, because every engine arm site builds the stopping
+    criteria that closes over the noter first (`build_generate_kwargs`, then
+    `arm`). `epoch` is None until an arm binds it, and an unbound ticket --
+    including the one a disabled watch hands back -- notes nothing.
+    """
+
+    __slots__ = ("_watch", "epoch")
+
+    def __init__(self, watch):
+        self._watch, self.epoch = watch, None
+
+    def note_token(self) -> None:
+        epoch = self.epoch
+        if epoch is not None:
+            self._watch._note_token(epoch)
+
+
 def _warn(msg):
     try:
         print(f"stallwatch: {msg}", file=sys.stderr, flush=True)
@@ -231,9 +271,16 @@ class StallWatch:
         except Exception as e:
             self._note(f"C arm not armed for {self._request_id}: {e!r}")
 
-    def arm(self, request_id, new_positions):
+    def arm(self, request_id, new_positions, ticket=None) -> _ArmTicket:
+        """Arm for one request and return its `_ArmTicket`. Pass `ticket` to
+        bind one made earlier with `new_arm()`.
+
+        A ticket comes back on EVERY path -- disabled, refused gap, or a raise
+        -- so the caller's per-token call is never an AttributeError; an
+        unbound one simply notes nothing."""
+        ticket = _ArmTicket(self) if ticket is None else ticket
         if not self._enabled:
-            return
+            return ticket
         self.disarm()
         try:
             self._prefill_gap = derive_gap(
@@ -247,7 +294,7 @@ class StallWatch:
                 # faulthandler rejects a non-positive timeout; refuse once here, not per token.
                 self._note(f"not armed for {request_id}: non-positive gap "
                            f"(prefill {self._prefill_gap}, decode {self._decode_gap})")
-                return
+                return ticket
             self._last_progress = self._clock()
             self._seen_token = False
             self._rearm_at = float("-inf")  # the first token always re-arms (prefill -> decode gap)
@@ -260,6 +307,7 @@ class StallWatch:
                 self._armed = True
                 self._epoch += 1
                 epoch = self._epoch
+                ticket.epoch = epoch
             try:
                 self._out().write(f"stallwatch armed request_id={request_id} "
                                   f"prefill_gap_s={self._prefill_gap} decode_gap_s={self._decode_gap}\n")
@@ -272,20 +320,40 @@ class StallWatch:
                              name="stallwatch").start()
         except Exception as e:
             self._note(f"python arm not armed for {request_id}: {e!r}")
+        return ticket
+
+    def new_arm(self) -> _ArmTicket:
+        """An UNBOUND ticket, for a caller that must build its per-token hook
+        before it can arm. `arm(..., ticket=t)` binds it; until then it notes
+        nothing."""
+        return _ArmTicket(self)
 
     def note_token(self):
-        """Per-token hot path: progress happened. Fast path = clock read + compare;
-        the C timer is re-armed at most once per decode_gap/4, so the alarm fires
-        0.75 x gap .. gap after the last token -- never LATE, with a ~25 % early-fire
-        risk after a burst (measured; see _REARM_MIN_S's note above)."""
+        """Per-token hot path for a caller with no ticket: progress happened.
+
+        Trusts whichever arm is live NOW, which is right only for a caller that
+        cannot produce a token outliving its own arm. The engine uses the
+        ticket `arm` returns instead -- see `_ArmTicket`.
+
+        Fast path = clock read + compare; the C timer is re-armed at most once
+        per decode_gap/4, so the alarm fires 0.75 x gap .. gap after the last
+        token -- never LATE, with a ~25 % early-fire risk after a burst
+        (measured; see _REARM_MIN_S's note above)."""
+        self._note_token(None)
+
+    def _note_token(self, epoch):
         if not self._armed:
             return
         try:
-            # Captured BEFORE anything else: this token belongs to the arm that
-            # was live when it was produced, and _schedule_c refuses it under
-            # the lock if an arm or a disarm has moved on since (the
-            # check-then-act the `_armed` test above cannot close).
-            epoch = self._epoch
+            if epoch is None:
+                # No ticket: the arm that is live now (see note_token).
+                epoch = self._epoch
+            elif epoch != self._epoch:
+                # A token from a PREVIOUS arm. Refused HERE, before it touches
+                # anything: _schedule_c would refuse the timer, but nothing
+                # would stop this token stamping _last_progress and _seen_token
+                # on a request that has produced none of its own.
+                return
             now = self._clock()
             self._last_progress = now
             self._seen_token = True

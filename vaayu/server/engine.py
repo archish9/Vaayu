@@ -727,6 +727,12 @@ class EngineHandle:
         if cancel is not None:
             # Honoured by transformers' loop AND by speculative_generate, which
             # has no criteria machinery of its own and checks this per round.
+            # `stall_watch` is anything with `note_token()`: the engine's own
+            # routes pass the per-request `stallwatch._ArmTicket`, not the
+            # shared StallWatch, because this closure is built BEFORE the arm
+            # and a token outliving its request must not be noted against the
+            # next one. A bare StallWatch still works, and is what a library
+            # caller with one generation at a time can pass.
             kwargs["stopping_criteria"] = cancel_criteria(
                 cancel, clock=first_token_clock, watch=stall_watch)
             # The prefill poll (forward calls it once per layer). A bound
@@ -738,7 +744,7 @@ class EngineHandle:
 
     @asynccontextmanager
     async def _running(self, cancel, thread=None, *, request_id=None,
-                       new_positions=0):
+                       new_positions=0, stall_ticket=None):
         """Publish this request's token -- and its worker -- for the lifetime of
         the generation, and do not clear either until that worker has EXITED.
 
@@ -758,7 +764,10 @@ class EngineHandle:
         """
         self._live_cancels = [cancel]
         self._live_thread = thread
-        self._stall.arm(request_id, new_positions)
+        # `stall_ticket` is the one the stopping criteria already closes over
+        # (build_generate_kwargs runs BEFORE this), so arming BINDS it rather
+        # than leaving the per-token hook trusting whichever arm is live.
+        self._stall.arm(request_id, new_positions, ticket=stall_ticket)
         try:
             yield
         except BaseException:                   # noqa: BLE001 -- re-raised
@@ -862,9 +871,13 @@ class EngineHandle:
                 print(f"[Vaayu-Server] WARNING: non-streaming request with no "
                       f"max_tokens: up to {cap} tokens will be generated before "
                       f"ANY bytes are sent. Set max_tokens, or use stream=true.")
+            # Made before the criteria that closes over it, bound by the arm
+            # below (stallwatch._ArmTicket): a token this request outlives must
+            # not be noted against the NEXT one.
+            stall_ticket = self._stall.new_arm()
             kwargs = self.build_generate_kwargs(req, prompt_ids, cap, cancel=cancel,
                                                 first_token_clock=clock,
-                                                stall_watch=self._stall)
+                                                stall_watch=stall_ticket)
             loop = asyncio.get_running_loop()
             # An OWN thread, not a run_in_executor pool worker: `quiesce()` joins
             # what is published here, and a pool thread never exits, so joining one
@@ -895,7 +908,8 @@ class EngineHandle:
                 async with self._running(cancel, thread,
                                          request_id=(meter.id if meter is not None
                                                      else None),
-                                         new_positions=len(prompt_ids)):
+                                         new_positions=len(prompt_ids),
+                                         stall_ticket=stall_ticket):
                     thread.start()
                     kind, payload = await loop.run_in_executor(None, bridge.get)
             finally:
@@ -1028,8 +1042,10 @@ class EngineHandle:
                       prompt=len(prompt_ids), cap=cap, stream=True,
                       thinking=("on" if self.resolve_thinking(req) else "off"))
             ttft_logged = False
+            # See the non-streaming route: made before the criteria, bound below.
+            stall_ticket = self._stall.new_arm()
             kwargs = self.build_generate_kwargs(req, prompt_ids, cap, cancel=cancel,
-                                                stall_watch=self._stall)
+                                                stall_watch=stall_ticket)
             input_ids = kwargs.pop("input_ids")
             temperature = kwargs.get("temperature", 0.0)
             top_p = kwargs.get("top_p", 1.0)
@@ -1072,7 +1088,7 @@ class EngineHandle:
             # disarm is this method's OUTER `finally` -- the one that writes the
             # row -- so it covers a `thread.start()` that raises here too.
             self._stall.arm(meter.id if meter is not None else None,
-                            len(prompt_ids))
+                            len(prompt_ids), ticket=stall_ticket)
             thread.start()
 
             parts, error = [], None
@@ -1371,8 +1387,9 @@ class EngineHandle:
         # so the per-token hook cannot ride them here). The id names every
         # member's session, since each member writes its own row. The server
         # runs N=1 today, so this is the correctness-under-change case.
-        self._stall.arm(f"batch={members}",
-                        max((len(j.prompt_ids) for j in jobs), default=0))
+        stall_ticket = self._stall.arm(
+            f"batch={members}",
+            max((len(j.prompt_ids) for j in jobs), default=0))
         try:
             thread.start()
         except BaseException:
@@ -1396,7 +1413,7 @@ class EngineHandle:
                     error = payload
                     continue
                 i, tok = payload
-                self._stall.note_token()        # progress, from any member
+                stall_ticket.note_token()       # progress, from any member
                 delta = streams[i].feed(tok)
                 if delta:
                     if ttft[i] is None:
