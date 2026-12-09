@@ -285,7 +285,33 @@ def session_event(log_dir, session_id, event: str, **fields) -> None:
                 pass        # same rule, one level down: never raise here
 
 
-_session_sink: dict = {"key": None, "fh": None, "size": 0}
+_session_sink: dict = {"key": None, "fh": None, "size": 0, "lines": 0}
+
+
+def _session_close() -> None:
+    """Close the cached session handle and forget it. Never raises."""
+    fh = _session_sink["fh"]
+    if fh is not None:
+        try:
+            fh.close()
+        except (OSError, ValueError):
+            pass
+    _session_sink["fh"] = None
+
+
+def _session_stolen(path) -> bool:
+    """Whether the cached handle has stopped naming the file at `path`.
+
+    The LIVE fd against the path, not a pair cached at open time: a closed and
+    reused fd names another inode and raises nothing, which is exactly the
+    failure the server.log sink's own `_stolen` exists for.
+    """
+    try:
+        live = os.fstat(_session_sink["fh"].fileno())
+        now = os.stat(path)
+        return (live.st_dev, live.st_ino) != (now.st_dev, now.st_ino)
+    except (OSError, ValueError):
+        return True                       # path gone or handle dead
 
 
 def _session_write(run_dir: Path, session: str, data: bytes, rotate_mb: int = 50) -> None:
@@ -308,17 +334,32 @@ def _session_write(run_dir: Path, session: str, data: bytes, rotate_mb: int = 50
     from an OpenAI-shaped client sending neither `session_id` nor `user`
     lands -- grow without limit on this engine's fan-out workload.
 
-    Never raises, for the same reason session_event does not.
+    Never raises, for the same reason session_event does not -- and that now
+    covers the two ways the SIBLING server.log sink was found to die silently,
+    neither of which this writer handled: a `ValueError` from a write on a
+    closed handle (not an `OSError`, so it escaped and left the dead handle
+    cached under a still-matching key, killing the file for the life of the
+    process), and an fd that has stopped naming this path while raising
+    nothing at all, caught by the same amortised live-fd identity check the
+    sink uses.
     """
     key = (run_dir, session)
     limit = rotate_mb * 1024 ** 2
     path = run_dir / "sessions" / f"{session}.log"
     try:
         if _session_sink["key"] != key:
-            if _session_sink["fh"] is not None:
-                _session_sink["fh"].close()
+            _session_close()
             path.parent.mkdir(parents=True, exist_ok=True)
             _session_sink["key"] = key
+            _session_sink["fh"] = open(path, "ab", buffering=0)
+            _session_sink["size"] = path.stat().st_size if path.exists() else 0
+            _session_sink["lines"] = 0
+        # Amortised identity check, on the sink's own LIVENESS_EVERY (defined
+        # with it below): the same cost argument applies here, and one shared
+        # constant is what keeps the two writers' blackout bounds equal.
+        _session_sink["lines"] += 1
+        if _session_sink["lines"] % LIVENESS_EVERY == 0 and _session_stolen(path):
+            _session_close()
             _session_sink["fh"] = open(path, "ab", buffering=0)
             _session_sink["size"] = path.stat().st_size if path.exists() else 0
         if _session_sink["size"] + len(data) > limit:
@@ -328,8 +369,12 @@ def _session_write(run_dir: Path, session: str, data: bytes, rotate_mb: int = 50
             _session_sink["size"] = 0
         _session_sink["fh"].write(data)
         _session_sink["size"] += len(data)
-    except OSError:
-        _session_sink["key"], _session_sink["fh"] = None, None
+    except (OSError, ValueError):     # ValueError: write on a closed handle
+        # CLOSE, then forget: dropping a handle that is still open (the stolen
+        # case, and any OSError that is not a closed fd) would leak one fd per
+        # recovery. Clearing the key is what makes the NEXT line reopen.
+        _session_close()
+        _session_sink["key"] = None
 
 
 # Startup warnings print ONCE, so a tailed log -- which is what users paste --
@@ -747,11 +792,8 @@ def capture_stdio(log_path, rotate_mb: int = 50):
         # yanked out from under it. Safe after the join above: the pump that
         # could still be writing through it has now stopped.
         if _session_sink["key"] is not None and _session_sink["key"][0] == run_dir:
-            try:
-                _session_sink["fh"].close()
-            except OSError:
-                pass
-            _session_sink["key"], _session_sink["fh"] = None, None
+            _session_close()
+            _session_sink["key"] = None
 
     return restore
 

@@ -1236,3 +1236,94 @@ def test_an_exception_whose_repr_raises_cannot_kill_the_pump(tmp_path):
     text = log.read_text()
     assert "LAST-LINE" in text
     assert text.count("x" * 1023) == 1300
+
+
+# ── the sessions/*.log writer must not die silently either ───────────────────
+# `_session_write` is the SIBLING of the server.log sink: same bytes, same
+# `_emit`, but it got neither of the two fixes above, so the writer that carried
+# the surviving `token summary` lines the D3 diagnosis was built on could still
+# go quiet for the life of the process. Driven directly, like _ServerLogSink.
+
+def _reset_session_sink(logs):
+    """Drop whatever handle a previous test left in the module-level cache."""
+    fh = logs._session_sink.get("fh")
+    if fh is not None:
+        try:
+            fh.close()
+        except (OSError, ValueError):
+            pass
+    logs._session_sink.update({"key": None, "fh": None, "size": 0, "lines": 0})
+
+
+def test_a_closed_session_handle_recovers_on_the_next_line(tmp_path):
+    # A closed handle raises ValueError, not OSError, so the narrow `except`
+    # let it escape AND left the dead handle cached under a still-matching
+    # key: every later line raised again and the session file was silently
+    # dead for the rest of the process.
+    from vaayu.server import logs
+    _reset_session_sink(logs)
+    try:
+        logs._session_write(tmp_path, "agent-7", b"before-the-break\n")
+        logs._session_sink["fh"].close()
+        logs._session_write(tmp_path, "agent-7", b"lost-line\n")   # must not raise
+        logs._session_write(tmp_path, "agent-7", b"after-the-break\n")
+    finally:
+        _reset_session_sink(logs)
+    text = (tmp_path / "sessions" / "agent-7.log").read_text()
+    assert "before-the-break" in text
+    assert "after-the-break" in text, "the writer stayed dead after one bad line"
+
+
+def test_a_silently_replaced_session_log_inode_is_noticed(tmp_path):
+    # Same field shape as server.log's: the cached fd stops naming the file at
+    # that path and NOTHING raises, so identity -- not errno -- is what finds
+    # it. Amortised at LIVENESS_EVERY, exactly as the sink does.
+    from vaayu.server import logs
+    path = tmp_path / "sessions" / "agent-7.log"
+    _reset_session_sink(logs)
+    try:
+        logs._session_write(tmp_path, "agent-7", b"first\n")
+        path.unlink()                       # the handle names an unlinked inode
+        path.write_text("")                 # a DIFFERENT inode at the same path
+        for i in range(logs.LIVENESS_EVERY):
+            logs._session_write(tmp_path, "agent-7", f"line-{i}\n".encode())
+    finally:
+        _reset_session_sink(logs)
+    assert "line-" in path.read_text(), "writes kept going to the stolen inode"
+
+
+def test_a_dropped_session_handle_is_closed_not_leaked(tmp_path):
+    # Dropping the handle means closing it: the stolen-inode path drops a
+    # handle that is still OPEN, so forgetting to close leaks one fd per
+    # recovery on a writer that recovers per LIVENESS_EVERY lines.
+    from vaayu.server import logs
+    path = tmp_path / "sessions" / "agent-7.log"
+    _reset_session_sink(logs)
+    try:
+        logs._session_write(tmp_path, "agent-7", b"first\n")
+        stale = logs._session_sink["fh"]
+        assert not stale.closed
+        path.unlink()
+        path.write_text("")
+        for i in range(logs.LIVENESS_EVERY):
+            logs._session_write(tmp_path, "agent-7", f"line-{i}\n".encode())
+        assert stale.closed, "the stale handle was dropped without being closed"
+    finally:
+        _reset_session_sink(logs)
+
+
+def test_session_rotation_is_not_read_as_a_stolen_inode(tmp_path):
+    # Rotation replaces the inode at the path on purpose. The identity check
+    # must re-baseline on it, or every rotation would look like theft and the
+    # writer would churn through reopens.
+    from vaayu.server import logs
+    path = tmp_path / "sessions" / "agent-7.log"
+    _reset_session_sink(logs)
+    try:
+        for i in range(logs.LIVENESS_EVERY * 3):
+            logs._session_write(tmp_path, "agent-7", b"x" * 40 + b"\n",
+                                rotate_mb=0)
+    finally:
+        _reset_session_sink(logs)
+    assert path.with_suffix(".log.1").exists(), "rotation did not happen"
+    assert path.read_text(), "the live file is empty after rotations"
