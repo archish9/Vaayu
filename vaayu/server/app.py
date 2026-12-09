@@ -1055,6 +1055,18 @@ def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
                           "hardware -- N>=2 at long context is a settled "
                           "refusal, not a missing feature.",
                           "invalid_request_error")
+        # torch.manual_seed's accepted range (a C long long / unsigned long long
+        # limit, not a model number); outside it the call raises ValueError,
+        # which would otherwise surface as a 500 on a permanently-bad request.
+        if req.seed is not None and not (-2**63 <= req.seed <= 2**64 - 1):
+            _refusal_row(e, req, "UnsupportedSeed",
+                         "seed outside the accepted range",
+                         stream=streaming, meter=meter)
+            return _error(400,
+                          "`seed` must be an integer from -2**63 to 2**64 - 1 "
+                          "(-9223372036854775808 to 18446744073709551615), "
+                          "or omitted.",
+                          "invalid_request_error")
         if classify_tool_choice(req.tool_choice) == "refuse":
             _refusal_row(e, req, "UnsupportedToolChoice",
                          "tool_choice is not one of the accepted values",

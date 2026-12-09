@@ -398,10 +398,9 @@ class BatchScheduler:
         # first seeded job. A seeded HEAD runs alone; a seeded later job becomes
         # head on a later formation. Truncating keeps the window a contiguous
         # prefix of `_waiting`, which select_width and _admit both assume.
-        # getattr: scheduler tests build Jobs with lightweight fake requests.
         window = self._waiting
         for i, j in enumerate(window):
-            if getattr(j.req, "seed", None) is not None:
+            if j.req.seed is not None:
                 if i == 0:
                     return self._waiting[:1]
                 window = window[:i]

@@ -216,6 +216,10 @@ def seed_if_requested(req):
     `run_batch`: one sampling call there serves every member, so a seeded
     request could not own its draw -- the scheduler's `_form` never batches a
     seeded job, which is what makes that correct rather than a hole.
+
+    The RNG is set and never restored: a seeded request re-bases the process
+    stream for every later UNSEEDED request too (including batched_generate's
+    sampler), so one client's seed determines another client's "random" draws.
     """
     if req.seed is not None:
         import torch
@@ -1349,6 +1353,8 @@ class EngineHandle:
 
         streams, reqs = [], []
         for j in jobs:
+            # Not seeded here, deliberately: BatchScheduler._form never puts a
+            # seeded job in a batch (see seed_if_requested).
             kwargs = self.build_generate_kwargs(j.req, j.prompt_ids, j.cap,
                                                 cancel=j.cancel)
             stops = list(kwargs.get("stop_strings") or [])

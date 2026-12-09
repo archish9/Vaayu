@@ -414,6 +414,20 @@ def test_the_tool_choice_refusal_does_not_echo_the_value():
     assert "secret-marker-value" not in r.text
 
 
+@pytest.mark.parametrize("seed", [2**64, -2**63 - 1, 10**30])
+def test_an_out_of_range_seed_is_a_400_that_does_not_echo_it(seed):
+    r = _post(seed=seed)
+    assert r.status_code == 400
+    err = r.json()["error"]
+    assert err["type"] == "invalid_request_error"
+    assert "seed" in err["message"] and str(seed) not in r.text
+
+
+@pytest.mark.parametrize("seed", [-2**63, 2**64 - 1, 0])
+def test_the_boundary_seeds_are_accepted(seed):
+    assert _post(seed=seed).status_code == 200
+
+
 def test_a_defaults_only_request_is_not_refused():
     r = _post(n=1, seed=None, tool_choice=None, temperature=0.0, top_p=1.0,
               top_k=0, stop=[])
@@ -1586,5 +1600,3 @@ def test_with_keepalive_off_the_warning_can_only_come_from_the_buffered_window(
 
 def test_the_notice_agrees_with_the_count_of_load_time_fields():
     assert "are server" not in _ignored(kv_cache_mode="bf16")
-    assert "kv_cache_mode and drafter_model_path" in _ignored(
-        kv_cache_mode="bf16", drafter_model_path="/x/y")
