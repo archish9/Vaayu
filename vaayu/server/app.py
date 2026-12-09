@@ -1049,8 +1049,10 @@ def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
                          "n != 1: one completion per request",
                          stream=streaming, meter=meter)
             return _error(400,
-                          "this server serves one completion per request. "
-                          "`n` must be 1 or omitted.",
+                          "this server generates one choice per request: `n` "
+                          "must be 1 or omitted. Concurrency is 1 on this "
+                          "hardware -- N>=2 at long context is a settled "
+                          "refusal, not a missing feature.",
                           "invalid_request_error")
         if classify_tool_choice(req.tool_choice) == "refuse":
             _refusal_row(e, req, "UnsupportedToolChoice",
