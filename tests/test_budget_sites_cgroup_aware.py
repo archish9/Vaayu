@@ -45,6 +45,20 @@ def _calls_eff(node):
 # reason this guard exists.
 POOL_ADDBACK = "resident_bytes"
 
+# The two calls a budget argument may take a value FROM. A zero-argument call
+# is an ORIGIN: its value comes from the callee alone, so the callee is what
+# sanctions it. `int(available_bytes)` is NOT one -- it carries its origin in
+# its own argument, which the name analysis below reads.
+SANCTIONED_ORIGINS = {"effective_available_bytes": "basis", POOL_ADDBACK: "pool"}
+
+
+def _name_of(node):
+    return getattr(node.func, "id", getattr(node.func, "attr", None))
+
+
+def _is_origin_call(node):
+    return isinstance(node, ast.Call) and not node.args and not node.keywords
+
 
 def _parents(tree):
     for p in ast.walk(tree):
@@ -80,12 +94,26 @@ def _guard_problems(src: str):
         if any(isinstance(n, ast.Attribute) and n.attr == "available" for n in ast.walk(arg)):
             problems.append(f"{where}: reads .available directly")
             continue
-        if _calls_eff(arg):
-            continue
         params = {a.arg for a in fn.args.args + fn.args.kwonlyargs} if fn else set()
         callees = {id(n.func) for n in ast.walk(arg) if isinstance(n, ast.Call)}
         sources = set()
         kinds = {}
+        # A bare `effective_available_bytes()` call is a sanctioned ORIGIN for
+        # the term it IS -- not a licence for whatever stands beside it. It
+        # used to `continue` here, which skipped both the per-name origin
+        # analysis and the `basis + pool` shape check for the whole argument,
+        # so a second helper call or an unsanctioned name rode in free. Classify
+        # it in the same `sources`/`kinds` machinery instead.
+        for n in ast.walk(arg):
+            if not _is_origin_call(n):
+                continue
+            kind = SANCTIONED_ORIGINS.get(_name_of(n))
+            if kind is None:
+                problems.append(f"{where}: '{_name_of(n)}()' is not a sanctioned "
+                                f"origin for a budget argument")
+            else:
+                sources.add(kind)
+                kinds[id(n)] = kind
         for nm in {n.id for n in ast.walk(arg)
                    if isinstance(n, ast.Name) and id(n) not in callees}:
             if nm in params:
@@ -111,12 +139,16 @@ def _guard_problems(src: str):
         # only sanctioned ADDED to a cgroup-aware term. Anything else that
         # reaches a sizing helper carrying them alone -- or multiplied, or
         # subtracted from something unrelated -- is a site that forgot the cap.
-        # Exactly `<basis name> + <pool name>` (either order): no scaling, no
-        # chained terms.
+        # Exactly `<basis term> + <pool term>` (either order): no scaling, no
+        # chained terms. A term is a name whose assignments give its kind, or a
+        # sanctioned origin call; anything else reads as an unclassified None
+        # and is rejected.
+        def _kind(node):
+            return kinds.get(node.id if isinstance(node, ast.Name) else id(node))
+
         if "pool" in sources and not (
                 isinstance(arg, ast.BinOp) and isinstance(arg.op, ast.Add)
-                and isinstance(arg.left, ast.Name) and isinstance(arg.right, ast.Name)
-                and {kinds.get(arg.left.id), kinds.get(arg.right.id)} == {"basis", "pool"}):
+                and {_kind(arg.left), _kind(arg.right)} == {"basis", "pool"}):
             problems.append(f"{where}: the pool's {POOL_ADDBACK}() reaches a sizing "
                             f"helper without being added to a cgroup-aware basis")
     return problems, checked
@@ -200,10 +232,28 @@ def test_the_guard_accepts_the_pool_add_back():
     ("basis + other", "an unsanctioned name is still rejected inside an Add"),
     ("basis + pool_cur * 2", "the pool term may not be scaled inside the Add"),
     ("basis + basis + pool_cur", "no chained terms: exactly basis + pool"),
+    # A bare basis CALL used to short-circuit the whole argument, so anything
+    # standing beside it rode in unexamined. These three are that hole.
+    ("effective_available_bytes() + _host_free()",
+     "a second origin call beside a bare basis call is not sanctioned"),
+    ("effective_available_bytes() * 3 + mystery",
+     "an unsanctioned name beside a scaled basis call is still unsanctioned"),
+    ("basis + _host_free()",
+     "an unsanctioned origin call is rejected beside the basis NAME too"),
 ])
 def test_the_guard_still_rejects(expr, why):
     problems, _ = _guard_problems(_snippet(expr))
     assert problems, why
+
+
+def test_the_guard_accepts_a_bare_basis_call():
+    """The shape the short-circuit used to wave through on its own must stay
+    accepted: tightening it to "the only sanctioned origin" must not make the
+    basis call itself a problem, in either the bare or the add-back form.
+    Passes before the fix as well as after -- it is the false-positive bar for
+    the tightening, not a test of it."""
+    assert _guard_problems(_snippet("effective_available_bytes()"))[0] == []
+    assert _guard_problems(_snippet("effective_available_bytes() + pool_cur"))[0] == []
 
 
 GEOMS = {
