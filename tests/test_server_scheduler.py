@@ -973,3 +973,51 @@ def test_a_raising_refund_cannot_fail_the_request(monkeypatch, capsys):
                                    on_generate=lambda: ran.append(1))
     assert ran == [1]
     assert "tier refund skipped (RuntimeError: set_budget exploded)" in capsys.readouterr().out
+
+
+# ── a seeded request never joins a batch ─────────────────────────────────────
+
+
+def _seeded_job(session, seed):
+    j = _job(session, prompt_ids=[1, 2, 3] + [7] * 20)
+    j.req = ChatCompletionRequest(model="vaayu", session_id=session, seed=seed,
+                                  messages=[{"role": "user", "content": "hi"}])
+    return j
+
+
+def _form_with(jobs):
+    sched = BatchScheduler(EngineHandle(RecordingModel()), queue_depth=8,
+                           max_batch_size=4, prefill_chunk_size=4)
+    sched._waiting.extend(jobs)
+    return sched, asyncio.run(sched._form())
+
+
+@pytest.mark.parametrize("seed", [0, 7])
+def test_a_seeded_head_runs_alone(seed):
+    a = _seeded_job("s0", seed)
+    b = _job("s1", prompt_ids=[1, 2, 3] + [99] * 20)
+    sched, members = _form_with([a, b])
+    assert members == [a]
+    assert sched._formation_attempts == 0, "a seeded head is not a formation attempt"
+
+
+def test_a_seeded_second_job_is_left_out_of_the_batch():
+    a = _job("s0", prompt_ids=[1, 2, 3] + [10] * 20)
+    b = _job("s1", prompt_ids=[1, 2, 3] + [99] * 20)
+    c = _seeded_job("s2", 0)
+    _sched, members = _form_with([a, b, c])
+    assert members == [a, b]
+
+
+def test_a_seeded_second_job_leaves_the_head_alone():
+    a = _job("s0")
+    b = _seeded_job("s1", 3)
+    _sched, members = _form_with([a, b])
+    assert members == [a]
+
+
+def test_two_unseeded_jobs_still_batch():
+    a = _job("s0", prompt_ids=[1, 2, 3] + [10] * 20)
+    b = _job("s1", prompt_ids=[1, 2, 3] + [99] * 20)
+    _sched, members = _form_with([a, b])
+    assert members == [a, b]

@@ -150,15 +150,18 @@ class ChatCompletionRequest(BaseModel):
             return [v]
         return v
 
-    @field_validator("n")
-    @classmethod
-    def _only_one_choice(cls, v):
-        if v != 1:
-            raise ValueError(
-                "this server generates one choice per request (n=1). Concurrency "
-                "is 1 on this hardware -- N>=2 at long context is a settled "
-                "refusal, not a missing feature.")
-        return v
+
+def classify_tool_choice(value) -> str:
+    """How the server treats a request's `tool_choice`: "accept" (None, "auto":
+    what it does anyway), "unenforced" ("none": accepted but not honoured) or
+    "refuse" (anything else -- it cannot force or constrain a tool call).
+    Exact, case-sensitive match; never inspects a dict's contents, never raises.
+    """
+    if value is None or (isinstance(value, str) and value == "auto"):
+        return "accept"
+    if isinstance(value, str) and value == "none":
+        return "unenforced"
+    return "refuse"
 
 
 # ── response ─────────────────────────────────────────────────────────────────

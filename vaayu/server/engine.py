@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from . import reqlog
 from .chat import NoChatTemplate, TemplateLacksToolSupport, render_prompt
 from .logs import clear_current_session, session_event, set_current_session
+from .schemas import classify_tool_choice
 from .stopping import ContextTooLong, finish_reason, resolve_max_tokens
 from .tools import (declared_tool_names, declared_tool_schemas,
                     derive_tool_format, detect_tool_format, parse_tool_calls)
@@ -175,6 +176,60 @@ class GenerationResult:
     # Prompt positions the prefix cache served (CACHED-TOKENS / D4). None means
     # "not known / not attributable", which is what the batched path reports.
     cached_tokens: int | None = None
+
+
+def notice_if_fields_ignored(req):
+    """Names the request fields this server accepts but does NOT read, else None.
+
+    Field names only, never values: the text lands in server.log.
+    `seed` is honoured and `n` / a constraining `tool_choice` are refused with
+    a 400 before this runs, so none of them is named here. `tool_choice="none"`
+    is named only when tools were declared -- without tools it is satisfied
+    trivially. `kv_cache_mode` and `drafter_model_path` are load-time settings.
+    """
+    ignored = []
+    if classify_tool_choice(req.tool_choice) == "unenforced" and req.tools:
+        ignored.append("tool_choice")
+    load_time = []
+    if req.kv_cache_mode is not None:
+        load_time.append("kv_cache_mode")
+    if req.drafter_model_path is not None:
+        load_time.append("drafter_model_path")
+    ignored += load_time
+    if not ignored:
+        return None
+    names = ', '.join(ignored)
+    if ignored == load_time:
+        what = "a server setting" if len(load_time) == 1 else "server settings"
+        return (f"this server ignores request field(s): {names}, which "
+                f"{'is' if len(load_time) == 1 else 'are'} {what}, set in "
+                f"config.py and not per request.")
+    msg = f"this server ignores request field(s): {names}."
+    if load_time:
+        msg += (f" Server settings, set in config.py and not per request: "
+                f"{' and '.join(load_time)}.")
+    return msg
+
+
+def seed_if_requested(req):
+    """Seed the process RNG from `req.seed`, immediately before a model call.
+
+    `generate()` takes no `generator`, so the process RNG is the only handle;
+    it is process-global, so seeding on the asyncio frame covers the worker
+    thread started right after. `None` means unseeded; `0` IS a seed.
+
+    Called at the two SERIAL sites (generate, stream) and deliberately NOT in
+    `run_batch`: one sampling call there serves every member, so a seeded
+    request could not own its draw -- the scheduler's `_form` never batches a
+    seeded job, which is what makes that correct rather than a hole.
+
+    The RNG is set and never restored: a seeded request re-bases the process
+    stream for every later UNSEEDED request too (including batched_generate's
+    sampler), so one client's seed determines another client's "random" draws.
+    """
+    if req.seed is not None:
+        import torch
+        torch.manual_seed(req.seed)
 
 
 def cached_prompt_tokens(matched_delta: int, prompt_tokens: int) -> int:
@@ -878,6 +933,7 @@ class EngineHandle:
             kwargs = self.build_generate_kwargs(req, prompt_ids, cap, cancel=cancel,
                                                 first_token_clock=clock,
                                                 stall_watch=stall_ticket)
+            seed_if_requested(req)
             loop = asyncio.get_running_loop()
             # An OWN thread, not a run_in_executor pool worker: `quiesce()` joins
             # what is published here, and a pool thread never exits, so joining one
@@ -1046,6 +1102,7 @@ class EngineHandle:
             stall_ticket = self._stall.new_arm()
             kwargs = self.build_generate_kwargs(req, prompt_ids, cap, cancel=cancel,
                                                 stall_watch=stall_ticket)
+            seed_if_requested(req)
             input_ids = kwargs.pop("input_ids")
             temperature = kwargs.get("temperature", 0.0)
             top_p = kwargs.get("top_p", 1.0)
@@ -1302,6 +1359,8 @@ class EngineHandle:
 
         streams, reqs = [], []
         for j in jobs:
+            # Not seeded here, deliberately: BatchScheduler._form never puts a
+            # seeded job in a batch (see seed_if_requested).
             kwargs = self.build_generate_kwargs(j.req, j.prompt_ids, j.cap,
                                                 cancel=j.cancel)
             stops = list(kwargs.get("stop_strings") or [])

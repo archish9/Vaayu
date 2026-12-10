@@ -795,3 +795,66 @@ def test_the_probed_xml_close_marker_is_added_as_a_stop_string():
     kw = e.build_generate_kwargs(
         _req(tools=[{"type": "function", "function": {"name": "f"}}]), [1, 2, 3])
     assert "</minimax:tool_call>" in kw["stop_strings"]
+
+
+# ── `seed` is honoured on both serial paths ──────────────────────────────────
+
+
+def _draw_after_seed(seed):
+    import torch
+    torch.manual_seed(seed)
+    return torch.rand(1).item()
+
+
+@pytest.mark.parametrize("seed", [0, 42])
+def test_seed_if_requested_seeds_the_process_rng(seed):
+    import torch
+    from vaayu.server.engine import seed_if_requested
+    torch.manual_seed(999)
+    seed_if_requested(_req(seed=seed))
+    assert torch.initial_seed() == seed, "seed=0 is a seed too, not 'unset'"
+
+
+def test_seed_if_requested_leaves_the_rng_alone_when_unseeded():
+    import torch
+    from vaayu.server.engine import seed_if_requested
+    torch.manual_seed(999)
+    seed_if_requested(_req())
+    assert torch.initial_seed() == 999
+
+
+def test_the_non_streaming_path_seeds_before_the_model_call():
+    import torch
+    drawn = []
+    model = FakeModel(max_seq_len=100)
+    model.config = _Config()
+    model.tokenizer = _CountingTokenizer()
+    model.tokenizer.decode = lambda ids, **kw: "ab"
+
+    def fake_generate(**kw):
+        drawn.append(torch.rand(1).item())
+        return torch.tensor([[1] * 10 + [10, 11]])
+
+    model.generate = fake_generate
+    e = EngineHandle(model)
+    torch.manual_seed(999)
+    asyncio.run(e.generate(_req(seed=42, max_tokens=2)))
+    assert drawn == [_draw_after_seed(42)]
+
+
+def test_the_streaming_path_seeds_before_the_worker_thread_draws(monkeypatch):
+    # The model call runs in a worker thread; the process RNG is global, so
+    # what the fake observes IN that thread is the first draw after the seed.
+    import torch
+    drawn = []
+    e, mod, _ = _streaming_engine([10, 11])
+
+    def fake(m, input_ids, max_new_tokens=None, token_ids_out=None, **kw):
+        drawn.append(torch.rand(1).item())
+        token_ids_out.extend([10, 11])
+        yield "a b c"
+
+    monkeypatch.setattr(mod, "stream_generate", fake)
+    torch.manual_seed(999)
+    asyncio.run(_run_stream(e, _req(seed=42, max_tokens=2)))
+    assert drawn == [_draw_after_seed(42)]

@@ -210,10 +210,38 @@ Every setting is a constant in [`config.py`](../vaayu/server/config.py). Overrid
 | `stop` | `[]` | string or list |
 | `tools` | none | OpenAI function definitions |
 | `enable_thinking` | server setting | turn reasoning on or off for this request |
-| `n` | `1` | only `1` is accepted |
+| `n` | `1` | only `1` is accepted; another integer is refused with a `400`, a value that cannot be read as an integer with a `422` |
+| `seed` | none | makes sampling reproducible (below) |
+| `tool_choice` | none | `"auto"` or `"none"`; see below |
 
-`seed`, `tool_choice`, `kv_cache_mode` and `drafter_model_path` are accepted but have
-**no effect**. Set the last two in `config.py`.
+**`seed`** seeds the random generator just before the model runs, so a given `seed`
+always starts the same sequence of random draws. Two seeded requests give the same output
+only when the model does the same work for both, and sending the same request twice
+usually does not: the second reuses the first one's work (`ENABLE_PREFIX_CACHE`, which
+reuses the previous turn's work), and the answer can differ. If you need the same
+output from a repeated request, set `ENABLE_PREFIX_CACHE = False`; that gives up the reuse
+that makes later turns fast. At
+`temperature` `0.0` it changes nothing, since that is already deterministic. It must be an
+integer from `-9223372036854775808` to `18446744073709551615` (`-2**63` to `2**64 - 1`),
+or omitted. An integer outside that range is refused with a `400`; a value that cannot be read as an integer (`"abc"`, `1.5`, a list) is refused with a `422` and a `{"detail": [...]}` body instead of the usual error body. Two things to know. The generator is
+shared by the whole server and is not restored afterwards, so a seeded request also
+re-bases the draws of later requests that send no `seed`. And a seeded request always
+runs alone, never in a batch, which matters only if you raised `MAX_BATCH_SIZE`.
+
+**`tool_choice`** takes `"auto"`, `"none"` or nothing. The server cannot force or forbid a
+tool call, so `"required"`, a named function (`{"type": "function", ...}`) or any other
+value is refused with a `400`. `"none"` is accepted but **not enforced**: when `tools` is
+also sent, the model may still call one, and the response carries a warning saying so.
+
+**`kv_cache_mode`** and **`drafter_model_path`** are server settings, not per-request
+fields. Sending them is not an error, but the request value is not used and the response
+carries a warning. Set them in `config.py`.
+
+A refused field gets the usual error body (`{"error": {...}}`, type
+`invalid_request_error`). An ignored field is named in the warning, which is the
+`warnings` field or the `: warning` comment line described under
+[speculative decoding](#speculative-decoding). A request that sends only default values
+gets no warning.
 
 ### `max_tokens`
 
@@ -433,7 +461,7 @@ In order of effect:
 
 Requests that use `temperature` above 0, or `stop`, run without speculation. The server
 says so in its log and in the response: a `warnings` field, or a `: warning` comment line
-when streaming. Models with recurrent (linear-attention) layers cannot use speculation.
+when streaming. Ignored request fields use the same two channels. Models with recurrent (linear-attention) layers cannot use speculation.
 
 ### Turning it on
 

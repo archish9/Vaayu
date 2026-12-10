@@ -137,6 +137,24 @@ def test_a_missing_session_id_writes_a_refusal_row(client_requiring_session, run
     assert rs[0]["tokens"] == 0
 
 
+@pytest.mark.parametrize("extra,label,reason", [
+    ({"n": 3}, "UnsupportedN", "n != 1: one completion per request"),
+    ({"tool_choice": "required"}, "UnsupportedToolChoice", None),
+    ({"seed": 2**64}, "UnsupportedSeed", "seed outside the accepted range")])
+def test_an_unsupported_field_writes_a_refusal_row(client, run_dir, extra, label,
+                                                   reason):
+    r = client.post("/v1/chat/completions", json={
+        "model": "m", "messages": [{"role": "user", "content": "hi"}], **extra})
+    assert r.status_code == 400
+    assert r.json()["error"]["type"] == "invalid_request_error"
+    rs = rows(run_dir)
+    assert len(rs) == 1
+    assert rs[0]["finish"] == "refused"
+    assert rs[0]["error"]["type"] == label
+    if reason is not None:
+        assert rs[0]["error"]["message"] == reason
+
+
 def test_an_oversized_prompt_writes_a_refusal_row(client, run_dir):
     r = client.post("/v1/chat/completions", json={
         "model": "m", "session_id": "s", "stream": False,

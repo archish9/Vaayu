@@ -470,3 +470,18 @@ def test_run_batch_raise_is_not_suppressed_by_an_ambient_caller_exception():
                 await e.run_batch(jobs)
 
     asyncio.run(go())
+
+
+def test_run_batch_does_not_seed(monkeypatch):
+    # Seeded jobs never reach run_batch (the scheduler's `_form` keeps them
+    # out); one sampling call serves every member, so it must not seed.
+    import torch
+    e = EngineHandle(BatchModel([(0, ord("a")), (1, ord("x"))]))
+    jobs = [_Job("s0", [1] * 10, 8), _Job("s1", [1] * 10, 8)]
+    for j in jobs:
+        j.req = ChatCompletionRequest(
+            model="vaayu", session_id=j.session_key, seed=42,
+            messages=[{"role": "user", "content": "hi"}])
+    torch.manual_seed(999)
+    asyncio.run(e.run_batch(jobs))
+    assert torch.initial_seed() == 999

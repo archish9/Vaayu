@@ -15,13 +15,14 @@ from starlette.background import BackgroundTask
 
 from .chat import NoChatTemplate, TemplateLacksToolSupport
 from . import envinfo, reqlog
-from .engine import CancelToken, EngineHandle, QueueFull
+from .engine import (CancelToken, EngineHandle, QueueFull,
+                     notice_if_fields_ignored)
 from .logs import capture_stdio, collected_warnings, new_run_dir, sink_recoveries
 from .scheduler import BatchScheduler, Job
 from .schemas import (ChatCompletionChunk, ChatCompletionRequest,
                       ChatCompletionResponse, Choice, ChunkChoice, Delta,
                       PromptTokensDetails, ResponseMessage, Usage,
-                      make_completion_id)
+                      classify_tool_choice, make_completion_id)
 from .stopping import ContextTooLong
 from .wire import WireMeter, cancel_fields, client_field, client_shape, FORWARDING_HEADERS
 from ..utils import freeze_after_load
@@ -1041,13 +1042,49 @@ def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
                           "collapses to zero rather than degrading. Set "
                           "REQUIRE_SESSION_ID = False to allow unnamed requests.",
                           "invalid_request_error")
+        # Fields the server cannot honour are refused, not silently ignored.
+        # Here and not as a pydantic validator: that answers 422, OpenAI 400.
+        # Messages name the field and the accepted set, never the client's value.
+        if req.n != 1:
+            _refusal_row(e, req, "UnsupportedN",
+                         "n != 1: one completion per request",
+                         stream=streaming, meter=meter)
+            return _error(400,
+                          "this server generates one choice per request: `n` "
+                          "must be 1 or omitted. Concurrency is 1 on this "
+                          "hardware -- N>=2 at long context is a settled "
+                          "refusal, not a missing feature.",
+                          "invalid_request_error")
+        # torch.manual_seed's accepted range (a C long long / unsigned long long
+        # limit, not a model number); outside it the call raises ValueError,
+        # which would otherwise surface as a 500 on a permanently-bad request.
+        if req.seed is not None and not (-2**63 <= req.seed <= 2**64 - 1):
+            _refusal_row(e, req, "UnsupportedSeed",
+                         "seed outside the accepted range",
+                         stream=streaming, meter=meter)
+            return _error(400,
+                          "`seed` must be an integer from -2**63 to 2**64 - 1 "
+                          "(-9223372036854775808 to 18446744073709551615), "
+                          "or omitted.",
+                          "invalid_request_error")
+        if classify_tool_choice(req.tool_choice) == "refuse":
+            _refusal_row(e, req, "UnsupportedToolChoice",
+                         "tool_choice is not one of the accepted values",
+                         stream=streaming, meter=meter)
+            return _error(400,
+                          "this server cannot force or constrain a tool call. "
+                          "`tool_choice` must be \"auto\", \"none\" or omitted.",
+                          "invalid_request_error")
         # `warning` is the WIRE's word for it (SSE `: warning`, and the
         # non-streaming body's `warnings` array) -- kept, though nothing is
         # wrong here: the request gets exactly what it asked for.
         with _row_if_raised(e, req, meter, streaming):
-            warning = e.notice_if_speculation_skipped(req)
-        if warning:
-            print(f"[Vaayu-Server] {warning}")
+            notices = [n for n in (e.notice_if_speculation_skipped(req),
+                                   notice_if_fields_ignored(req)) if n]
+        for n in notices:
+            print(f"[Vaayu-Server] {n}")
+        # `_sse` takes ONE string (one `: warning` per request, not per notice).
+        warning = " | ".join(notices) or None
 
         if resolve_stream(req, getattr(app.state, "config", None)):
             # The slot is acquired INSIDE _sse, not here: a StreamingResponse's
@@ -1274,7 +1311,7 @@ def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
             session_id=req.session_key,
         ).model_dump(exclude_none=True)
         if warning:
-            body["warnings"] = [warning]
+            body["warnings"] = notices
         return JSONResponse(content=body, headers=_session_header(req),
                             background=_after_response(e))
 

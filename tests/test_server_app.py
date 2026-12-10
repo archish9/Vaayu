@@ -310,9 +310,141 @@ def test_a_speculative_sampling_warning_is_surfaced_on_the_response():
     assert "top_p" in b["warnings"][0]
 
 
-def test_n_greater_than_one_is_a_422_from_validation():
-    r = _client(FakeEngine()).post("/v1/chat/completions", json=dict(BODY, n=4))
-    assert r.status_code == 422
+def _post(**extra):
+    return _client(FakeEngine()).post("/v1/chat/completions", json=dict(BODY, **extra))
+
+
+# -- fields the server accepts but does not read are NAMED, not swallowed ----
+
+_TOOL = {"type": "function", "function": {"name": "f"}}
+
+
+def _ignored(**fields):
+    from vaayu.server.engine import notice_if_fields_ignored
+    from vaayu.server.schemas import ChatCompletionRequest
+    return notice_if_fields_ignored(ChatCompletionRequest(**dict(BODY, **fields)))
+
+
+@pytest.mark.parametrize("fields,name", [
+    ({"tool_choice": "none", "tools": [_TOOL]}, "tool_choice"),
+    ({"kv_cache_mode": "bf16"}, "kv_cache_mode"),
+    ({"drafter_model_path": "/x/y"}, "drafter_model_path")])
+def test_each_ignored_field_is_named(fields, name):
+    assert name in _ignored(**fields)
+
+
+@pytest.mark.parametrize("fields", [
+    {}, {"tool_choice": "none"}, {"tool_choice": "auto", "tools": [_TOOL]},
+    {"seed": 0}, {"seed": 7}, {"user": "u", "session_id": "s"}])
+def test_nothing_is_named_when_nothing_is_ignored(fields):
+    assert _ignored(**fields) is None
+
+
+def test_the_notice_names_fields_not_values_and_points_load_time_ones_to_config():
+    msg = _ignored(kv_cache_mode="secret-mode", drafter_model_path="/secret/path",
+                   seed=12345)
+    assert "secret-mode" not in msg and "/secret/path" not in msg
+    assert "seed" not in msg and "12345" not in msg
+    assert "config.py" in msg
+    assert "config.py" not in _ignored(tool_choice="none", tools=[_TOOL])
+
+
+def test_the_notice_says_each_load_time_field_once_and_agrees_with_their_count():
+    assert _ignored(kv_cache_mode="bf16") == (
+        "this server ignores request field(s): kv_cache_mode, which is a "
+        "server setting, set in config.py and not per request.")
+    assert _ignored(kv_cache_mode="bf16", drafter_model_path="/x") == (
+        "this server ignores request field(s): kv_cache_mode, "
+        "drafter_model_path, which are server settings, set in config.py and "
+        "not per request.")
+    assert _ignored(tool_choice="none", tools=[_TOOL], kv_cache_mode="bf16") == (
+        "this server ignores request field(s): tool_choice, kv_cache_mode. "
+        "Server settings, set in config.py and not per request: kv_cache_mode.")
+
+
+def test_an_ignored_field_is_a_warnings_entry_non_streaming():
+    b = _post(kv_cache_mode="bf16").json()
+    assert len(b["warnings"]) == 1 and "kv_cache_mode" in b["warnings"][0]
+
+
+def test_an_ignored_field_is_one_warning_comment_streaming():
+    r = _post(kv_cache_mode="bf16", stream=True)
+    lines = [l for l in r.text.splitlines() if l.startswith(": warning")]
+    assert len(lines) == 1 and "kv_cache_mode" in lines[0]
+
+
+def test_two_notices_are_a_two_element_array_and_one_stream_line():
+    engine = FakeEngine()
+    engine.warned = "speculative decoding is SKIPPED"
+    c = _client(engine)
+    b = c.post("/v1/chat/completions", json=dict(BODY, kv_cache_mode="bf16")).json()
+    assert len(b["warnings"]) == 2
+    assert "SKIPPED" in b["warnings"][0] and "kv_cache_mode" in b["warnings"][1]
+    r = c.post("/v1/chat/completions",
+               json=dict(BODY, kv_cache_mode="bf16", stream=True))
+    lines = [l for l in r.text.splitlines() if l.startswith(": warning")]
+    assert len(lines) == 1
+    assert "SKIPPED" in lines[0] and "kv_cache_mode" in lines[0]
+
+
+def test_a_defaults_only_request_gets_no_warning():
+    assert "warnings" not in _post().json()
+    assert ": warning" not in _post(stream=True).text
+
+
+def test_n_other_than_one_is_a_400_invalid_request_error():
+    for n in (4, 0, -1):
+        r = _post(n=n)
+        assert r.status_code == 400, n
+        assert r.json()["error"]["type"] == "invalid_request_error"
+        assert "one choice per request" in r.json()["error"]["message"]
+
+
+def test_n_one_or_omitted_is_not_refused():
+    assert _post(n=1).status_code == 200
+    assert _post().status_code == 200
+
+
+@pytest.mark.parametrize("tc", [None, "auto", "none"])
+def test_a_non_constraining_tool_choice_is_not_refused(tc):
+    assert _post(tool_choice=tc).status_code == 200
+
+
+@pytest.mark.parametrize("tc", [
+    "required", {"type": "function", "function": {"name": "f"}},
+    {"type": "allowed_tools"}, {}, 5, True, ["auto"], "AUTO", "other"])
+def test_a_constraining_tool_choice_is_a_400(tc):
+    r = _post(tool_choice=tc)
+    assert r.status_code == 400
+    err = r.json()["error"]
+    assert err["type"] == "invalid_request_error"
+    assert "tool_choice" in err["message"] and '"auto"' in err["message"]
+
+
+def test_the_tool_choice_refusal_does_not_echo_the_value():
+    r = _post(tool_choice="secret-marker-value")
+    assert r.status_code == 400
+    assert "secret-marker-value" not in r.text
+
+
+@pytest.mark.parametrize("seed", [2**64, -2**63 - 1, 10**30])
+def test_an_out_of_range_seed_is_a_400_that_does_not_echo_it(seed):
+    r = _post(seed=seed)
+    assert r.status_code == 400
+    err = r.json()["error"]
+    assert err["type"] == "invalid_request_error"
+    assert "seed" in err["message"] and str(seed) not in r.text
+
+
+@pytest.mark.parametrize("seed", [-2**63, 2**64 - 1, 0])
+def test_the_boundary_seeds_are_accepted(seed):
+    assert _post(seed=seed).status_code == 200
+
+
+def test_a_defaults_only_request_is_not_refused():
+    r = _post(n=1, seed=None, tool_choice=None, temperature=0.0, top_p=1.0,
+              top_k=0, stop=[])
+    assert r.status_code == 200
 
 
 def _sse_events(raw: str):
@@ -1477,3 +1609,4 @@ def test_with_keepalive_off_the_warning_can_only_come_from_the_buffered_window(
     assert r.status_code == 200
     assert meters[-1].row()["max_silence_s"] >= 45.0   # the silence was real
     assert "WARNING" not in capsys.readouterr().out
+
