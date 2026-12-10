@@ -324,6 +324,36 @@ def _warn_stall_dump_batching(config) -> None:
               f"prints its own WARNING when it does not).", flush=True)
 
 
+def _warn_stall_dump_floors(config) -> None:
+    """Say so when the stall watch is on under a floor it cannot arm with.
+
+    `faulthandler` rejects a non-positive timeout, so `StallWatch.arm` refuses
+    once per request (`stallwatch.py`, rate-limited to one line per 5 s) and
+    the boot ships a detector that is silently off. The SHIPPED defaults are
+    pinned positive by a test; an operator's own 0 was caught by nothing.
+
+    A warning, not a refusal, for the same reason as the batching one above:
+    the watch is a diagnostic, and an operator may have meant to disable it.
+    """
+    if config is None or not getattr(config, "stall_dump", False):
+        return
+    bad = [(name, value) for name, value in
+           (("STALL_DUMP_PREFILL_FLOOR_S",
+             getattr(config, "stall_dump_prefill_floor_s", 1.0)),
+            ("STALL_DUMP_DECODE_FLOOR_S",
+             getattr(config, "stall_dump_decode_floor_s", 1.0)))
+           if value <= 0]
+    if not bad:
+        return
+    named = ", ".join(f"{name} = {value}" for name, value in bad)
+    print(f"[Vaayu-Server] WARNING: STALL_DUMP is on but {named} -- not > 0. "
+          f"faulthandler rejects a non-positive timeout, so the stall watch "
+          f"refuses to arm and this boot has NO stall detector: a hung request "
+          f"will leave no traceback in stalls.log. Raise the floor above 0 in "
+          f"vaayu/server/config.py, or set STALL_DUMP = False if you meant to "
+          f"turn the watch off.", flush=True)
+
+
 def _install_signal_cancel(engine):
     """Stop generating the moment SIGINT/SIGTERM arrives. Returns a restore fn.
 
@@ -813,6 +843,7 @@ def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
             # at all -- fall back to the engine's own queue_depth and today's
             # defaults (batching off) rather than crashing on `config.x`.
             _warn_stall_dump_batching(config)
+            _warn_stall_dump_floors(config)
             app.state.scheduler = BatchScheduler(
                 app.state.engine,
                 queue_depth=(config.queue_depth if config is not None

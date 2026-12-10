@@ -57,3 +57,16 @@ def test_readme_says_requests_jsonl_is_not_filtered_either():
     window = text[text.index("What is redacted"):][:1000]
     assert "requests.jsonl" in window
     assert "traceback" in window
+
+
+def test_server_doc_run_directory_table_lists_arrivals_jsonl():
+    """The page that tells a user what they are mailing must name every file a
+    run writes. `documentation/log_reference.md` already documents
+    `arrivals.jsonl`; this table did not, so the two user-facing pages
+    disagreed about the contents of the folder being zipped up.
+
+    A table ROW, not a mention anywhere on the page: a reader checking what is
+    in the directory reads the table.
+    """
+    text = (REPO / "documentation" / "server.md").read_text()
+    assert "| `arrivals.jsonl` |" in text

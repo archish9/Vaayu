@@ -194,8 +194,14 @@ class _ArmTicket:
 
 
 def _warn(msg):
+    # "WARNING" is load-bearing, not decoration: fd 2 is dup2'd into the log
+    # pump, which hands every line to logs.note_if_warning, and that returns
+    # unless the line contains "warning". Without the word, an instrument that
+    # refused to arm reported itself in a form collected_warnings(), env.json
+    # and an operator's `grep -i warning` could not see -- a silently-off
+    # detector that also silently failed to say so.
     try:
-        print(f"stallwatch: {msg}", file=sys.stderr, flush=True)
+        print(f"stallwatch WARNING: {msg}", file=sys.stderr, flush=True)
     except Exception:
         pass
 

@@ -514,3 +514,39 @@ def test_every_route_notes_through_the_ticket_its_arm_bound():
 async def _consume(agen):
     async for _ in agen:
         pass
+
+
+# ── the instrument must be able to report ITSELF ─────────────────────────────
+
+def test_a_stallwatch_failure_reaches_the_repo_warning_channel(tmp_path, capsys):
+    """A silently-off instrument must say so where an operator looks.
+
+    `_warn` writes to fd 2, which `capture_stdio` dup2's into the pump
+    (`logs.py`), and the pump hands every assembled line to
+    `note_if_warning` -- which returns unless the line contains "warning".
+    So before this test, all seven `_note` messages reached the harvester and
+    were DROPPED: an instrument that refused to arm reported it in a form
+    `collected_warnings()`, `env.json` and an operator's `grep -i warning`
+    could not see. That is the exact failure class D3 exists to end.
+
+    Driven through the real refusal and the real harvester, not against the
+    prefix string: a test that asserted the word is in `_warn` would pass on a
+    spelling the harvester still drops.
+    """
+    from vaayu.server import logs
+    from vaayu.server.stallwatch import ProgressEstimate, StallWatch
+
+    w = StallWatch(tmp_path, ProgressEstimate(), 3.0, 10.0, 0.0,
+                   dumper=FakeDumper())
+    w.arm("chatcmpl-selfreport", new_positions=10)   # refused: decode gap is 0
+    w.disarm()
+    err = capsys.readouterr().err
+    assert "not armed for chatcmpl-selfreport" in err, err
+
+    logs._warnings.clear()
+    for line in err.splitlines():
+        logs.note_if_warning(logs.format_line(line))
+    assert [m for m in logs.collected_warnings() if "not armed" in m], (
+        "a refusal to arm must land in collected_warnings() -- env.json's "
+        f"startup warnings and `grep -i warning` are blind to it otherwise; "
+        f"stderr carried {err!r}")
