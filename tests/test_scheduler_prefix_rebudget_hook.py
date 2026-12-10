@@ -187,3 +187,46 @@ def test_a_raise_in_the_rebudget_does_not_cost_the_vram_refund(monkeypatch):
     asyncio.run(sched._run([_job("a", 10, 4)]))
     assert events == ["refund", "rebudget", "generate"]
     assert served == ["a"]
+
+
+def test_a_named_session_served_by_auto_match_protects_that_entry(monkeypatch):
+    """The SHIPPED-DEFAULTS half of the same rule, and the larger one.
+
+    `_select_locked`'s auto-match branch is NOT gated on `session_id is None`
+    (`prefix_cache.py:97`), so with `AUTO_PREFIX_MATCH = True` a request that
+    NAMES a session the pool does not hold is still served from another
+    session's entry. Protecting `session_key` then protects a key the pool never
+    held, and the cut evicts strictly by LRU -- which is the entry this very
+    request was about to reuse. Unlike the unnamed case above, this one needs no
+    opt-out: `REQUIRE_SESSION_ID` is True here and the request carries an id, so
+    it is exactly what `app.py` admits.
+
+    Fails on the END STATE of a real pool: the auto-matchable entry is stored
+    first, so it is LRU and is the first thing an unprotected cut takes.
+    """
+    ids = [7, 8, 9, 10]
+    pool = PrefixCacheStore(budget_bytes=10 ** 9)
+    pool.store("owner", ids, _FakeCache(400))     # stored first, so it is LRU
+    pool.store("junk", [99, 98], _FakeCache(400))
+    assert list(pool._pool) == ["owner", "junk"]
+    assert pool.peek_key("mine", [7, 8, 9, 11]) == "owner"   # the premise
+    events, seen = [], []
+
+    def hook(*, incoming_tokens, protect):
+        seen.append(set(protect))
+        pool.set_budget(500, evict_to=0, protect=protect)
+        return 500
+
+    model = _Model(events, hook)
+    model._prefix_cache = pool
+    sched, served = _setup(monkeypatch, model, events)
+    req = ChatCompletionRequest(model="vaayu", session_id="mine",
+                                messages=[{"role": "user", "content": "hi"}])
+    assert req.session_key == "mine"              # the shipped-defaults shape
+    asyncio.run(sched._run([Job(req=req, session_key="mine",
+                                prompt_ids=[7, 8, 9, 11], cap=4,
+                                cancel=CancelToken())]))
+
+    assert seen == [{"owner"}]                    # not {"mine"}
+    assert set(pool._pool) == {"owner"}           # it survived the cut
+    assert served == ["mine"]
