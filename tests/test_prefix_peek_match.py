@@ -268,3 +268,80 @@ def test_peek_restore_reports_whether_the_entry_itself_is_packed():
     comp._pool["a"].cache = _kv_cache(6)
     assert comp.compress_bits is not None
     assert comp.peek_restore("a", [1, 2, 3, 4, 5, 6])[3] is False
+
+
+# --- peek_key: WHICH entry lookup() would serve ----------------------------
+#
+# `peek_match`'s sibling: the scheduler's cgroup-pressure cut must protect the
+# entry the request is about to reuse, and it cannot derive that key itself --
+# an unnamed turn is pooled under `_auto_session_id(ids)`, and a NAMED turn
+# that misses can still be served from another session's entry, because the
+# auto-match branch of `_select_locked` is not gated on `session_id is None`.
+# That second case is the one reachable on SHIPPED DEFAULTS (REQUIRE_SESSION_ID
+# True, AUTO_PREFIX_MATCH True) and it is what these pin.
+#
+# What they assume about m == 0, stated rather than guessed: a NAMED session
+# already in the pool is servable at ANY match length, m == 0 included (the key
+# is taken before the auto-match branch runs), while the auto-match branch
+# needs m > 0 (`m > best_m`, `best_m = 0`). So the last case below is a key with
+# a zero-length match, and that is a HIT for `lookup` too.
+
+from vaayu.prefix_cache import longest_common_prefix
+
+from tests.test_prefix_cache import _FakeCache as _CopyableCache
+
+
+def _two_pools():
+    """`_FakeCache` from test_prefix_cache, not this file's `FakeCache`: a
+    BORROWED hit copies the matched prefix, so the entry owes `copy_prefix`."""
+    pool = PrefixCacheStore(budget_bytes=10 ** 9)
+    pool.store("a", [1, 2, 3, 4, 5], _CopyableCache(400))
+    pool.store("b", [1, 2, 9, 9, 9, 9], _CopyableCache(400))
+    return pool
+
+
+@pytest.mark.parametrize("sid,ids,expect", [
+    # Named hit, and the named session wins over a LONGER stranger ("b"
+    # matches all 6 here, "a" only 2) -- the rule `peek_match` carries too.
+    ("a", [1, 2, 9, 9, 9, 9], "a"),
+    ("zzz", [1, 2, 3, 9], "a"),                 # NAMED miss, served by auto-match
+    (None, [1, 2, 9, 9, 9, 9, 7], "b"),         # unnamed turn, auto-match
+    ("zzz", [7, 7, 7], None),                   # nothing servable
+    ("a", [7, 7, 7], "a"),                      # named, m == 0: still servable
+], ids=["named", "named-miss-auto", "unnamed-auto", "nothing", "named-m0"])
+def test_peek_key_names_the_entry_lookup_serves(sid, ids, expect):
+    pool = _two_pools()
+    held = {k: list(e.token_ids) for k, e in pool._pool.items()}
+    key = pool.peek_key(sid, ids)
+    assert key == expect
+    # And it cannot disagree with lookup's own choice: same servability, the
+    # same match length off the key it named, and no OTHER entry left the pool.
+    cache, m = pool.lookup(sid, ids)
+    assert (cache is None) == (key is None)
+    if key is not None:
+        assert m == longest_common_prefix(held[key], ids)
+        assert set(held) - set(pool._pool) <= {key}
+
+
+def test_peek_key_changes_nothing():
+    """Non-destructive is part of the claim: no pop, no counters, so a protect
+    peek can never show up in the hit rate as reuse that did not happen."""
+    pool = _two_pools()
+    keys = list(pool._pool)
+    stats = pool.stats()
+    counters = (pool.hits, pool.misses, pool.borrows, pool.declines,
+                pool.matched_tokens, pool.lookup_tokens,
+                pool.recurrent_partial_misses, pool.decompressions,
+                pool._current_bytes)
+    for sid, ids in (("a", [1, 2, 3, 4, 5]), ("zzz", [1, 2, 3, 9]),
+                     (None, [1, 2, 9, 9]), ("zzz", [7, 7])):
+        pool.peek_key(sid, ids)
+    assert list(pool._pool) == keys
+    assert pool.stats() == stats
+    assert (pool.hits, pool.misses, pool.borrows, pool.declines,
+            pool.matched_tokens, pool.lookup_tokens,
+            pool.recurrent_partial_misses, pool.decompressions,
+            pool._current_bytes) == counters
+    # LRU order too: a peek must not promote what it looked at.
+    cache, m = pool.lookup("a", [1, 2, 3, 4, 5])
+    assert cache is not None and m == 5
