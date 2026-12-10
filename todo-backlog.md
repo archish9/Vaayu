@@ -20,6 +20,12 @@ it to `todo.md`.
 
 ---
 
+## Closed investigations, 2026-12-10
+
+- [x] Assessed MFlashKV for Vaayu weight residency. At 32,768 positions the BF16 planner gives 7.75 GiB of MiniMax-M2.7 KV and 10 GiB of Llama-70B KV. In a recorded MiniMax boot all 62 non-expert portions were already pinned. With the 8.56 GiB reserve and 3.50 GiB floor the theoretical extra pin budget is at most 5.06 GiB at fixed settings. Parked prefixes already live on CPU. Exact per-layer SSD offload needs an active-cache implementation, peak-aware admission, and device testing on a compatible target. No MFlashKV resident-weight gain has been measured. Detail in `docs/2026-12-10-mflashkv/vaayu-feasibility.md`.
+
+- [x] Reviewed MFlashKV at `3bcbf26`. The checkout supplies accelerator-driven 4 KiB NVMe transfers. The bundled MiniMax-M4 paper additionally relies on a trained two-layer lookahead selector, a page-aligned model layout, and a shared HBM cache planner. Vaayu's optional session-file persistence has no MFlashKV call site. A host simulation of the actual Ascend queue protocol completed 300 reads in waves of 255 and 45 and exercised partial failure and count rejection. Accelerator operation and Vaayu performance remain unmeasured. Source references and reproducible probe in `docs/2026-12-10-mflashkv/`.
+
 ## ARCHIVE — the 15 closed rows removed from `todo.md` 2026-12-10, VERBATIM
 
 **Why this section exists.** The USER asked for `todo.md` to hold only pending work, so every closed
