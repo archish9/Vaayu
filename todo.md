@@ -653,25 +653,50 @@ not "no rows"; check each pid's `cmd` before calling it a failure.
       (87.9 s here), and heartbeats cannot help it. Hand back to Rudra.
 
 
-## [bug] PEEK-KEY-COUPLED-AND-UNTESTED — two residuals from `feat/host-ram-elastic-prefix-pool`'s fix-wave re-review (2026-12-08). **PARKED with rulings, NOT fixed; neither gates anything.**
+## [bug] PEEK-KEY-COUPLED-AND-UNTESTED — two residuals from `feat/host-ram-elastic-prefix-pool`'s fix-wave re-review (2026-12-08). **Residual 2 CLOSED 2026-12-10 (test-only); residual 1 STILL PARKED with its ruling, so this ROW STAYS OPEN and does NOT move to the backlog archive. Neither gates anything.**
 
-1. **The protect-key peek shares the re-budget's `try`.** `vaayu/server/scheduler.py:532-537` calls
-   `pool.peek_key(...)` inside the same best-effort `try` as `rebudget(...)`, so a raise during pool
+1. **The protect-key peek shares the re-budget's `try`.** `vaayu/server/scheduler.py:549` calls
+   `pool.peek_key(...)` inside the same best-effort `try` as `rebudget(...)` (`:545-558`) — line numbers
+   RE-READ 2026-12-10 at `40df5f3`; the `:532-537` this row carried had drifted — so a raise during pool
    SELECTION would skip that request's whole cgroup-pressure cut, not just its protection — coupling a
-   refinement to the safety mechanism the branch exists for. The sibling `_peek` (`:236-248`) gives the
+   refinement to the safety mechanism the branch exists for. The sibling `_peek` (`def` at `:236`) gives the
    identical `peek_match` call its OWN `try` returning 0, precisely because "a formation heuristic must
    never fail a request". **Ruling: park.** `_select_locked` is pure reads and is the same code `lookup`
    runs on every request anyway, so the probability is low and a skip PRINTS (`[Vaayu-RAM] ... skipped`).
    Re-open if the handed-back run shows a skip line. Fix is three lines: a local `try` around the protect
    loop falling back to `{j.session_key}`.
-2. **`peek_key` has no direct test, and the case reachable on SHIPPED DEFAULTS has none either.**
-   `grep -rn peek_key tests/` is empty; it is covered only indirectly by the unnamed-session scheduler
-   test, which needs `REQUIRE_SESSION_ID=False`. The re-review established that the bug `peek_key` fixes
-   is NOT opt-out-only: `AUTO_PREFIX_MATCH = True` (`config.py:310`) and `_select_locked:97-99` run
-   auto-match for a NAMED session that misses, so at defaults a named session served from another
-   session's entry also had `protect` pointing at a key the pool does not hold. That case is the one with
-   no coverage. **Ruling: park.** The fix is shipped and correct; what is missing is a test for its
-   larger half. Re-open with the named-session-served-by-auto-match test.
+2. **[x] CLOSED 2026-12-10 — COVERED, TEST-ONLY, no production code changed** (detail
+   `docs/2026-12-10-PEEK-KEY-COUPLED-AND-UNTESTED-residual2-RESULTS.md`). `peek_key` had zero test hits
+   (`grep -rn peek_key tests/` exit 1) and the shipped-defaults case had none: `AUTO_PREFIX_MATCH = True`
+   (`config.py:312`; the old `:310` had drifted) and `_select_locked`'s auto-match branch
+   (`prefix_cache.py:97`) is NOT gated on `session_id is None`, so a NAMED session that misses is still
+   served from another session's entry, and the pre-fix `protect` named a key the pool never held — while
+   the only existing coverage was the unnamed/opt-out shape needing `REQUIRE_SESSION_ID=False`. **+7 tests:**
+   6 direct `peek_key` tests in `tests/test_prefix_peek_match.py` (5 parametrized cases — named-wins-over-a-
+   longer-stranger, **named-miss-served-by-auto-match**, unnamed-auto, nothing-servable→None, and named at
+   `m == 0`, each also asserting `peek_key` cannot disagree with `lookup`'s choice — plus non-destructiveness:
+   pool, LRU order, `stats()` and all nine counters untouched), and
+   `test_a_named_session_served_by_auto_match_protects_that_entry` in
+   `tests/test_scheduler_prefix_rebudget_hook.py`, built like the `:101` test on a real pool with the real
+   cut and an end-state assertion, at SHIPPED DEFAULTS (`session_id="mine"`, no `REQUIRE_SESSION_ID`
+   monkeypatching). **HEAD is green, so every test was seen failing against a mutant** run on worktree
+   copies: M1 `protect.add(j.session_key)` (pre-fix) 2 failed, M2 auto-match re-gated on `session_id is None`
+   2 failed, M3 `peek_key` → `session_id` 5 failed, M4 (added) a peek that counts a hit + `move_to_end`
+   1 failed, M5 (added) named branch disabled 2 failed. Reversion check: `[named]`/`[named-m0]`→M5,
+   `[named-miss-auto]`→M2+M3, `[unnamed-auto]`/`[nothing]`→M3, non-destructiveness→M4, scheduler test→M1+M2+M3
+   — no decoration (the `[named]` case WAS decoration as first written and its prompt was changed so a wrong
+   selection breaks it). **Gates, all after the last edit:** suite **4911 passed / 94 skipped / 0 failed
+   (395.96 s)** against the 4904/94/0 floor measured here at `40df5f3`; collect-only **4998 → 5005 (+7 =
+   tests added)**; `config_local.py` md5 `caae6ccf7fd13745458e96b3e3909b79` unchanged. Dense gates NOT run
+   and why: no production file changed, so they would re-measure an unchanged engine for GPU time.
+   **§8:** no knob (coverage is not operator policy); nothing to plumb; the behaviour IS reachable today at
+   defaults — the protect loop runs in `BatchScheduler._run` (`scheduler.py:488`) BEFORE the
+   `len(members) == 1` branch (`:563`), so it covers N=1, the server's only mode — what was unreachable was
+   never the code, only the test; neither banked nor shipped, a test for already-shipped behaviour, no
+   user-facing win claimed. **Observation, recorded not fixed:** M2 showed `peek_match` (`:236-262`)
+   re-implements the selection rules instead of calling `_select_locked`, so the two CAN drift (gating
+   `_select_locked` left `peek_match` still reporting a match); identical on HEAD, so a drift hazard rather
+   than a defect, and out of this row's scope.
 
 ## [x] [bug] BUDGET-GUARD-SHORT-CIRCUITS-ON-EFF — **CLOSED 2026-12-10, FIXED, TEST-ONLY, MERGED to `main` as `--no-ff` `660eaa3`** (branch deleted, NOT pushed; full text in `todo-backlog.md`'s 2026-12-10 archive, detail `docs/2026-12-10-BUDGET-GUARD-SHORT-CIRCUITS-ON-EFF-RESULTS.md`). `_guard_problems`' `if _calls_eff(arg): continue` is GONE: a bare `effective_available_bytes()` call is now classified as a `basis` source in the same `sources`/`kinds` machinery as the pool add-back (new `SANCTIONED_ORIGINS` + `_is_origin_call`, a ZERO-ARGUMENT call — which is why the two live `int(available_bytes)` sites are untouched), so the basis must be the argument's only sanctioned ORIGIN rather than merely present, and the Add shape check reads each term's kind through `_kind()` so `basis + pool` stays the only accepted Add. **All three of the row's probes reproduced first on the unfixed guard** — probe 1 (`+ psutil…available`) was already caught, probes 2 (`+ _host_free()`) and 3 (`* 3 + mystery`) returned `[]`; both are now rejected by name. **+4 tests** (3 negatives — the third is `basis + _host_free()`, the same hole in the basis-NAME form — plus one false-positive bar, `test_the_guard_accepts_a_bare_basis_call`), **all 3 negatives OBSERVED failing before the fix** (`3 failed, 17 passed`), and one mutant per fix edit fails at least one new test (A short-circuit restored → 2; B origin check neutered → 2; C Name-only shape → the positive), so none is decoration. **FALSE-POSITIVE BAR PASSED:** the fixed guard over real `vaayu_base.py` gives `problems == []`, `checked` ≥ 1 on all six helpers, and still ACCEPTS the elastic pool's `basis + pool_cur` (`53e721a`, line 6661) — no production call site is flagged, no production code was changed, and the fix was not loosened. Suite **4904 passed / 94 skipped / 0 failed (391.96 s)** against the 4900/94 floor, collect-only **4994 → 4998 (+4 = tests added)**, `config_local.py` md5 unchanged. Dense gates NOT run and WHY: no production file changed, so they would re-measure an unchanged engine for GPU time. **§8: no knob** (a meta-test's strictness is not operator policy), **nothing to plumb**, **reachability N/A** — ships no user-visible behaviour and gates nothing today, every live call site was already clean; its value is protective, because the elastic prefix pool leans on this guard harder than before. **Neither banked nor shipped: a test hardening, no user-facing win claimed.**
 
