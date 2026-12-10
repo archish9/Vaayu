@@ -22,6 +22,21 @@ it to `todo.md`.
 
 ## ARCHIVE — rows closed 2026-12-10 (moved from `todo.md`)
 
+## [x] [bug] BUDGET-GUARD-SHORT-CIRCUITS-ON-EFF — `tests/test_budget_sites_cgroup_aware.py`'s AST guard stops examining a sizing-helper argument the moment it finds ONE `effective_available_bytes()` call anywhere inside it, so any other term beside it is never checked. **PRE-EXISTING, found 2026-12-08 by the `feat/host-ram-elastic-prefix-pool` final whole-branch review; filed, NOT fixed. It gates nothing today** — every live call site is clean (`test_vaayu_base_budget_reads_go_through_effective_available` passes) — but this branch leans on that guard harder than before, because the pool add-back deliberately widened it to accept `basis + pool_cur`.
+
+**Mechanism, read off the code 2026-12-08:** `_guard_problems` runs `if _calls_eff(arg): continue`, and `_calls_eff` is `_calls(node, "effective_available_bytes")`, i.e. "contains such a call ANYWHERE in the subtree" — not "is such a call". So the per-name origin analysis below it, and the `basis + pool` Add shape check, are both skipped for the whole argument.
+
+**MEASURED, not assumed** (the reviewer's stated example is actually CAUGHT, so the row says what is really wrong). Run against `_guard_problems`:
+- `compute_prefix_cache_budget(effective_available_bytes() + psutil.virtual_memory().available)` → **caught** (`reads .available directly`). The raw-`.available` check runs BEFORE the `_calls_eff` short-circuit, so this exact shape is not the hole.
+- `compute_prefix_cache_budget(effective_available_bytes() + _host_free())` → **`[]`, passes unexamined.**
+- `compute_prefix_cache_budget(effective_available_bytes() * 3 + mystery)` → **`[]`, passes unexamined.**
+
+So the hole is: anything that is not an `.available` ATTRIBUTE read — another helper call, a bare name, a scaling of the basis — rides in free beside a basis call. The guard's own negative tests (`test_the_guard_still_rejects`) never cover this because every one of their expressions omits the basis call or uses `.available`.
+
+**Fix when picked up:** make the short-circuit require the basis to be the argument's only sanctioned ORIGIN rather than merely present — e.g. treat a bare `effective_available_bytes()` call as a `basis` source in the same `sources`/`kinds` machinery the pool add-back already uses, so `basis + pool` is the only Add accepted and a third term is rejected. Add negative cases for the two shapes above. Test-only change; no production code.
+
+**CLOSED 2026-12-10, FIXED test-only** — the fix shipped is the one this row proposed: the short-circuit now classifies a bare basis call as a `basis` source instead of skipping the argument. Verdict and numbers in `todo.md`'s closed row; detail in `docs/2026-12-10-BUDGET-GUARD-SHORT-CIRCUITS-ON-EFF-RESULTS.md`.
+
 ## [x] [bug] FIELDS-ACCEPTED-UNREAD — the server DECLARES four request fields it never reads — and a fifth, `n`, that it DID already refuse, with the wrong status code and no refusal row. **The row's own opening count was WRONG and is corrected below: FOUR, not five.** **Promoted 2026-12-09 out of the closed `DOCS-README-REWRITE` row's leftover bullet: it is a serving defect, not a docs task. USER DECISION TAKEN BEFORE ANY CODE.** This is a CLAUDE.md §8 failure already shipped — fields plumbed into the schema, reachable by every client, inert on the serving path.
 
 **THE FACTS, as they stand after the mid-build correction below.** `ChatCompletionRequest` declares the fields; **FOUR** of them are declaration-only — read NOWHERE, in `schemas.py` or on the serving path (re-checked at `1ad871d`: `seed`, `tool_choice`, `kv_cache_mode` and `drafter_model_path` appear in `schemas.py` only at their declarations, lines 111/120/130/131, and that file's only validators are `_flatten_content`, `_normalise_stop` and `_only_one_choice`). The fifth, `n`, was ALREADY refused — see its bullet:
