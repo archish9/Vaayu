@@ -543,7 +543,7 @@ compaction block. **Vaayu raised `MAX_SEQ_LEN` 16,384 → 32,768 against a VRAM 
       caching allocator does not give the VRAM back between requests.**
       **HANDOFF: amended before the code landed (§7.5), then REPLACED by a standalone document at the user's
       request** — `agent/RudraAnvil/HANDOFF-VAAYU-STABLE-ADVERT-SHIPPED-2026-12-19.md` (Rudra repo root,
-      UNTRACKED, the user commits and shares it), and
+      **COMMITTED there 2026-12-19 as `6f7e610` on their `main`, not pushed**; the user shares it), and
       `HANDOFF-VAAYU-WINDOW-CONTRACT-2026-12-19.md` was reverted to its committed state so there is one file
       per topic. The new document carries the measurement, the field shapes, the two corrections, and ONE ask:
       **Rudra should DELETE `COLD_FIRST_REQUEST_TOKENS = 27800`** (`src/rudra/context/budget.py:176`) once
