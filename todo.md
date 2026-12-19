@@ -424,7 +424,7 @@ compaction block. **Vaayu raised `MAX_SEQ_LEN` 16,384 → 32,768 against a VRAM 
       against the observed run-starts the trigger is 21,069-24,102 vs the 13,926 baseline, i.e. **+51 % to
       +73 %**, so the raise largely DID reach Rudra; and the "42 % spread" spanned a load-time estimate and an
       idle reading, where the real observed run-start spread is 24,787 -> 28,355 = **14 %**.
-- [~] **V-D, approach D — BUILT 2026-12-19 on branch `feat/v-d-stable-chain-advert` (`f1695d2`), ON-DEVICE ACCEPTANCE PENDING.** Design:
+- [x] **V-D, approach D — BUILT AND ACCEPTED ON DEVICE 2026-12-19, branch `feat/v-d-stable-chain-advert` (`f1695d2` + ledger `a3a143c`), NOT merged, NOT pushed.** Design:
       `docs/superpowers/specs/2026-12-19-V-D-stable-chain-advert-design.md` (self-contained; the C design
       `2026-12-19-V-D-advert-stability-design.md` carries a SUPERSEDED banner).
       **The defect, restated correctly:** `safe_prefix_chain.tokens` is
@@ -540,10 +540,17 @@ compaction block. **Vaayu raised `MAX_SEQ_LEN` 16,384 → 32,768 against a VRAM 
       `1fe050b`, so today `min(advert, 27800)` would hold its trigger at 27,800 while 32,607 is measured to
       serve; dropping the literal gives window 32,768 / trigger 27,853. **The amendment is UNCOMMITTED in
       the Rudra repo — the user commits it there.**
-      **STILL OPEN: the on-device acceptance.** §8's first bar — `tokens` byte-identical across two GETs
-      separated by a request that moves `pool_budget_bytes` — is proved offline by the new test but NOT yet
-      on the wire, because the running server (PID 1232344) loaded before this commit. It needs one restart
-      plus GET / request / GET, ~1 min past the load. Until then the change is BUILT, not shipped.
+      **ON-DEVICE ACCEPTANCE PASSED 2026-12-19** (PID 1290822 on the branch; artifacts
+      `docs/2026-12-19-V-D-acceptance/`). §8 bar 1: `/v1/models` and `/health` agreed at both readings and
+      `tokens` was **32,768** before and after a request that moved `pool_budget_bytes`
+      (13,085,736,960 -> 13,086,056,448). That move was 0.002 %, so a pressure arm followed — three
+      28,413-token requests took the budget **13.086 -> 11.948 GB (-8.7 %)** and `tokens_per_session`
+      **28,369 -> 25,902 (-8.7 %)** while `tokens` stayed **32,768** at every one of the four readings.
+      Bar 2: the **32,607-token cold first request served AGAIN on the shipped code** — HTTP 200,
+      `cached_tokens 0`, wall 181.04 s against 180.86 s on the probe boot, i.e. a SECOND independent cold
+      cell, not a re-reading of the first. Bar 5: `grep -rn "27800\|27,800" vaayu/ --include=*.py` empty.
+      Note for the record: this boot's own `tokens_per_session` of 28,369 sits inside the 24,787-28,355 band
+      Rudra's real runs latched — the band approach C would have LOWERED.
       **A new `[bug]` row came out of step 1:** `TOP-OF-WINDOW-SLACK-UNDER-A-TOLERATED-TENANT` (54 MiB of
       slack at the peak against a 256 MiB tolerated foreign GPU tenant). Pre-existing, gates nothing,
       documented rather than fixed.
