@@ -244,40 +244,62 @@ width-2 reserve can be tighter.
 
 ## Safe pooled-chain length (`/v1/models`, `/health`)
 
-`max_seq_len` is what will be **served**. `safe_prefix_chain` is what can be served
-**repeatedly, with `PREFIX_SESSIONS` sessions pooled**. **Not a knob — an OUTPUT
-field**, derived per GET so it cannot go stale: `/v1/models` →
-`data[0].safe_prefix_chain.tokens`, `/health` → `safe_prefix_chain.tokens`.
+**Not a knob — an OUTPUT field**, recomputed per GET so nothing in it is stale.
+`/v1/models` → `data[0].safe_prefix_chain`, `/health` → `safe_prefix_chain`. It carries
+two facts that behave differently:
+
+- **`tokens` — the capability, BOOT-STABLE, latchable.** It is `max_seq_len`: the VRAM
+  plan derived that window as the largest context this box can serve and reserves a
+  full-length prefill's peak for it, so it is also the cold-first-request limit. MEASURED
+  2026-12-19 (MiniMax-M2.7 EXL3, `MAX_SEQ_LEN=32768`): a 32,607-token **cold first**
+  request served, ttft 176.68 s, and re-served from the pool in 2.66 s — with **54 MiB**
+  of VRAM free at the peak, holding the card alone, so a foreign GPU tenant (see
+  `EXCLUSIVE_GPU_MIN_MIB`) can take the top of the window over the edge.
+- **`pooled_concurrency` — LIVE, must not be latched.** `tokens_per_session` = `(pool
+  budget / PREFIX_SESSIONS - fixed bytes per entry) / packed bytes per token`, the chain
+  length at which all sessions keep reuse at once; `chains_at_full_length` = how many
+  `tokens`-long chains the live budget holds (`0` is a real answer); `state` is
+  `derived` or one of `prefix_cache_disabled` / `prefix_pool_below_one_session` /
+  `pooled_kv_cost_unknown` / `underived`, where both token figures are `null`. The
+  budget is re-sized against live memory on **every request**, so these move within a
+  run.
 
 Illustrative sample (invented budget; not a measurement for any model):
 
 ```json
-{"tokens": 6071, "binding_constraint": "prefix_pool_capacity",
+{"tokens": 8192, "binding_constraint": "max_seq_len",
  "derived_from": {"max_seq_len": 8192, "prefix_sessions": 3,
                   "pool_budget_bytes": 2800000000, "pooled_kv_bytes_per_token": 253952.0,
                   "compress_bits": 9, "packing_ratio": 0.6053, "ratio_source": "measured",
-                  "fixed_bytes_per_entry": null}}
+                  "fixed_bytes_per_entry": null},
+ "pooled_concurrency": {"chains_at_full_length": 1, "prefix_sessions": 3,
+                        "tokens_per_session": 6071, "state": "derived"}}
 ```
 
-**The unit is the length of ONE pooled chain,
-not a window**: the client compacts when its chain reaches `tokens` (the advertised number is the chain cap, not a window to multiply). `tokens` = `(pool budget
-(free RAM at load - host reserve) / PREFIX_SESSIONS - fixed bytes per entry) / packed
-bytes per token`, capped at `max_seq_len`; the packed bytes per token start analytic and switch to the pool's
-measured value once an entry exists, **only on a compressed pool** (`ratio_source`:
-`analytic` / `measured`, or `analytic_unpacked` when the packing ratio could not be
-computed and 1.0, the uncompressed worst case, is used). The budget follows free RAM,
-so it moves per boot: read the field, do not copy a number.
+**The unit is the length of ONE pooled chain, not a window**: the client compacts when
+its chain reaches `tokens`, and does not multiply it by a fraction. **The two limits
+cost different things:** above `tokens` the request is refused (HTTP 400, same number as
+`max_seq_len`); above what the pool can hold nothing is refused and no chain is
+shortened — the pool keeps at least one entry at any budget — a displaced session simply
+loses its cross-turn reuse and pays a full prefill. The packed bytes per token start
+analytic and switch to the pool's measured value once an entry exists, **only on a
+compressed pool** (`ratio_source`: `analytic` / `measured`, or `analytic_unpacked` when
+the packing ratio could not be computed and 1.0, the uncompressed worst case, is used).
+
+Until 2026-12-19 `tokens` published the per-session pool figure, which moved 27,127 →
+19,990 inside one boot as the elastic pool re-budgeted — a concurrency number under a
+capability label. Clients that latch it (they do, once at run start) now latch the
+right thing.
 
 `fixed_bytes_per_entry` is what a pooled entry costs *beyond* its per-token KV — on a
 hybrid model, the conv/recurrent state its cache carries, which does not grow with
 context and which `pooled_kv_bytes_per_token` leaves out. The pool charged it, so the
 pool reports it. `0` on an ordinary cache (measured: a compacted entry is its KV to the
 byte); `null` when the pool is empty on a model that does carry one — the single case
-where `tokens` sits above what the pool can hold — and it settles on the next GET once
+where `tokens_per_session` sits above what the pool can hold — and it settles on the next GET once
 a turn is stored. `null` and uncharged on a compressed pool: the measured bytes/token
 folds it in already, and compression is dropped on every cache that carries one.
-Measured on Qwen3.6-35B-A3B-EXL3: **33,423,360 B = 1,632 tokens of its KV, per entry**. **Nothing is refused above it**; it is advice, and `max_seq_len` is
-unchanged. No knob: derived, like `max_seq_len`'s own advertisement.
+Measured on Qwen3.6-35B-A3B-EXL3: **33,423,360 B = 1,632 tokens of its KV, per entry**. No knob: derived, like `max_seq_len`'s own advertisement.
 
 `binding_constraint`: `prefix_pool_capacity` (the pool is the limit; `tokens` is the
 derived bound), `max_seq_len` (the window is the limit), `prefix_cache_disabled`

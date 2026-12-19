@@ -85,8 +85,10 @@ Set `1` only if you run one session at a time with contexts of a few thousand to
 recorded gain about 6 %. With two sessions at 7.4k tokens it was 9 % **slower**.
 
 The longest chain the pool can hold at your setting is advertised live as
-`safe_prefix_chain.tokens` on `/health` and `/v1/models` — see
-[the server reference](server.md#safe_prefix_chain-how-long-a-context-can-be-re-served).
+`safe_prefix_chain.pooled_concurrency.tokens_per_session` on `/health` and `/v1/models`
+— with `chains_at_full_length` beside it, how many full-length chains fit right now.
+Both move with free memory; `safe_prefix_chain.tokens` (the servable window) does not.
+See [the server reference](server.md#safe_prefix_chain-how-long-a-context-can-be-re-served).
 
 ## 3c. `max_seq_len`
 

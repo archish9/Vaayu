@@ -68,50 +68,83 @@ full prompt again on their next turn; raise the cap or lower `MAX_SEQ_LEN`).
 ### `safe_prefix_chain`: how long a context can be re-served
 
 Both `GET /health` (`safe_prefix_chain.tokens`) and `GET /v1/models`
-(`data[0].safe_prefix_chain.tokens`) carry it. It answers a different question from
-`max_seq_len`: `max_seq_len` is what will be **served**, while
-`safe_prefix_chain.tokens` is how long a context can be **served repeatedly, with
-`PREFIX_SESSIONS` sessions pooled** at once. **Its unit is one pooled chain of tokens,
-not a window** — compact when your chain reaches it; do not multiply it by a fraction.
-Nothing is refused above it. It is advice; `max_seq_len` is unchanged.
+(`data[0].safe_prefix_chain.tokens`) carry it. It publishes **two different facts**, and
+they behave differently:
+
+- **`tokens` — the capability, and it is BOOT-STABLE.** How long a context this server
+  can serve, cold and then repeatedly. No per-request quantity enters it, so **a client
+  may read it once at startup and hold it for the whole run.**
+- **`pooled_concurrency` — live, and it must NOT be latched.** How many such chains the
+  prefix pool can hold *right now*. It moves with host-RAM pressure and refreshes only
+  when a request runs.
 
 ```json
 "safe_prefix_chain": {
-  "tokens": 6071,
-  "binding_constraint": "prefix_pool_capacity",
+  "tokens": 8192,
+  "binding_constraint": "max_seq_len",
   "derived_from": {"max_seq_len": 8192, "prefix_sessions": 3,
                    "pool_budget_bytes": 2800000000,
                    "pooled_kv_bytes_per_token": 253952.0,
                    "compress_bits": 9, "packing_ratio": 0.6053,
-                   "ratio_source": "measured", "fixed_bytes_per_entry": null}
+                   "ratio_source": "measured", "fixed_bytes_per_entry": null},
+  "pooled_concurrency": {"chains_at_full_length": 1, "prefix_sessions": 3,
+                         "tokens_per_session": 6071, "state": "derived"}
 }
 ```
 
 **Those figures are illustrative — the budget is invented and the per-token cost and
 ratio are not a result for your model.**
 
-`tokens` is `(pool budget / PREFIX_SESSIONS - fixed bytes per entry) / packed bytes
-per token`, capped at `max_seq_len`, where the pool budget is *the memory available to the pool
-right now — live free memory plus what the pool itself already holds — minus the host
-reserve*.
-**That budget is re-sized against live free memory on every request Vaayu serves, so
-the number moves within a run as well as from boot to boot** — it falls when the box
-(or the memory cap Vaayu runs under) has less room to give, and rises again when the
-room comes back. Read the field each time; never copy a figure out of a document, and
-do not cache it across turns. The packed bytes per token start from an
+**`tokens` is `max_seq_len`: the window Vaayu derived is also its cold-first-request
+limit.** The VRAM plan reserves the peak of a full-length prefill and refuses at load
+any `MAX_SEQ_LEN` above what that reserve covers, so a cold first request at the
+advertised length is *planned for*, not hoped for. Verified on device (MiniMax-M2.7
+EXL3, `MAX_SEQ_LEN=32768`, 2026-12-19): a **32,607-token cold first request served** —
+HTTP 200, 176.68 s to first token — and the same prompt was re-served from the pool in
+**2.66 s**. Two conditions on that: it held the GPU alone (**54 MiB** of VRAM were free
+at the peak, so a foreign process on the card can take it over the edge — see
+`EXCLUSIVE_GPU_MIN_MIB`), and a long cold request is **slow, not fast**.
+
+**Its unit is one pooled chain of tokens, not a window** — compact when your chain
+reaches it; do not multiply it by a fraction. Above it the request is refused with an
+HTTP 400 (`max_seq_len` is the same number).
+
+**`pooled_concurrency` is the pool's side of it, and a different limit entirely.**
+`tokens_per_session` is `(pool budget / PREFIX_SESSIONS - fixed bytes per entry) /
+packed bytes per token` — the chain length at which all `PREFIX_SESSIONS` sessions keep
+their reuse at once — and `chains_at_full_length` is how many `tokens`-long chains the
+live budget holds (`0` is a real answer). The pool budget is *the memory available to
+the pool right now — live free memory plus what the pool itself already holds — minus
+the host reserve*. **That budget is re-sized against live free memory on every request
+Vaayu serves, so these figures move within a run as well as from boot to boot** — they
+fall when the box (or the memory cap Vaayu runs under) has less room to give, and rise
+again when the room comes back.
+
+**Exceeding the two limits costs different things.** Exceeding `tokens` is an HTTP 400.
+Exceeding what the pool can hold is **not** refused and does not shorten anything: the
+pool never truncates a chain and keeps at least one entry at any budget, so the cost is
+that a displaced session loses its cross-turn reuse and pays a full prefill again. So
+read `pooled_concurrency` to predict *reuse*, and `tokens` to size *requests*.
+
+`state` says whether the pool figures could be derived at all: `derived`, or
+`prefix_cache_disabled`, `prefix_pool_below_one_session`, `pooled_kv_cost_unknown`,
+`underived` — in which cases both of its token figures are `null`. `tokens` is
+unaffected; a server with the prefix cache off still serves its full window.
+
+The packed bytes per token start from an
 analytic estimate and switch to the pool's measured value once an entry exists, but
 only on a compressed pool (`compress_bits` set); `ratio_source` then reads `analytic`
 or `measured`. If the packing ratio cannot be computed at all it falls back to 1.0, the
-uncompressed worst case, and `ratio_source` reads `analytic_unpacked`. It is recomputed
-on every GET, so it cannot go stale.
+uncompressed worst case, and `ratio_source` reads `analytic_unpacked`. The whole object
+is recomputed on every GET, so nothing in it is stale.
 
 `fixed_bytes_per_entry` is what a pooled entry costs *on top of* its per-token KV. On a
 hybrid model (linear-attention layers) that is the conv/recurrent state the cache
 carries, which does not grow with context and which the per-token figure leaves out;
 the pool is what charged it, so the pool is what reports it. It is `0` on an ordinary
 cache — measured, a compacted entry is its KV to the byte — and `null` when the pool is
-still empty on a model that *does* carry such a term, i.e. the one case where `tokens`
-is above what the pool can hold. It settles on the next GET after the first turn is
+still empty on a model that *does* carry such a term, i.e. the one case where
+`pooled_concurrency.tokens_per_session` is above what the pool can hold. It settles on the next GET after the first turn is
 stored. On a compressed pool it is `null` and nothing is charged: the measured
 bytes/token already folds it in, and compression is dropped on every cache that carries
 one. **Measured on Qwen3.6-35B-A3B-EXL3: 33,423,360 bytes, i.e. 1,632 tokens of that
@@ -380,10 +413,11 @@ Read `max_seq_len` from `/v1/models` and budget against it. It depends on your m
 free memory. On a small value, keep tool schemas short and read files in pieces.
 
 For a context you will re-send turn after turn, budget against
-`data[0].safe_prefix_chain.tokens` instead — the length that can be served repeatedly
-with the prefix pool shared across sessions, which can be below `max_seq_len` (§2).
-Re-read it as you go rather than once at startup: it tracks live free memory, so it can
-fall during a run and rise again (§2).
+`data[0].safe_prefix_chain.tokens` — the length that can be served cold and then
+repeatedly. It is **boot-stable**, so reading it once at startup is correct (§2). What
+you must NOT latch is `safe_prefix_chain.pooled_concurrency`: that tracks live free
+memory, falls during a run and rises again, and tells you how much cross-turn **reuse**
+to expect — not how long a request may be (§2).
 
 ### 6.5 MCP
 
