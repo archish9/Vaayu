@@ -644,15 +644,42 @@ def batching_hint_payload(model, scheduler) -> dict:
 
 
 def safe_prefix_chain_payload(model, max_seq_len: int) -> dict:
-    """The longest pooled chain (tokens) the prefix pool can hold across
-    `prefix_sessions` concurrent sessions, capped at the hard `max_seq_len`.
+    """TWO facts, published separately (V-D): the chain length this model can
+    serve, and how many such chains the live pool budget holds.
+
+    `tokens` is the CAPABILITY and is BOOT-STABLE -- `max_seq_len`, which
+    `plan_vram` already derived as the largest context this box can serve (it
+    reserves `predict_peak_vram(shape, max_seq_len)` and refuses a request for
+    more than `S_max`), so it is the cold-first-request limit, not an estimate
+    of one. No per-request quantity enters it, so a client may latch it once at
+    run start and be right for the whole run. `binding_constraint` says which
+    term bound it.
+
+    Until 2026-12-19 `tokens` published
+    `budget // sessions // bytes_per_token` instead -- a CONCURRENCY figure
+    ("the length at which all `prefix_sessions` chains fit at once") under a
+    capability label. The pool never truncates and never refuses a chain:
+    `store()` inserts at the REAL size with no budget check, `_evict_to_locked`
+    evicts whole ENTRIES, and `set_budget` keeps one entry at any budget, 0
+    included. So the budget decides HOW MANY sessions keep their reuse, never
+    how long a chain may be -- and since `53e721a` re-sizes that budget every
+    request, the old `tokens` moved 27,127 -> 19,990 inside one boot while the
+    capability never changed. MEASURED 2026-12-19 on MiniMax-M2.7 at a pool
+    advertising 27,127: a 32,607-token COLD first request served (HTTP 200, ttft
+    176.68 s, 54 MiB of VRAM free at the peak) and the same prompt re-served
+    from the pool in 2.66 s -- both halves of "served repeatedly", at the window.
+    See docs/2026-12-19-V-D-step1-cold-limit-RESULTS.md.
+
+    `pooled_concurrency` carries the old number as what it is, and is LIVE: it
+    moves with host-RAM pressure and must NOT be latched. `state` is one of
+    derived, prefix_pool_below_one_session, prefix_cache_disabled,
+    pooled_kv_cost_unknown (the cost lookup failed), underived (anything else
+    unreadable); outside `derived` its two token figures are None, because there
+    is no derived number. Its key set never varies, like `derived_from`'s --
+    /health is the support artifact users mail in.
 
     A CHAIN length, not a window: the client applies its own trigger fraction.
     Every figure is derived from the model/store, nothing is a model literal.
-    `binding_constraint` is one of: prefix_pool_capacity, max_seq_len,
-    prefix_pool_below_one_session, prefix_cache_disabled, pooled_kv_cost_unknown
-    (the cost lookup failed), underived (anything else unreadable). In the last
-    four `tokens` is the window because there is no derived number.
     `derived_from` always carries the same keys, None where unknown.
 
     The store's MEASURED bytes/token is trusted only on a compressed pool:
@@ -671,18 +698,23 @@ def safe_prefix_chain_payload(model, max_seq_len: int) -> dict:
          "pooled_kv_bytes_per_token": None, "compress_bits": None,
          "packing_ratio": None, "ratio_source": None,
          "fixed_bytes_per_entry": None}
+    conc = {"chains_at_full_length": None, "prefix_sessions": None,
+            "tokens_per_session": None, "state": None}
 
-    def _out(tokens, why):
-        return {"tokens": int(tokens), "binding_constraint": why,
-                "derived_from": dict(d)}
+    def _out(state, *, tokens_per_session=None, chains=None):
+        conc["state"] = state
+        conc["tokens_per_session"] = tokens_per_session
+        conc["chains_at_full_length"] = chains
+        return {"tokens": window, "binding_constraint": "max_seq_len",
+                "derived_from": dict(d), "pooled_concurrency": dict(conc)}
 
     try:
         pc = getattr(model, "_prefix_cache", None)
         sessions = int(getattr(model, "prefix_sessions", 0) or 0)
         if pc is None:
-            return _out(window, "prefix_cache_disabled")
+            return _out("prefix_cache_disabled")
         if sessions <= 0:
-            return _out(window, "underived")
+            return _out("underived")
         bits = pc.compress_bits
         d["prefix_sessions"] = sessions
         d["compress_bits"] = bits
@@ -691,9 +723,9 @@ def safe_prefix_chain_payload(model, max_seq_len: int) -> dict:
         try:
             per_token_full = float(model.pooled_kv_bytes_per_token())
         except Exception:
-            return _out(window, "pooled_kv_cost_unknown")
+            return _out("pooled_kv_cost_unknown")
         if not per_token_full > 0:
-            return _out(window, "pooled_kv_cost_unknown")
+            return _out("pooled_kv_cost_unknown")
         d["pooled_kv_bytes_per_token"] = per_token_full
         ratio, source = 1.0, "analytic"
         if bits is not None:
@@ -743,14 +775,18 @@ def safe_prefix_chain_payload(model, max_seq_len: int) -> dict:
                                              False):
                 fixed = 0
         d["fixed_bytes_per_entry"] = fixed
+        conc["prefix_sessions"] = sessions
         pool_tokens = int((budget // sessions - int(fixed or 0)) // per_token)
         if pool_tokens < 1:
-            return _out(window, "prefix_pool_below_one_session")
-        if pool_tokens < window:
-            return _out(pool_tokens, "prefix_pool_capacity")
-        return _out(window, "max_seq_len")
+            return _out("prefix_pool_below_one_session")
+        # How many chains of the ADVERTISED length the live budget holds. 0 is a
+        # real answer and the pressure signal users mail in: the pool still keeps
+        # one entry (set_budget's floor), it just cannot hold a full-length one.
+        chain_bytes = window * per_token + int(fixed or 0)
+        chains = int(budget // chain_bytes) if chain_bytes > 0 else None
+        return _out("derived", tokens_per_session=pool_tokens, chains=chains)
     except Exception:
-        return _out(window, "underived")
+        return _out("underived")
 
 
 def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:

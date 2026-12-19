@@ -34,12 +34,14 @@ class FakeModel:
         return self._per_token
 
 
-def test_pool_capacity_binds():
-    """budget // sessions // per-token lands below the window -> that is the answer."""
+def test_pool_capacity_binds_the_concurrency_figure():
+    """budget // sessions // per-token -> the CONCURRENCY figure (V-D: it was
+    `tokens` until 2026-12-19, and `tokens` is the capability now)."""
     p = safe_prefix_chain_payload(FakeModel(budget=60_000_000, sessions=3,
                                             per_token=1000, compress_bits=None), 32768)
-    assert p["tokens"] == 20_000
-    assert p["binding_constraint"] == "prefix_pool_capacity"
+    assert p["pooled_concurrency"]["tokens_per_session"] == 20_000
+    assert p["tokens"] == 32768
+    assert p["pooled_concurrency"]["state"] == "derived"
     assert p["derived_from"]["packing_ratio"] == 1.0
     assert p["derived_from"]["ratio_source"] == "analytic"
 
@@ -48,6 +50,7 @@ def test_window_binds_when_the_pool_is_roomy():
     p = safe_prefix_chain_payload(FakeModel(budget=10 ** 12, sessions=3,
                                             per_token=1000, compress_bits=None), 32768)
     assert p["tokens"] == 32768 and p["binding_constraint"] == "max_seq_len"
+    assert p["pooled_concurrency"]["state"] == "derived"
 
 
 def test_compression_widens_the_chain_only_when_the_store_applied_it():
@@ -56,7 +59,8 @@ def test_compression_widens_the_chain_only_when_the_store_applied_it():
                                               per_token=1000, compress_bits=None), 32768)
     on = safe_prefix_chain_payload(FakeModel(budget=60_000_000, sessions=3,
                                              per_token=1000, compress_bits=9), 32768)
-    assert on["tokens"] > off["tokens"]
+    assert (on["pooled_concurrency"]["tokens_per_session"]
+            > off["pooled_concurrency"]["tokens_per_session"])
     assert on["derived_from"]["compress_bits"] == 9
     assert 0.0 < on["derived_from"]["packing_ratio"] < 1.0
 
@@ -67,12 +71,13 @@ def test_unbudgeted_pool_advertises_the_window_not_zero():
         p = safe_prefix_chain_payload(FakeModel(budget=budget, sessions=3,
                                                 per_token=1000, compress_bits=None), 32768)
         assert p["tokens"] == 32768
-        assert p["binding_constraint"] == "prefix_pool_below_one_session"
+        assert p["pooled_concurrency"]["state"] == "prefix_pool_below_one_session"
 
 
 def test_prefix_cache_off_advertises_the_window():
     p = safe_prefix_chain_payload(FakeModel(pc=None), 32768)
-    assert p["tokens"] == 32768 and p["binding_constraint"] == "prefix_cache_disabled"
+    assert p["tokens"] == 32768
+    assert p["pooled_concurrency"]["state"] == "prefix_cache_disabled"
 
 
 def test_measured_overrides_analytic_and_says_so():
@@ -81,7 +86,7 @@ def test_measured_overrides_analytic_and_says_so():
     m = FakeModel(budget=30_000_000, sessions=3, per_token=1000, compress_bits=9,
                   measured=500.0)
     p = safe_prefix_chain_payload(m, 32768)
-    assert p["tokens"] == 20_000                      # 30e6 // 3 // 500
+    assert p["pooled_concurrency"]["tokens_per_session"] == 20_000   # 30e6 // 3 // 500
     assert p["derived_from"]["ratio_source"] == "measured"
     assert p["derived_from"]["packing_ratio"] == pytest.approx(0.5)
 
@@ -99,7 +104,7 @@ def test_uncompressed_pool_uses_the_exact_analytic_cost():
     m = FakeModel(budget=60_000_000, sessions=3, per_token=1000, compress_bits=None,
                   measured=1980.0)
     p = safe_prefix_chain_payload(m, 32768)
-    assert p["tokens"] == 20_000                      # 60e6 // 3 // 1000, not //1980
+    assert p["pooled_concurrency"]["tokens_per_session"] == 20_000   # not // 1980
     assert p["derived_from"]["ratio_source"] == "analytic"
     assert p["derived_from"]["packing_ratio"] == 1.0
 
@@ -109,7 +114,7 @@ def test_zero_sessions_on_a_live_pool_is_underived_not_disabled():
     'disabled'; a per-session chain just cannot be derived."""
     p = safe_prefix_chain_payload(FakeModel(sessions=0), 32768)
     assert p["tokens"] == 32768
-    assert p["binding_constraint"] == "underived"
+    assert p["pooled_concurrency"]["state"] == "underived"
 
 
 def test_a_junk_model_does_not_raise():
@@ -123,7 +128,7 @@ def test_a_junk_model_does_not_raise():
                                         "measured_bytes_per_token": lambda s: None})()
     p = safe_prefix_chain_payload(Boom(), 32768)
     assert p["tokens"] == 32768
-    assert p["binding_constraint"] == "pooled_kv_cost_unknown"
+    assert p["pooled_concurrency"]["state"] == "pooled_kv_cost_unknown"
     p = safe_prefix_chain_payload(object(), 32768)
     assert p["tokens"] == 32768
 
@@ -137,7 +142,8 @@ def test_ratio_above_one_narrows_the_chain():
                                                  per_token=1000, compress_bits=9,
                                                  head_dim=8), 32768)
     assert narrow["derived_from"]["packing_ratio"] > 1.0
-    assert narrow["tokens"] < wide["tokens"]
+    assert (narrow["pooled_concurrency"]["tokens_per_session"]
+            < wide["pooled_concurrency"]["tokens_per_session"])
 
 
 # ---- fix round 1: labels, fallbacks, stable key set ----
@@ -151,14 +157,15 @@ def test_missing_dtype_falls_back_to_unpacked_and_keeps_deriving():
     m = FakeModel(budget=60_000_000, sessions=3, per_token=1000, compress_bits=9)
     m.dtype = None
     p = safe_prefix_chain_payload(m, 32768)
-    assert p["binding_constraint"] == "prefix_pool_capacity" and p["tokens"] == 20_000
+    assert p["pooled_concurrency"]["tokens_per_session"] == 20_000
+    assert p["pooled_concurrency"]["state"] == "derived"
     assert p["derived_from"]["ratio_source"] == "analytic_unpacked"
     assert p["derived_from"]["packing_ratio"] == 1.0
     p = safe_prefix_chain_payload(_delete(
         FakeModel(budget=60_000_000, sessions=3, per_token=1000, compress_bits=9),
         "dtype"), 32768)
     assert p["derived_from"]["ratio_source"] == "analytic_unpacked"
-    assert p["tokens"] == 20_000
+    assert p["pooled_concurrency"]["tokens_per_session"] == 20_000
 
 
 def test_bad_kv_cache_mode_falls_back_to_unpacked():
@@ -166,14 +173,14 @@ def test_bad_kv_cache_mode_falls_back_to_unpacked():
     m.kv_cache_mode = "no-such-mode"
     p = safe_prefix_chain_payload(m, 32768)
     assert p["derived_from"]["ratio_source"] == "analytic_unpacked"
-    assert p["tokens"] == 20_000
+    assert p["pooled_concurrency"]["tokens_per_session"] == 20_000
 
 
 def test_missing_budget_bytes_is_underived_not_cost_unknown():
     m = FakeModel(budget=60_000_000)
     del m._prefix_cache.budget_bytes
     p = safe_prefix_chain_payload(m, 32768)
-    assert p["binding_constraint"] == "underived" and p["tokens"] == 32768
+    assert p["pooled_concurrency"]["state"] == "underived" and p["tokens"] == 32768
 
 
 def test_raising_measured_falls_back_to_analytic():
@@ -191,10 +198,10 @@ def test_zero_measured_falls_back_to_analytic():
                   measured=0.0)
     p = safe_prefix_chain_payload(m, 32768)
     assert p["derived_from"]["ratio_source"] == "analytic"
-    assert p["tokens"] > 0
+    assert p["pooled_concurrency"]["tokens_per_session"] > 0
 
 
-def test_derived_from_key_set_is_identical_across_all_six_labels():
+def test_derived_from_key_set_is_identical_across_all_six_states():
     class Boom(FakeModel):
         def pooled_kv_bytes_per_token(self):
             raise RuntimeError("no geometry")
@@ -211,7 +218,10 @@ def test_derived_from_key_set_is_identical_across_all_six_labels():
     keysets = set()
     for label, m in cases.items():
         p = safe_prefix_chain_payload(m, 32768)
-        assert p["binding_constraint"] == label
+        # V-D: the labels describe the CONCURRENCY figure now; a pool that
+        # derives one is "derived" whether or not it binds below the window.
+        want = "derived" if label in ("prefix_pool_capacity", "max_seq_len") else label
+        assert p["pooled_concurrency"]["state"] == want, (label, p)
         keysets.add(frozenset(p["derived_from"]))
     assert len(keysets) == 1
 
@@ -249,8 +259,8 @@ def test_the_advert_charges_the_pools_fixed_per_entry_cost():
     """60e6 / 3 = 20e6 per session. 5e6 of that is the fixed term, so 15,000
     tokens fit, not 20,000."""
     p = safe_prefix_chain_payload(_model(budget=60_000_000, fixed=5_000_000), 32768)
-    assert p["tokens"] == 15_000
-    assert p["binding_constraint"] == "prefix_pool_capacity"
+    assert p["pooled_concurrency"]["tokens_per_session"] == 15_000
+    assert p["pooled_concurrency"]["state"] == "derived"
     assert p["derived_from"]["fixed_bytes_per_entry"] == 5_000_000
 
 
@@ -258,7 +268,7 @@ def test_a_pool_with_no_fixed_cost_keeps_the_exact_analytic_answer():
     """The control: 0 must not shift the number that SAFE-WINDOW-ADVERT measured."""
     p = safe_prefix_chain_payload(_model(budget=60_000_000, fixed=0,
                                          recurrent=False), 32768)
-    assert p["tokens"] == 20_000
+    assert p["pooled_concurrency"]["tokens_per_session"] == 20_000
     assert p["derived_from"]["fixed_bytes_per_entry"] == 0
 
 
@@ -267,7 +277,7 @@ def test_an_unmeasurable_fixed_cost_is_reported_as_none_not_zero():
     the advert must SAY so rather than report a silently optimistic number.
     The payload is recomputed per GET, so it self-corrects once an entry exists."""
     p = safe_prefix_chain_payload(_model(budget=60_000_000, fixed=None), 32768)
-    assert p["tokens"] == 20_000
+    assert p["pooled_concurrency"]["tokens_per_session"] == 20_000
     assert p["derived_from"]["fixed_bytes_per_entry"] is None
 
 
@@ -276,12 +286,12 @@ def test_a_non_recurrent_model_with_an_empty_pool_reports_zero():
     p = safe_prefix_chain_payload(_model(budget=60_000_000, fixed=None,
                                          recurrent=False), 32768)
     assert p["derived_from"]["fixed_bytes_per_entry"] == 0
-    assert p["tokens"] == 20_000
+    assert p["pooled_concurrency"]["tokens_per_session"] == 20_000
 
 
 def test_a_fixed_cost_larger_than_a_session_is_below_one_session():
     p = safe_prefix_chain_payload(_model(budget=60_000_000, fixed=30_000_000), 32768)
-    assert p["binding_constraint"] == "prefix_pool_below_one_session"
+    assert p["pooled_concurrency"]["state"] == "prefix_pool_below_one_session"
     assert p["tokens"] == 32768
 
 
@@ -297,7 +307,8 @@ def test_a_pool_that_cannot_answer_the_fixed_cost_does_not_raise():
         m._prefix_cache = pc
         m._cache_holds_recurrent_state = False
         p = safe_prefix_chain_payload(m, 32768)
-        assert p["tokens"] == 20_000 and p["binding_constraint"] == "prefix_pool_capacity"
+        assert p["pooled_concurrency"]["tokens_per_session"] == 20_000
+        assert p["pooled_concurrency"]["state"] == "derived"
 
 
 def test_a_compressed_pool_does_not_subtract_it_twice():
@@ -306,7 +317,7 @@ def test_a_compressed_pool_does_not_subtract_it_twice():
     cache that carries one (`_build_prefix_store`), so there is nothing to charge."""
     p = safe_prefix_chain_payload(_model(budget=30_000_000, fixed=5_000_000,
                                          compress_bits=9, measured=500.0), 32768)
-    assert p["tokens"] == 20_000                        # 30e6 // 3 // 500
+    assert p["pooled_concurrency"]["tokens_per_session"] == 20_000  # 30e6 // 3 // 500
     assert p["derived_from"]["ratio_source"] == "measured"
 
 
@@ -345,11 +356,130 @@ def test_the_advert_never_exceeds_what_the_real_pool_can_hold(layers, interval):
     m._cache_holds_recurrent_state = True
 
     p = safe_prefix_chain_payload(m, 32768)
-    adv = p["tokens"]
-    assert p["binding_constraint"] == "prefix_pool_capacity", p
+    adv = p["pooled_concurrency"]["tokens_per_session"]
+    assert p["pooled_concurrency"]["state"] == "derived", p
     assert p["derived_from"]["fixed_bytes_per_entry"] == state
     assert adv * kv_per_token + state <= budget // SESSIONS, (
         f"advertised {adv} tokens = {adv * kv_per_token + state} B against a "
         f"{budget // SESSIONS} B session share -- the advert exceeds the pool")
     # And it is not needlessly pessimistic: one more token would not fit.
     assert (adv + 1) * kv_per_token + state > budget // SESSIONS
+
+
+# ---- V-D: a boot-stable capability under `tokens`, concurrency under its own key -
+#
+# `tokens` published a CONCURRENCY figure (the length at which all PREFIX_SESSIONS
+# chains fit at once) under a CAPABILITY label. The pool never truncates and never
+# refuses a chain -- `store()` inserts at the real size with no budget check,
+# `_evict_to_locked` evicts whole entries, `set_budget` keeps one entry at budget 0 --
+# so chain LENGTH is bounded by `max_seq_len` and nothing else, and the budget decides
+# only HOW MANY sessions keep their reuse. MEASURED 2026-12-19 on MiniMax-M2.7: a
+# 32,607-token COLD first request served (200, ttft 176.68 s, 54 MiB of VRAM to spare)
+# and the same prompt re-served from the pool in 2.66 s, both at a pool whose advert
+# read 27,127. docs/2026-12-19-V-D-step1-cold-limit-RESULTS.md.
+
+# KV bytes/token for two contrasting on-device geometries (CLAUDE.md §5), DERIVED
+# from their configs rather than written down: (layers that store KV, kv heads,
+# head_dim) x K and V x bf16.
+_GEOMETRIES = {
+    "minimax-like": 62 * 8 * 128 * 2 * 2,          # 62 layers, 8 kv heads, head_dim 128
+    "qwen3.6-35b-like": (40 // 4) * 2 * 256 * 2 * 2,  # 10 of 40 layers full-attention
+}
+
+
+def test_tokens_is_the_window_however_small_the_pool_budget_is():
+    """Field 1 is a CAPABILITY: the pool cannot shorten a chain, so a pool that
+    holds fewer sessions does not make the model serve less context."""
+    for budget in (60_000_000, 10 ** 12):
+        p = safe_prefix_chain_payload(FakeModel(budget=budget, sessions=3,
+                                                per_token=1000, compress_bits=None),
+                                      32768)
+        assert p["tokens"] == 32768, p
+        assert p["binding_constraint"] == "max_seq_len"
+
+
+def test_tokens_is_invariant_under_a_budget_move_and_concurrency_is_not():
+    """The one test that cannot pass on the old shape, and the acceptance bar
+    (design §8): a request that re-sizes the pool budget must not move `tokens`."""
+    before = safe_prefix_chain_payload(
+        FakeModel(budget=60_000_000, sessions=3, per_token=1000, compress_bits=None),
+        32768)
+    after = safe_prefix_chain_payload(
+        FakeModel(budget=30_000_000, sessions=3, per_token=1000, compress_bits=None),
+        32768)
+    assert before["tokens"] == after["tokens"] == 32768
+    assert (before["pooled_concurrency"]["tokens_per_session"]
+            != after["pooled_concurrency"]["tokens_per_session"])
+
+
+@pytest.mark.parametrize("geometry", sorted(_GEOMETRIES), ids=sorted(_GEOMETRIES))
+def test_pooled_concurrency_carries_the_number_tokens_used_to_publish(geometry):
+    """Nothing is lost (anti-goal A3): the length at which all sessions fit is
+    still published -- as what it is. Two geometries, same arithmetic."""
+    per_token = _GEOMETRIES[geometry]
+    sessions, budget = 3, 3 * 20_000 * _GEOMETRIES[geometry]
+    p = safe_prefix_chain_payload(
+        FakeModel(budget=budget, sessions=sessions, per_token=per_token,
+                  compress_bits=None), 32768)
+    conc = p["pooled_concurrency"]
+    assert conc["tokens_per_session"] == 20_000
+    assert conc["prefix_sessions"] == sessions
+    assert conc["state"] == "derived"
+
+
+@pytest.mark.parametrize("geometry", sorted(_GEOMETRIES), ids=sorted(_GEOMETRIES))
+def test_chains_at_full_length_counts_what_the_live_budget_holds(geometry):
+    """The pressure signal: how many `tokens`-long chains fit right now."""
+    per_token = _GEOMETRIES[geometry]
+    window = 32768
+    one_chain = window * per_token
+    for want, budget in ((0, one_chain - 1), (1, one_chain), (3, 3 * one_chain)):
+        p = safe_prefix_chain_payload(
+            FakeModel(budget=budget, sessions=3, per_token=per_token,
+                      compress_bits=None), window)
+        assert p["pooled_concurrency"]["chains_at_full_length"] == want, (want, budget)
+
+
+def test_concurrency_charges_the_fixed_per_entry_cost_too():
+    """SAFE-PREFIX-CHAIN-UNCOMPRESSED-OPTIMISTIC applies to the concurrency figure
+    now that it is the one doing the pool arithmetic."""
+    p = safe_prefix_chain_payload(_model(budget=60_000_000, fixed=5_000_000), 32768)
+    assert p["pooled_concurrency"]["tokens_per_session"] == 15_000
+    assert p["derived_from"]["fixed_bytes_per_entry"] == 5_000_000
+
+
+def test_a_disabled_or_underived_pool_says_so_under_concurrency():
+    """The old `binding_constraint` vocabulary describes the CONCURRENCY figure
+    now -- `tokens` is the window on every branch, so it cannot carry them."""
+    nobudget = FakeModel()
+    del nobudget._prefix_cache.budget_bytes
+
+    class Boom(FakeModel):
+        def pooled_kv_bytes_per_token(self):
+            raise RuntimeError("no geometry")
+
+    cases = {
+        "prefix_cache_disabled": FakeModel(pc=None),
+        "prefix_pool_below_one_session": FakeModel(budget=1000),
+        "pooled_kv_cost_unknown": Boom(),
+        "underived": nobudget,
+    }
+    for state, m in cases.items():
+        p = safe_prefix_chain_payload(m, 32768)
+        assert p["tokens"] == 32768, (state, p)
+        assert p["binding_constraint"] == "max_seq_len", (state, p)
+        assert p["pooled_concurrency"]["state"] == state, p
+        assert p["pooled_concurrency"]["tokens_per_session"] is None, p
+        assert p["pooled_concurrency"]["chains_at_full_length"] is None, p
+
+
+def test_concurrency_key_set_is_identical_on_every_state():
+    """Same contract as `derived_from`: /health is a support artifact, so the
+    shape must not depend on which branch answered."""
+    nobudget = FakeModel()
+    del nobudget._prefix_cache.budget_bytes
+    keysets = set()
+    for m in (FakeModel(budget=60_000_000), FakeModel(budget=10 ** 12),
+              FakeModel(budget=1000), FakeModel(pc=None), nobudget, object()):
+        keysets.add(frozenset(safe_prefix_chain_payload(m, 32768)["pooled_concurrency"]))
+    assert len(keysets) == 1

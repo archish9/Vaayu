@@ -192,15 +192,19 @@ def _engine_with_live_pool():
 
 def test_health_advertises_the_safe_prefix_chain():
     adv = _client(_engine_with_live_pool()).get("/health").json()["safe_prefix_chain"]
-    assert adv["tokens"] == 5000
-    assert adv["binding_constraint"] == "prefix_pool_capacity"
+    # V-D: `tokens` is the boot-stable capability (the window); the pool figure
+    # this fake binds on is the LIVE concurrency one beside it.
+    assert adv["tokens"] == 8192
+    assert adv["binding_constraint"] == "max_seq_len"
+    assert adv["pooled_concurrency"]["tokens_per_session"] == 5000
+    assert adv["pooled_concurrency"]["state"] == "derived"
 
 
 def test_models_advertises_the_same_field():
     c = _client(_engine_with_live_pool())
     adv = c.get("/v1/models").json()["data"][0]["safe_prefix_chain"]
-    assert adv["tokens"] == 5000
-    assert adv["binding_constraint"] == "prefix_pool_capacity"
+    assert adv["tokens"] == 8192
+    assert adv["pooled_concurrency"]["tokens_per_session"] == 5000
     assert adv == c.get("/health").json()["safe_prefix_chain"]
 
 
@@ -209,7 +213,8 @@ def test_safe_prefix_chain_with_no_pool_is_the_window_on_both_endpoints():
     for adv in (c.get("/health").json()["safe_prefix_chain"],
                 c.get("/v1/models").json()["data"][0]["safe_prefix_chain"]):
         assert adv["tokens"] == 8192
-        assert adv["binding_constraint"] == "prefix_cache_disabled"
+        assert adv["binding_constraint"] == "max_seq_len"
+        assert adv["pooled_concurrency"]["state"] == "prefix_cache_disabled"
 
 
 def test_models_reports_whether_speculation_is_actually_running():
