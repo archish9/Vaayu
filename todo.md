@@ -424,7 +424,7 @@ compaction block. **Vaayu raised `MAX_SEQ_LEN` 16,384 → 32,768 against a VRAM 
       against the observed run-starts the trigger is 21,069-24,102 vs the 13,926 baseline, i.e. **+51 % to
       +73 %**, so the raise largely DID reach Rudra; and the "42 % spread" spanned a load-time estimate and an
       idle reading, where the real observed run-start spread is 24,787 -> 28,355 = **14 %**.
-- [x] **V-D, approach D — BUILT AND ACCEPTED ON DEVICE 2026-12-19, branch `feat/v-d-stable-chain-advert` (`f1695d2` + ledger `a3a143c`), NOT merged, NOT pushed.** Design:
+- [x] **V-D, approach D — BUILT, ACCEPTED ON DEVICE AND MERGED 2026-12-19: `--no-ff` `a7182d7` on `main` (3 commits `f1695d2`, `a3a143c`, `b557b8f`; branch deleted; NOT pushed).** Design:
       `docs/superpowers/specs/2026-12-19-V-D-stable-chain-advert-design.md` (self-contained; the C design
       `2026-12-19-V-D-advert-stability-design.md` carries a SUPERSEDED banner).
       **The defect, restated correctly:** `safe_prefix_chain.tokens` is
@@ -533,8 +533,19 @@ compaction block. **Vaayu raised `MAX_SEQ_LEN` 16,384 → 32,768 against a VRAM 
       6, `test_fused_packed_prefill_branch.py` 1), which pass in isolation and fail only under whole-suite
       VRAM contention with the running server; `+9` is exactly this change's new tests. The dense gate was
       NOT run: nothing outside `vaayu/server/app.py` changed.
-      **HANDOFF AMENDED FIRST, as §7.5 requires** — `agent/RudraAnvil/HANDOFF-VAAYU-WINDOW-CONTRACT-2026-12-19.md`
-      gained §9 (third amendment) with the measurement, the field shapes, the two corrections, and ONE ask:
+      **The MERGED tree was NOT re-run, and the reason is recorded rather than glossed:** `git diff
+      feat/v-d-stable-chain-advert main` is EMPTY — the merge commit's tree is byte-identical to the branch
+      tip the 4898/94/32 run covered, so that run IS the merged-tree verification. A merged-tree run was
+      attempted and returned **307** CUDA failures across 20 files; the cause is environmental and was
+      measured, not assumed: after the acceptance requests the live server holds **15,438 MiB of 16,311**
+      (209 MiB free), against the ~5.6 GB free that the 32-failure baseline was taken at. **Lesson for the
+      next session: run the suite BEFORE firing long requests at the live server, or restart it first — its
+      caching allocator does not give the VRAM back between requests.**
+      **HANDOFF: amended before the code landed (§7.5), then REPLACED by a standalone document at the user's
+      request** — `agent/RudraAnvil/HANDOFF-VAAYU-STABLE-ADVERT-SHIPPED-2026-12-19.md` (Rudra repo root,
+      UNTRACKED, the user commits and shares it), and
+      `HANDOFF-VAAYU-WINDOW-CONTRACT-2026-12-19.md` was reverted to its committed state so there is one file
+      per topic. The new document carries the measurement, the field shapes, the two corrections, and ONE ask:
       **Rudra should DELETE `COLD_FIRST_REQUEST_TOKENS = 27800`** (`src/rudra/context/budget.py:176`) once
       field 1 is live, which its own interim comment pre-authorised. Rudra shipped BOTH halves of §5 at
       `1fe050b`, so today `min(advert, 27800)` would hold its trigger at 27,800 while 32,607 is measured to
