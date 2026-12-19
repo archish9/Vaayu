@@ -33,10 +33,29 @@ source on both sides. `subagents/build.py` and `loop/engine.py` line numbers in 
 | **D4** | `usage.prompt_tokens_details.cached_tokens` on both response paths | `2026-11-25-D4-cached-tokens-usage-design.md` | **row CLOSED and removed** — verdict in `todo-backlog.md`, "ARCHIVE — the 15 closed rows removed from `todo.md` 2026-12-10" | none; **DONE 2026-12-02, handoff §21** |
 | **D5** | advertise the derived SAFE window, so Rudra clamps to a number that cannot go stale | `2026-11-25-D5-safe-window-advert-design.md` | **row CLOSED and removed** — verdict in `todo-backlog.md`, "ARCHIVE — the 15 closed rows removed from `todo.md` 2026-12-10" | none; **DONE 2026-12-02, handoff §22** (awaits Rudra) |
 | **D6** | `ttft_s: null` on non-streaming rows drops them out of every prefill fit | `2026-11-25-D6-ttft-nonstreaming-design.md` | `[bug] RUDRA-RUN-TELEMETRY` 1st bullet | must precede D7 — DONE 2026-12-03 |
-| **D7** | verify the raised ceiling on a real Rudra run — **MEASURE ONLY, no engine code** | `2026-11-25-D7-verify-ceiling-design.md` | `[!] RUDRA-CTX-COMPACTION` 3rd task | **BLOCKED until Rudra ships R1** |
+| **D7** | verify the raised ceiling on a real Rudra run — **MEASURE ONLY, no engine code** | `2026-11-25-D7-verify-ceiling-design.md` | `[!] RUDRA-CTX-COMPACTION` 3rd task | **R1 SHIPPED 2026-12-19; re-blocked on `WINDOW-CONTRACT-085-GAP` (V-D approach D must ship first)** |
 | **D8** | elastic expert tier on MiniMax — INVESTIGATION, real chance of refutation | `2026-11-25-D8-elastic-tier-minimax-design.md` (+ step C: `2026-12-07-D8-C-ratchet-remeasure-design.md`) | **row CLOSED and removed** — verdict in `todo-backlog.md`, "ARCHIVE — the 15 closed rows removed from `todo.md` 2026-12-10" | none; **DONE 2026-12-07 — REFUTED**: 0 `capped its budget` events over 27 uncapped requests, tier at planned throughout, hit rate 29 %. D2's re-base had already closed the ratchet. Handoff §17 answers the deferred Q8-4 |
 
-**WHERE THE THREAD IS, 2026-12-10 (LATEST): `[bug] BUDGET-GUARD-SHORT-CIRCUITS-ON-EFF` is CLOSED, FIXED, TEST-ONLY** (branch `fix/budget-guard-short-circuits-on-eff` off `8000edc`, **MERGED to `main` 2026-12-10 as `--no-ff` `660eaa3`** — 2 commits `4736fcd..78b36f0`, branch deleted, **NOT pushed at the user's call**; `main` is now **17 commits ahead of `origin/main`**, and the merged tree re-runs green: suite **4904 passed / 94 skipped / 0 failed (395.15 s)**, collect-only **4998**, `config_local.py` md5 unchanged). The AST guard no longer waves an entire sizing-helper argument through on one `effective_available_bytes()` call anywhere inside it: the basis must now be the argument's only sanctioned ORIGIN. All three of the row's probes were reproduced on the unfixed guard first, +4 tests (3 negatives OBSERVED red, 1 false-positive bar), one mutant per fix edit, suite **4904/94/0 (391.96 s)**, collect-only **4998 (+4)**, `config_local.py` md5 unchanged, NO production code changed (so dense gates deliberately not run). **It gates nothing today and claims no user-facing win** — every live call site was already clean; the value is protective for the elastic prefix pool (`53e721a`), which leans on this guard harder than before. Detail `docs/2026-12-10-BUDGET-GUARD-SHORT-CIRCUITS-ON-EFF-RESULTS.md`.
+**WHERE THE THREAD IS, 2026-12-19 (LATEST, end of session): Rudra shipped R1, R2 and R6 — all default-on at
+`3910a40` — so D7's original blocker is GONE. V-C and V-B are CLOSED the same day. **THE NEXT THING TO WORK IS
+V-D APPROACH D, and it is NOT gated on Rudra** — execute it from
+`docs/superpowers/specs/2026-12-19-V-D-stable-chain-advert-design.md`, which is written to be self-contained for
+a FRESH session. In one line: `safe_prefix_chain.tokens` publishes a CONCURRENCY figure under a CAPABILITY
+label; the pool never truncates or refuses a chain (PROVED in `prefix_cache.py`), so the fix is a boot-stable
+`tokens = min(max_seq_len, derived_cold_limit)` plus a separate live concurrency field, with V-A folded in as
+the binding term. **Approach C was chosen and REFUTED the same day by Rudra's own archives** — real run-starts
+latched 24,787 / 25,101 / 28,355 with ZERO compactions, so C would have lowered the window for nothing; three of
+my own numbers were wrong and are corrected in the row below. **The handoff
+(`agent/RudraAnvil/HANDOFF-VAAYU-WINDOW-CONTRACT-2026-12-19.md`, their repo root, tracked) is committed at
+`e76e898` and amended again for those corrections — the user works the RUDRA side first, then Vaayu.**
+
+**PREVIOUS STATUS LINE — 2026-12-19 (earlier in the same session): Rudra shipped R1, R2 and R6; reading their
+tree found the advert consumed one factor of 0.85 off D5's contract, with TWO of the three defects Vaayu's own.
+Vaayu's next item was V-C — ONE `curl` for a field that had never been observed on this box — then V-B (stale
+`27,853` in `config_local.py:81` and the D7 doc) and V-A (derive the cold-first-request advert so Rudra stops
+copying the `27800` literal). V-C and V-B are now both CLOSED and V-A is folded into V-D.**
+
+**PREVIOUS STATUS LINE — 2026-12-10 (LATEST): `[bug] BUDGET-GUARD-SHORT-CIRCUITS-ON-EFF` is CLOSED, FIXED, TEST-ONLY** (branch `fix/budget-guard-short-circuits-on-eff` off `8000edc`, **MERGED to `main` 2026-12-10 as `--no-ff` `660eaa3`** — 2 commits `4736fcd..78b36f0`, branch deleted, **NOT pushed at the user's call**; `main` is now **17 commits ahead of `origin/main`**, and the merged tree re-runs green: suite **4904 passed / 94 skipped / 0 failed (395.15 s)**, collect-only **4998**, `config_local.py` md5 unchanged). The AST guard no longer waves an entire sizing-helper argument through on one `effective_available_bytes()` call anywhere inside it: the basis must now be the argument's only sanctioned ORIGIN. All three of the row's probes were reproduced on the unfixed guard first, +4 tests (3 negatives OBSERVED red, 1 false-positive bar), one mutant per fix edit, suite **4904/94/0 (391.96 s)**, collect-only **4998 (+4)**, `config_local.py` md5 unchanged, NO production code changed (so dense gates deliberately not run). **It gates nothing today and claims no user-facing win** — every live call site was already clean; the value is protective for the elastic prefix pool (`53e721a`), which leans on this guard harder than before. Detail `docs/2026-12-10-BUDGET-GUARD-SHORT-CIRCUITS-ON-EFF-RESULTS.md`.
 
 **PREVIOUS STATUS LINE — 2026-12-10: `[bug] FIELDS-ACCEPTED-UNREAD` is CLOSED and MERGED** (`--no-ff` `be4a977`, 12 commits, branch deleted, NOT pushed) — promoted today out of the closed `DOCS-README-REWRITE` row's leftover bullet, because it is a serving defect and the bullet under-counted four declared-but-unread request fields — the controller first said FIVE, counting `n`, and that was **WRONG**: `n` was already refused by a pydantic validator with a 422, so `documentation/server.md:213` was TRUE. Corrected mid-build; the user ruled to keep the move to a 400 anyway, for the error-body shape and the missing refusal row). The user's three picks are taken and recorded in the row: **honour `seed`**, **400 on `n != 1` (replacing a 422) and on a constraining `tool_choice`**, **warn on per-request `kv_cache_mode` / `drafter_model_path`** (and on `tool_choice: "none"` with tools). No new knob. Offline TDD plus ONE dense Llama-3.2-1B arm proving two seeded sampled requests return identical ids.
 
@@ -300,7 +319,284 @@ this row would also answer: the boundary re-base prints a budget cut (`7016 -> 5
 driver-free AFTER it, so nobody knows whether a budget cut returns anything to the driver. Decide (general
 here vs narrow there) before ATTEMPT 2 builds, not after.
 
-## [!] RUDRA-CTX-COMPACTION — **BLOCKED: its only remaining task (D7) waits on Rudra shipping R1, which is gated on D2; re-marked `[~]` -> `[!]` 2026-12-08 per CLAUDE.md §6, because nothing here can move until R1 lands and `[~]` read as work in flight.** A 78-min Rudra stress run on MiniMax-M2.7 spends **19 % of its wall clock on context compaction forced by `MAX_SEQ_LEN=16384`**. The ceiling can DOUBLE: flash's `S_max` is 32768 (measured on device 2026-11-24) at sdpa-16384's budget profile
+## [~] WINDOW-CONTRACT-085-GAP — Rudra shipped R1/R2/R6, so D7's ORIGINAL blocker is gone; but the advert is consumed one factor of 0.85 off D5's contract, and **the advert publishes a CONCURRENCY figure under a CAPABILITY label — which is Vaayu's, and is the biggest of the three defects.** Found 2026-12-19 by reading Rudra at `3910a40`. **V-C and V-B CLOSED the same day. V-D is now the ONE remaining Vaayu item, with V-A folded into it as its binding term; approach C was chosen and REFUTED the same day, approach D is designed and is NEXT TO WORK — it is NOT gated on Rudra.** DESIGN: `docs/superpowers/specs/2026-12-19-V-D-stable-chain-advert-design.md` (self-contained, written to be executed from a FRESH session)
+
+**Handoff written and handed over:** `agent/RudraAnvil/HANDOFF-VAAYU-WINDOW-CONTRACT-2026-12-19.md` (Rudra repo
+root, tracked — Rudra's `docs/*` and `TODO*` are gitignored; the user commits it there). Self-contained, every
+number labelled OBSERVED / MEASURED / COMPUTED.
+
+**Rudra's side is DONE and default-on** (verified against `/home/a/code/ai-ml/agent/RudraAnvil`, `main`
+`3910a40`, 109 commits past the `cba6fff` of the 2026-11-25 fact audit): **R1** = OPEN-193
+(`context/budget.py::safe_window_for` + `llm/factory.py:149`, `window_from_server = True` at
+`config/schema.py:192`); **R2** = OPEN-191 (`summary_max_tokens = 250`, `schema.py:168`); **R6** = OPEN-190/200
+(`output_caps = True`, `schema.py:159`, routed via `extra_body`). So the `[!]` on RUDRA-CTX-COMPACTION's D7 is
+lifted — **but D7 must NOT run until the contract below is fixed on both sides**, or it measures a conservative
+read of the contract and credits the ceiling raise for it.
+
+**The defect.** Handoff §22 (`HANDOFF-RUDRA-CONTEXT-2026-11-24.md:2031`) asked for
+`context_tokens = min(tokens / 0.85, 27,800)`. Rudra ships `context_tokens = tokens` — **neither half**.
+`grep -rnE "0\.85|1\.176" src/` finds only CSS; `grep -rnE "27800|27,800"` over `src/` and `Documentation/`
+finds **zero**. Consequences:
+- **Gap 1, the missing `/0.85`:** the compaction trigger lands at `0.85 x chain`, not ON the chain, so ~15 %
+  of the advertised pooled chain is never used. Rudra's, per D5 DECISION 1 (the 0.85 is Rudra's constant and
+  must not move onto Vaayu's box).
+- **Gap 2, the missing cold clamp:** §19.1/§22.5's 27,800 is unapplied. Rudra's justification is honest and
+  quoted in the handoff (`schema.py:186`: "verified live against Vaayu that a long COLD first request at the
+  advertised window is served") — **but that verification was taken under Gap 1**, so it covers `0.85 x advert`,
+  not `advert`.
+- **THEY CANCEL TODAY, and that is the load-bearing finding:** fixing Gap 1 alone raises the max chain by
+  `1/0.85` past the largest cold request ever measured to serve, with no bisection behind that figure. The
+  handoff asks for both or neither.
+
+**OBSERVED 2026-12-19 (V-C, DONE) — the field had NEVER been read off the wire by either side before this**
+(`grep -rl safe_prefix_chain logs/` was empty across every run dir). `GET /v1/models` and `GET /health` agree:
+`tokens` **19,990**, `binding_constraint` `prefix_pool_capacity`, `derived_from` = `max_seq_len` 32768,
+`prefix_sessions` 3, `pool_budget_bytes` **9,219,481,728**, `pooled_kv_bytes_per_token` 253,952.0,
+`compress_bits` 9, `packing_ratio` 0.6053693614883593, `ratio_source` **measured**, `fixed_bytes_per_entry`
+null. Internally consistent: `9219481728 / 3 / (253952 x 0.60537) = 19,990`. Server state at the reading:
+`204hit/1miss/19evict hit_rate=100% … cap_evict=44`, process uptime `1-02:08:05`.
+
+**MY OWN PRE-MEASUREMENT FIGURE WAS WRONG AND THE ERROR IS THE FINDING.** This row first carried a COMPUTED
+**≈28,360**, derived from `logs/run-2026-12-13T12-42-44Z`'s 13.08 GB pool budget. The arithmetic was right and
+the instant was wrong: `53e721a` (elastic prefix pool, 2026-12-08) re-sizes the pool budget **every request**
+against a live cgroup basis, so a load-time budget is not the advert. **Same PID, same boot, same config:
+13.08 GB at load (2026-12-18T02:40:38Z, that server's own log) → 9.22 GB 26 h later. The advert moved
+28,360 → 19,990, −29.5 %, with no restart.**
+
+**[bug] V-D, PROMOTED OUT OF V-C AND THE BIGGEST OF THE THREE DEFECTS — IT IS VAAYU'S.** D5 DECISION 3 computes
+the advert per GET so it can never be stale, and that works: Vaayu is truthful at the instant of every GET.
+**But the client latches it once.** Rudra resolves `endpoint_hints` "ONCE at run start … `build_model` must not
+probe it" (`llm/factory.py:100-106`) and bakes the window into `profile.max_input_tokens`. So per-GET freshness
+on Vaayu's side becomes, on Rudra's side, whatever the pool was worth at the second Rudra started — held for
+the whole run. **Same server, same config: a run started fresh latches ~28,360; one started 26 h later latches
+19,990. A 42 % spread on the number that sets Rudra's compaction trigger, tool-result eviction and recall.**
+D5's own anti-goal named this class ("advertising a number that is itself stale … the same class of lie this
+row exists to kill"); D5 closed it one hop upstream and it reappeared one hop downstream.
+
+**AND THE CEILING RAISE LARGELY DID NOT REACH RUDRA.** At the warm advert Rudra's trigger is
+`0.85 x 19,990 = 16,992` — **+3.7 %** over the `0.85 x 16384 = 13,926` that forced the measured 1125 s
+compaction block. **Vaayu raised `MAX_SEQ_LEN` 16,384 → 32,768 against a VRAM limit; the advert is bound by
+`prefix_pool_capacity`, which is a HOST-RAM limit. The raise relieved the wrong constraint.** `max_seq_len`
+32,768 is not within 12 k of binding on this reading.
+
+**Do not hard-code 19,990, 28,360 or anything between them.**
+
+**Tasks — Vaayu owns two of the three defects**
+- [x] **V-C — DONE 2026-12-19, and it destroyed the premise rather than confirming it.** One read-only GET
+      against the server already up on 9999 (no boot needed, nothing disturbed): **19,990**, not the computed
+      28,360 — see the OBSERVED block above, which carries the whole `derived_from` payload. It bought three
+      things the premise did not survive: the real number, the **[bug] V-D** latch defect, and the finding that
+      the ceiling raise reached Rudra's trigger as +3.7 %. Cost: one `curl`.
+- [x] **V-B — DONE 2026-12-19, both sites corrected in place with V-C's observed figure.**
+      `vaayu/server/config_local.py` (the pool-FLOOR comment): the stale "6.6 GiB at 27,853" is replaced by the
+      observed range — one entry is ~3.1 GiB at 19,990 and ~4.4 GiB at 28,360 at 0.6054 packing — plus an
+      explicit note that BOTH halves of the old claim were wrong (Rudra reads the advert, not `max_seq_len`,
+      and ships no `/0.85`) and a "do NOT re-derive this from `MAX_SEQ_LEN`; read the field" line.
+      **md5 MOVED `caae6ccf7fd13745458e96b3e3909b79` -> `26ea0f4ddb0c240ddeffca9f7318684b`** (comment-only; no
+      knob changed, `MAX_SEQ_LEN`/`ATTN_IMPLEMENTATION`/`PREFIX_COMPRESS` byte-identical), and **all 18 md5
+      references across `todo.md` (3) and `todo-backlog.md` (15) were repointed**, each carrying the old hash,
+      so the D3 verification sheet's restore target is not left naming a hash that no longer exists.
+      `docs/superpowers/specs/2026-11-25-D7-verify-ceiling-design.md`: its single discriminator keyed on
+      "near 27.8 k" — **an arm that was never reachable**, so as written the run could only ever return "the
+      ceiling raise bought nothing". Restated against what Rudra actually reads, with four arms (13.9 k = advert
+      never adopted, 17.0 k = adopted warm, 24.1 k = adopted fresh, 20.0 k/28.4 k = the division shipped) and
+      an instruction to read `/v1/models` at the START AND END of the run, since otherwise a pool that moved
+      mid-run is not separable from the arms.
+      ORIGINAL TASK TEXT: `config_local.py:81` and
+      `docs/superpowers/specs/2026-11-25-D7-verify-ceiling-design.md:90` both predict Rudra compacting at
+      `0.85 x 32,768 = 27,853`, i.e. they assume Rudra reads `max_seq_len`. **That stopped being true when D5
+      shipped (2026-12-02)** and the host-RAM pool-floor arithmetic in that `config_local.py` comment is keyed
+      to it. Vaayu's error. Correct both in place, with the real number from V-C.
+- [x] **V-D step 0 — approach C CHOSEN then REFUTED, same day (2026-12-19). Kept so it is not re-proposed.**
+      C was: rename the leaf `tokens` -> `observed_tokens` so Rudra's two key paths miss and `safe_window_for`
+      falls through to `int(max_seq_len x 0.75)` = 24,576. **Refuted by Rudra's OWN archives**, which neither
+      side had looked at (`grep -rl safe_prefix_chain logs/` only covered VAAYU's logs):
+      `agent/RudraAnvil/scripts/out/open203/evidence/`, three real runs 2026-12-17, all `max_seq_len: 32768`,
+      all `safe_window_source: "data.0.safe_prefix_chain.tokens"`, all `concurrency: 1`, latched
+      **28,355 / 25,101 / 24,787** — every one AT OR ABOVE C's 24,576, so C would have LOWERED the window and
+      made compaction fire EARLIER. And `live-postfix-run1/usage.json` at the 25,101 window shows
+      **`compactions: 0` in all four roles** (coder 18 calls / 157,800 input tok; run wall 5,021 s) — there was
+      nothing to buy. C would also have MEASURED nothing: `scripts/measure_baseline.py:270` defaults
+      `context_tokens` to 16,384 and `effective_context_tokens` returns `min(declared, advertised)`, so
+      `min(16384, 24576)` = 16,384 and both arms are identical.
+      **Three of my own numbers were wrong and are corrected here:** the "+23 %" was computed off 19,990, an
+      IDLE-server reading that was never a run-start value; the "ceiling raise bought Rudra +3.7 %" is wrong —
+      against the observed run-starts the trigger is 21,069-24,102 vs the 13,926 baseline, i.e. **+51 % to
+      +73 %**, so the raise largely DID reach Rudra; and the "42 % spread" spanned a load-time estimate and an
+      idle reading, where the real observed run-start spread is 24,787 -> 28,355 = **14 %**.
+- [~] **V-D, approach D — BUILT 2026-12-19 on branch `feat/v-d-stable-chain-advert` (`f1695d2`), ON-DEVICE ACCEPTANCE PENDING.** Design:
+      `docs/superpowers/specs/2026-12-19-V-D-stable-chain-advert-design.md` (self-contained; the C design
+      `2026-12-19-V-D-advert-stability-design.md` carries a SUPERSEDED banner).
+      **The defect, restated correctly:** `safe_prefix_chain.tokens` is
+      `pool_budget // prefix_sessions // (pooled_kv_bytes_per_token x packing_ratio)` — a CONCURRENCY figure
+      ("the length at which all `PREFIX_SESSIONS` chains fit at once") published under a CAPABILITY label
+      (`documentation/server.md:73`, "how long a context can be served repeatedly"). **PROVED by reading
+      `vaayu/prefix_cache.py`: the pool never truncates and never refuses a chain** — `store()` (:281) inserts
+      "at the REAL size" with no size check against the budget anywhere in it; `_evict_to_locked` (:354) evicts
+      whole ENTRIES; `set_budget` (:381) "keeps at least one entry at any budget, **budget 0 included**". So
+      chain length is bounded by `max_seq_len` and nothing else, and the budget decides only HOW MANY sessions
+      keep reuse. COMPUTED at 153,739 B/token: a 19,990 chain = 3.07 GB (3 fit in today's 9.22 GB budget),
+      24,576 = 3.78 GB (2), 32,768 = 5.04 GB (1). The published number understates the capability by **64 %**
+      and inherits all of the budget's volatility for no mechanical reason.
+      **THE FIX:** publish the two facts separately — field 1 `tokens = min(max_seq_len, cold_first_request_limit)`,
+      boot-stable because neither term is per-request; field 2 the live concurrency figure, documented as
+      unlatchable. **No wire break** (both of Rudra's key paths keep working and its latch becomes CORRECT), no
+      reserve, no re-opened `53e721a` OOM. They must land TOGETHER — field 1 alone silently deletes the
+      host-RAM pressure signal from `/health`, which is the support artifact users mail in.
+      **V-A IS FOLDED IN AS THE BINDING TERM, not a separate item:** COMPUTED `0.85 x 32,768` = 27,853 against a
+      cold maximum of **27,802 measured** — 51 tokens over — so a capability advert of plain `max_seq_len`
+      walks a client past the cold limit. The cold limit must be DERIVED (no `27800` literal, CLAUDE.md §5);
+      D5 deliberately refused a cold term for exactly that reason, so the field only exists if it derives.
+      **The ONE open question is ANSWERED — step 1 RAN 2026-12-19, MEASURE ONLY (see the STEP 1 block below).**
+      It was, as written: what happens to a cold request just
+      ABOVE the measured limit — a clean 400, or an OOM kill? "27,800 is the largest cold request measured to
+      serve. It is NOT a ceiling: no N was bisected" (`HANDOFF-RUDRA-CONTEXT-2026-11-24.md:1875`; the four cells
+      served at 27,802 tok, ttft 166.64/163.03/160.57/163.60 s, `:1881`, **peak VRAM 15.03-15.09 GB on a 16 GB
+      card**, `:1890` — "That is thin"). Clean 400 -> the advert may sit close and be re-derived cheaply; a
+      kill -> it needs margin and a conservative derivation.
+      **COST CAVEAT on probing it:** `_assert_context_fits`'s refusal path runs `gc.collect()` +
+      `empty_cache()` (`vaayu_base.py:4563` docstring) and the server freezes gc after load — so bisection is
+      NOT free. Honest shapes: the no-retry inner `_assert_context_fits_once`; a boot-time derivation ("cold"
+      is a once-per-boot condition, so it cannot go stale the way D5 DECISION 3 feared); or a cached figure with
+      invalidation. **Precedent:** `batch.py:502` (`_width2_admits`) already dry-runs the real admission guard
+      to derive an advertised hint.
+      **STEP 1 — DONE 2026-12-19, on a fresh boot, and it answered NEITHER of the two offered answers:
+      a cold request above 27,802 is not refused with a 400 and is not killed — IT SERVES, to the top of the
+      window.** OBSERVED (PID 1232344, run dir `logs/run-2026-12-19T14-46-17Z`, Vaayu `66b0f60`): the server's
+      FIRST request, prompt **32,607 tokens**, `max_tokens` 16 (so admission saw 32,623), **HTTP 200**,
+      `prefix_hit false` / `cached_tokens 0`, finish `stop`, **ttft 176.68 s**, wall 180.75 s, device VRAM peak
+      **15,797 MiB of 16,311 MiB with a minimum of 54 MiB free** at the prefill->decode transition, process peak
+      15.143 GB, RSS 19.20 GB, cgroup `memory.peak` 20.06 GB of the 30.06 GB cap, server alive after. No
+      `admission refused` line, no re-plan, no OOM. **So 27,800 was the largest N ever TRIED, exactly as
+      `HANDOFF-RUDRA-CONTEXT-2026-11-24.md:1875` warned.** Detail: `docs/2026-12-19-V-D-step1-cold-limit-RESULTS.md`;
+      artifacts `docs/2026-12-19-V-D-step1-cold-limit-probe/`.
+      **AND THERE WAS NEVER A 400 TO FIND:** the only length refusal is `resolve_max_tokens`
+      (`vaayu/server/stopping.py:29`, fires at `prompt_len >= max_seq_len`; OBSERVED last boot at 33,381 tokens);
+      `VramPlanError` is in NO 400 bridge (`app.py:1145/1240/1692` list only `ContextTooLong`,
+      `TemplateLacksToolSupport`, `NoChatTemplate`), so an admission refusal would be a 500 — and it cannot fire
+      in the band anyway, because `admission_headroom` = `min(free + pool, plan.reserve_bytes)` and
+      `reserve = max(predict_peak_vram(shape, max_seq_len), floor)`.
+      **STEP 2 IS SETTLED BY ARITHMETIC AND IT KILLS THE MARGIN: field 1 is `max_seq_len`, with NO cold term.**
+      The live `VramShape` was reconstructed and reproduces the logged plan exactly (`predict_peak_vram(32768)`
+      = **8.5613 GiB** vs logged `reserve=8.56 GiB`; KV term 7.75 vs 7.75). On it: the **KV capacity bucket is
+      already 32,768 at any S >= 16,385**, so 27,802 -> 32,768 costs only **+0.286 GB** (trailing-chunk logits,
+      flash scores are 0), the curve is a 512-period sawtooth of amplitude `chunk x vocab x 4 B` = 409 MB (29,000
+      predicts MORE than 32,000), and **every chunk boundary from 16,896 up predicts the same flat 8.5613 GiB**.
+      Consequence, COMPUTED: `_largest_s_within_budget(shape, reserve - margin)` gives 32,768 at a 0 margin but
+      **16,825 at 54 MiB**, 16,702 at 148 MiB, 16,627 at 205 MiB, 16,560 at 256 MiB — i.e. ANY positive margin
+      lands far BELOW the 24,787-28,355 real runs latch, tripping this row's own falsifier through the margin
+      policy rather than through a kill. **Do not put a margin inside the advertised length.** The only other
+      derivation is vacuous: `min(max_seq_len, plan.s_max)` is always `max_seq_len` (`plan_vram` raises when
+      `chosen > s_max`). **So V-A's clamp is NOT needed — the `27,800` literal is superseded by measurement, and
+      anti-goal A1 (`0.85 x 32,768 = 27,853` over a 27,802 cold maximum) is REFUTED on this box.**
+      **THE CONDITION THAT SURVIVES, and a new gap:** the probe ran with NO foreign GPU tenant and ended prefill
+      with **54 MiB** free, while the server tolerates a foreign process up to `exclusive_gpu_min_mib = 256` MiB
+      and the 27,802 cells ran with rustdesk at 148 MiB. **A tolerated tenant is bigger than the measured slack**
+      — so "the top serves cold" holds under exclusivity and is untested under a tolerated tenant. Goes in the
+      §7.2 documentation claims; the policy gap is filed separately, not fixed in V-D.
+      **THREE PREMISES OF THE DESIGN ARE WRONG, corrected in the RESULTS doc:** (a) §2.3 fact 1's "this box is
+      UNCAPPED, `cgroup_cap_bytes()` returns None" is WRONG for the SERVER — it runs in
+      `/system.slice/vaayu.service` with `memory.max = 30,064,771,072`, which its own `env.json` records; the
+      `None` was read from a shell. A's rejection rests on that premise. (b) §2.3 fact 3's COMPUTED "a cold run
+      latches ~8,200" is WRONG: OBSERVED on this fresh boot, before any request, the advert was **27,127**
+      (pool budget 12,513,419,264 B, packing 0.60546875, `ratio_source` **analytic**). The volatility finding
+      stands and is now bracketed on one config: **27,127 fresh vs 19,990 after 26 h**. (c) 27,802 as a cold
+      maximum, as above.
+      **THE "REPEATEDLY" HALF IS MEASURED TOO (same boot, same session, no restart):** the identical
+      32,607-token prompt re-sent immediately returned **200** with `cached_tokens` **32,606**,
+      `prefix_hit true`, **ttft 2.66 s** (66x the cold 176.68 s), wall 6.04 s, device peak 15,774 MiB /
+      **77 MiB** free, 3.15 GB of expert reads against 134.32 GB cold. The restore guard priced it at the top:
+      `prefix restore admitted: need 10909 MiB + margin 205 MiB, driver-free 76 -> 11886 MiB, tier budget
+      3012 -> 0 MiB (... match 32606/32607, entry 7897 MiB)`. **So both halves of
+      `documentation/server.md:73`'s "served repeatedly" now hold at `max_seq_len`.**
+      **ONE ACCOUNTING INCONSISTENCY, for field 2:** the same boot prints `Expert cache ceiling 9.13 GB
+      (derived: available 25.73 GB [host 25.73 GB], reserving 3 prefix session(s) of 8.32 GB each)` — and
+      8.32 GB is exactly `32,768 x 253,952 B`. The LOAD already reserves three FULL-LENGTH chains while the
+      ADVERT publishes a 19,990-27,127 chain: the same disagreement this row exists to kill, from a third side.
+      **BUILT 2026-12-19 — steps 2-6 of §7.1, one commit `f1695d2` on `feat/v-d-stable-chain-advert`
+      (NOT merged, NOT pushed).** Field 1 `tokens` = `max_seq_len` (boot-stable; `binding_constraint` is
+      `max_seq_len` on every branch now); field 2 `pooled_concurrency` = `{tokens_per_session,
+      chains_at_full_length, prefix_sessions, state}` in the SAME object, so it is plumbed by construction
+      through `app.py:988` (`/v1/models`) and `app.py:1042` (`/health`) — **both line numbers DRIFTED from the
+      design's 952/1006, as §0 warns.** The four degenerate reasons moved from `binding_constraint` to
+      `pooled_concurrency.state`, so nothing is lost; its key set never varies, like `derived_from`'s.
+      **No knob**, stated not assumed (§8 q1). Docs rewritten in the same commit:
+      `documentation/server.md` (the whole advert section, plus the §6.4 client guidance), `TUNING.md`,
+      `vaayu/server/README.md` — all four §7.2 claims present, including that exceeding `tokens` is a 400
+      while exceeding the pool's capacity refuses nothing and only costs a displaced session its reuse.
+      **9 new tests, watched RED first**, among them the one that cannot pass on the old shape (`tokens`
+      invariant under a budget move, concurrency not), parametrized over MiniMax-like and Qwen3.6-35B-like
+      KV geometries DERIVED from their configs; the 20 old tests that encoded the old semantics now assert
+      them against `pooled_concurrency`. **No `27800` literal (grep).** Suite **4898 passed / 94 skipped /
+      32 failed** against a clean-tree baseline of **4889 / 94 / 32** taken on the same box with the server
+      up — the SAME 32 CUDA-tier tests (`test_prefill_reads_vram_tier.py` 25, `test_routed_fused3d_tier.py`
+      6, `test_fused_packed_prefill_branch.py` 1), which pass in isolation and fail only under whole-suite
+      VRAM contention with the running server; `+9` is exactly this change's new tests. The dense gate was
+      NOT run: nothing outside `vaayu/server/app.py` changed.
+      **HANDOFF AMENDED FIRST, as §7.5 requires** — `agent/RudraAnvil/HANDOFF-VAAYU-WINDOW-CONTRACT-2026-12-19.md`
+      gained §9 (third amendment) with the measurement, the field shapes, the two corrections, and ONE ask:
+      **Rudra should DELETE `COLD_FIRST_REQUEST_TOKENS = 27800`** (`src/rudra/context/budget.py:176`) once
+      field 1 is live, which its own interim comment pre-authorised. Rudra shipped BOTH halves of §5 at
+      `1fe050b`, so today `min(advert, 27800)` would hold its trigger at 27,800 while 32,607 is measured to
+      serve; dropping the literal gives window 32,768 / trigger 27,853. **The amendment is UNCOMMITTED in
+      the Rudra repo — the user commits it there.**
+      **STILL OPEN: the on-device acceptance.** §8's first bar — `tokens` byte-identical across two GETs
+      separated by a request that moves `pool_budget_bytes` — is proved offline by the new test but NOT yet
+      on the wire, because the running server (PID 1232344) loaded before this commit. It needs one restart
+      plus GET / request / GET, ~1 min past the load. Until then the change is BUILT, not shipped.
+      **A new `[bug]` row came out of step 1:** `TOP-OF-WINDOW-SLACK-UNDER-A-TOLERATED-TENANT` (54 MiB of
+      slack at the peak against a 256 MiB tolerated foreign GPU tenant). Pre-existing, gates nothing,
+      documented rather than fixed.
+      **FALSIFIER, stated in advance:** if the probe shows an above-limit cold request is OOM-killed, the
+      derived limit needs margin and `min(max_seq_len, cold_limit)` may land BELOW the 24,787-28,355 that real
+      runs already latch successfully — in which case D shrinks the advertised window versus the status quo and
+      must be re-argued, not shipped.
+      **Approaches A and B rejected/deferred, with reasons, so they are not re-litigated:** A (a `floor_tokens`
+      field) — `cgroup_cap_bytes()` returns **None** on this box, so there is no cap to derive a floor from, and
+      the only floor Vaayu truly guarantees is the one-entry rule, which across 3 sessions is near zero.
+      B (reserve + protect via `set_budget(..., protect=)`) — viable LATER, needs a measured reserve size that
+      does not exist, and re-introduces in protected form the bytes `53e721a` shipped in order to give back
+      after a fixed-budget pool was cgroup-OOM-SIGKILLed at 28.25 GB of a 30.06 GB cap
+      (`logs/run-2026-12-04T08-38-15Z`). **D does not require B and makes it optional**, because D's stability
+      comes from construction rather than from a promise.
+
+**Not Vaayu's to fix, tracked so it is not dropped:** Gaps 1 and 2 are Rudra's, asked for in the handoff's §5
+with the explicit condition that they land together. Rudra may also answer the handoff's §7 — whether a
+pool-capacity number should drive the compaction trigger at all, given one compaction MEASURED at 372/385/368 s
+against a COMPUTED ~177 s for simply taking the prefix miss at ~24 k positions.
+
+**Stop rule:** do not run D7 until Gaps 1+2 land on Rudra's side AND V-D approach D has shipped. V-C has
+observed the advert (DONE), but the observation is what produced V-D, so observing it is no longer sufficient.
+Running it
+before either measures the wrong contract.
+
+## [bug] TOP-OF-WINDOW-SLACK-UNDER-A-TOLERATED-TENANT — the advert's own measurement left **54 MiB** of VRAM free at the peak, while the server tolerates a foreign GPU process up to **256 MiB** before refusing to load. Found 2026-12-19 by V-D's step-1 probe. **PRE-EXISTING; gates nothing today; no fix attempted**
+
+**OBSERVED 2026-12-19** (fresh boot, MiniMax-M2.7 EXL3, `MAX_SEQ_LEN=32768`, Vaayu `66b0f60`): a cold
+32,607-token first request served, HTTP 200, ttft 176.68 s, device VRAM peak **15,797 MiB of 16,311 MiB —
+minimum free 54 MiB** at the prefill->decode transition. The card was held by Vaayu alone. Detail:
+`docs/2026-12-19-V-D-step1-cold-limit-RESULTS.md` §5.
+
+**The gap.** `require_exclusive_gpu` refuses to load only when a foreign process holds at least
+`exclusive_gpu_min_mib = 256` MiB (`vaayu/server/config.py`), on the reasoning that a bare CUDA context is
+128 MiB and refusing over that costs more than it saves. The 27,802-token cells of 2026-11-27 ran with
+rustdesk holding **148 MiB** — i.e. a TOLERATED tenant is nearly three times the slack measured at the top of
+the window. So `safe_prefix_chain.tokens` (= `max_seq_len`, V-D) is verified serviceable under exclusive GPU
+use and UNVERIFIED under a tenant the server itself allows. The failure, if it comes, is a CUDA OOM
+~177 s into a prefill, surfaced as a 500 — not a 400 (V-D step 1 established there is no 400 path between
+27,803 and 32,767).
+
+**Not fixed here, and the options are not costed:** (a) charge the tolerated allowance in the VRAM plan — but
+the plan's predicted peak is FLAT at 8.5613 GiB from context 16,896 up, so charging even 54 MiB drops the
+derived window to 16,825 (COMPUTED, V-D RESULTS §4), which is worse than the status quo; (b) lower
+`EXCLUSIVE_GPU_MIN_MIB` toward the real slack and accept more refused boots; (c) document the condition and
+leave the policy — **what V-D did**, in `documentation/server.md` and `vaayu/server/README.md`.
+
+**Re-open condition / what would make it urgent:** an OOM at long context on a box with a tolerated tenant
+(rustdesk, a desktop compositor, a second CUDA process under 256 MiB). Until then this is a documented
+condition, not a defect to spend a boot on.
+
+## [!] RUDRA-CTX-COMPACTION — **R1 LANDED 2026-12-19 (Rudra `3910a40`, OPEN-193), so the original blocker is GONE — but this row STAYS `[!]`, re-blocked on `WINDOW-CONTRACT-085-GAP` above: Rudra consumes the advert one factor of 0.85 off the contract, so D7 would measure a conservative read and credit the ceiling raise for it. Unblocked by Rudra's handoff §5 (Gaps 1+2, together) plus V-C observing the advert. Previous reason, for the record: its only remaining task (D7) waited on Rudra shipping R1, which was gated on D2; re-marked `[~]` -> `[!]` 2026-12-08 per CLAUDE.md §6.** A 78-min Rudra stress run on MiniMax-M2.7 spends **19 % of its wall clock on context compaction forced by `MAX_SEQ_LEN=16384`**. The ceiling can DOUBLE: flash's `S_max` is 32768 (measured on device 2026-11-24) at sdpa-16384's budget profile
 
 **BUILD DOC for this row's remaining task (self-contained):** `docs/superpowers/specs/2026-11-25-D7-verify-ceiling-design.md` — **D7 of 8, MEASURE ONLY, no engine code.** **BLOCKED until Rudra ships R1**, which is gated on D2. Running it earlier measures the OLD trigger and reads as 'the ceiling raise bought nothing' — a wrong conclusion from a correct measurement.
 
@@ -552,7 +848,7 @@ not "no rows"; check each pid's `cmd` before calling it a failure.
 **OPEN, carried out of D3:**
 **2026-12-10 — three of these bullets are CLOSED in place as STALLWATCH-SELF-REPORT A/B/C (the two self-report defects and the `arrivals.jsonl` table row); scope was settled with the USER at step 0: the 2026-12-07 ruling closes the INVESTIGATION, not the whole-branch review's findings. THE ROW STAYS OPEN and does NOT move to `todo-backlog.md`'s archive — its tripwire ruling (re-open on any stop over 10 s with NO long prefill in flight) and its other six bullets are untouched. Suite 4911 -> 4921 (collect-only 5005 -> 5015, +10 = exactly the tests added, 0 failed, skips 94); dense gates both green AFTER the last edit, Llama-3.2-1B ppl 11.90 and Llama-3.3-70B-exl3 ppl 8.87, causality 0.000e+00 each, identical to the 2026-12-09 reference. RESULTS: `docs/2026-12-10-STALLWATCH-SELF-REPORT-RESULTS.md`.**
 - [!] **Step 4 — the cgroup-pressure arm. HELD on the USER's explicit instruction**, unblocked only by their go-ahead. Needs a bounded arm (a transient scope with its OWN `memory.max`, so pressure cannot escape to `user@1000.service`); the manual `vte-spawn` scope has `memory.max = max`, so it cannot produce the condition at all. Precedent for the surface signature from a different mechanism: `docs/2026-11-19-rudra-health-hang-memoryhigh-throttle.md`.
-- [ ] **The USER runs the systemd stop verification** (decision 3 — Claude does not enable/start the unit or re-run the installer). Sheet: `docs/2026-12-03-D3-systemd-verification.md` (gitignored; **verified runnable as written** by review on 2026-12-03, and corrected again at this row's close). Durable essentials, so the sheet is reconstructable: unit is **disabled/inactive** and was **hand-edited** (`MemoryHigh` dropped 2026-11-19) so the installer must NOT be re-run; `KillSignal=SIGINT`, `TimeoutStopSec=120`, `Restart=always`, `RestartSec=5`, `RestartPreventExitStatus=3`, `MemoryMax=28G`; port **9999**; swap `MODEL_PATH` to Llama-3.2-1B for seconds-not-minutes starts and restore `config_local.py` to md5 `caae6ccf7fd13745458e96b3e3909b79` afterwards; **every journal expectation in it is labelled UNOBSERVED** (neither author nor reviewer may run `systemctl`), so the verdict keys on three objective things — `Result=success`, elapsed well inside `TimeoutStopSec=120` (~120 s IS the hang), and no leftover process or GPU memory. The in-flight request MUST carry a `session_id` (`REQUIRE_SESSION_ID=True`, so a session-less curl gets a 400 and nothing is in flight — the false PASS that review caught), and the in-flight premise is proved by a ` REQ ` line in `sessions/d3-stop-test.log` with no matching `requests.jsonl` row.
+- [ ] **The USER runs the systemd stop verification** (decision 3 — Claude does not enable/start the unit or re-run the installer). Sheet: `docs/2026-12-03-D3-systemd-verification.md` (gitignored; **verified runnable as written** by review on 2026-12-03, and corrected again at this row's close). Durable essentials, so the sheet is reconstructable: unit is **disabled/inactive** and was **hand-edited** (`MemoryHigh` dropped 2026-11-19) so the installer must NOT be re-run; `KillSignal=SIGINT`, `TimeoutStopSec=120`, `Restart=always`, `RestartSec=5`, `RestartPreventExitStatus=3`, `MemoryMax=28G`; port **9999**; swap `MODEL_PATH` to Llama-3.2-1B for seconds-not-minutes starts and restore `config_local.py` to md5 `26ea0f4ddb0c240ddeffca9f7318684b (was `caae6ccf7fd13745458e96b3e3909b79` until 2026-12-19, when V-B corrected a stale comment in it; comment-only, no knob moved)` afterwards; **every journal expectation in it is labelled UNOBSERVED** (neither author nor reviewer may run `systemctl`), so the verdict keys on three objective things — `Result=success`, elapsed well inside `TimeoutStopSec=120` (~120 s IS the hang), and no leftover process or GPU memory. The in-flight request MUST carry a `session_id` (`REQUIRE_SESSION_ID=True`, so a session-less curl gets a 400 and nothing is in flight — the false PASS that review caught), and the in-flight premise is proved by a ` REQ ` line in `sessions/d3-stop-test.log` with no matching `requests.jsonl` row.
 - [ ] **The worst single-token decode gap is UNMEASURED** — a known unmeasured quantity, recorded with its settling condition rather than guessed. The 60 s decode floor is **~113x the measured MEAN token** (0.5297 s/token cold), but the worst single token was never recorded: `wire.max_silence_s` 10.71 s is **NOT** that quantity (it begins at `max_silence_at_s` 60.03 s with `heartbeats_sent` 6 and `tokens_held_at_max_silence` 5, i.e. a heartbeat-bounded prefill-to-first-chunk span inside a 67.8 s prefill — an earlier write-up called it "5.6x of margin against the 60 s decode floor", which **compares unlike things** and is withdrawn). Settling it needs per-token gap instrumentation that does not exist (token summaries resolve to 100 ms, `decode_ab_resolution_traps`). **Ruled: do not spend an on-device run on it** — one token would have to take > 60 s for a false fire, and the cost of being wrong is one spurious traceback appended to a file.
 - [ ] [bug] **CARRIED, pre-existing, NOT introduced here: `_session_write` has no `_MAX_REOPEN_FAILURES` bound.** After a drop the key is cleared, so the next line re-`open()`s; on a permanently failing target (read-only `sessions/`, ENOSPC) that is **one failed `open()` syscall per emitted line, for the life of the process** — the reopen storm the sink's `_MAX_REOPEN_FAILURES = 3` exists to stop. **HEAD behaved identically** (its `except OSError` also reset the key), so this change neither adds nor worsens it, and the ValueError case it fixes recovers on the next line and cannot storm. Blast radius is bounded and quiet: a failed syscall, no output flood (unlike the sink, nothing here prints on recovery). **Fix shape if taken: mirror the sink — a failure counter, bounded reopens, reset at the `LIVENESS_EVERY` boundary.** *Re-open condition: a run whose `sessions/` is unwritable mid-run, or any measurement showing the per-line `open()` on the pump thread costing something.*
 - [x] **`stallwatch.py`'s own failure messages are invisible to the repo's warning channel.** **CLOSED 2026-12-10 (STALLWATCH-SELF-REPORT A): `_warn`'s prefix is now `stallwatch WARNING: `, so all SEVEN `_note` messages (the bullet said five) survive `note_if_warning`'s substring test and land in `collected_warnings()` / `env.json`.** Premise re-verified first: `grep -in warning vaayu/server/stallwatch.py` was exit 1, ZERO hits in 407 lines. Flood-safe, checked not assumed: `_note` rate-limits to 1 line / 5 s, `note_if_warning` dedupes by message and `_WARNING_LIMIT = 200` drops the NEWEST, so a storming instrument cannot evict the startup warnings. Test `tests/test_stallwatch_wiring.py::test_a_stallwatch_failure_reaches_the_repo_warning_channel` drives a REAL refusal through `format_line` + `note_if_warning` (not the prefix string); RED at HEAD with `assert []`. RESIDUAL, not a blocker: nothing drives a stallwatch line through the real pump's fd 2 in one process (`tests/test_logs.py:108` covers the fd-2 leg, this test the substring leg), and `grep -rh stallwatch logs/*/server.log` is EMPTY because no recorded run ever failed to arm. RESULTS: `docs/2026-12-10-STALLWATCH-SELF-REPORT-RESULTS.md`. ORIGINAL: `_warn` prints `stallwatch: not armed for …` (and five sibling messages), while `note_if_warning` (`vaayu/server/logs.py`) returns unless `"warning"` appears in the line — so a **silently-off instrument reports itself in a form** neither `collected_warnings()`/`env.json` nor an operator's `grep -i warning` picks up, which is the exact failure class this row exists to end. One word in `_warn`'s prefix.
@@ -578,7 +874,7 @@ not "no rows"; check each pid's `cmd` before calling it a failure.
 
 **2026-12-03: the first bullet is FIXED (D6, shipped on branch `d6-ttft-nonstreaming`); the dense speculative gap the paragraphs below treat as a thing to decide was FIXED, not accepted (commit `c25960e`). The two paragraphs below are the gather's record of the OPEN state and are kept as written.**
 
-**PRE-GATHERED INPUTS (read FIRST, 2026-12-02):** `docs/2026-12-02-D6-ttft-nonstreaming-INPUTS.md` — gathered on D5's close so D6 starts cold. It corrects the build doc, whose **every Vaayu-side line number has drifted** (D1/D4/D5 landed in between) and whose §4 mechanism is **wrong**: the non-streaming row dict (`engine.py:728`) has NO `ttft_s` key at all — the null comes from `_write_request_row`'s own default (`ttft_s=None`, `engine.py:476`, written at `:536`) because the non-streaming caller at `:830` omits the argument that the streaming caller at `:1058` passes. So the plumbing target is: observe a first-token time in `generate()` (`:702`) and pass `ttft_s=` at `:830`; no new row key, no signature change. **Both of the build doc's §5 caveats are RESOLVED by reading, in favour of shape (1):** (a) `cancel` is never None inside `generate()`/`stream()` (`:705`, `:852`), so the criteria at `:640` are installed unconditionally; (b) dense's speculative path and transformers both call the criteria AFTER the first token exists (`vaayu_base.py:7731` seeds it before the loop, checked at `:7769`; transformers 5.5.4 appends at `utils.py:2800`, checks at `:2804`), so the two paths report the SAME quantity and shape (2)'s rename is not needed on definitional grounds. **The hole is bigger than the row says:** a census of all 120 surviving `logs/run-*/requests.jsonl` (424 rows) found **141 null `ttft_s` = 33.3 %**, of which **128 are completed non-streaming requests** (122 `finish=length`, 6 `stop`) and only 11 are honest (`stream=true` errors that never reached a token); the 78-min run folder `run-2026-11-24T03-22-54Z` is **GONE from disk**, so the doc's 352-ptok row is a handoff quotation, not a file. **`run_batch` already populates it** (`:1171`, `:1215-1217`, written `:1322`), so this is one of two writers forgetting an argument, not a missing capability. **Task 7's docs target MOVED today:** `requests.jsonl` fields now live in `documentation/log_reference.md` (`ttft_s` at `:49`, `:142-145`, `:299`), not `documentation/server.md`. Fixture: `DEFAULT_STREAM` is GONE from `config_local.py` (md5 now `caae6ccf7fd13745458e96b3e3909b79`, the doc's is stale), so send an explicit `"stream": false` — and with `temperature: 0`, no `stop` and no `tools`, or `choose_speculative_target` drops dense off the speculative path (`stop_strings` is dropped regardless, `vaayu_base.py:1261`). Suite floor **4529 passed, 94 skipped, 0 failed** (370.97 s FOREGROUND, 2026-12-02); dense gate is **8** tests. Still UNVERIFIED: the hook's host cost (the one real risk, decides shape 1 vs 2), the cost laws themselves, and any on-device behaviour.
+**PRE-GATHERED INPUTS (read FIRST, 2026-12-02):** `docs/2026-12-02-D6-ttft-nonstreaming-INPUTS.md` — gathered on D5's close so D6 starts cold. It corrects the build doc, whose **every Vaayu-side line number has drifted** (D1/D4/D5 landed in between) and whose §4 mechanism is **wrong**: the non-streaming row dict (`engine.py:728`) has NO `ttft_s` key at all — the null comes from `_write_request_row`'s own default (`ttft_s=None`, `engine.py:476`, written at `:536`) because the non-streaming caller at `:830` omits the argument that the streaming caller at `:1058` passes. So the plumbing target is: observe a first-token time in `generate()` (`:702`) and pass `ttft_s=` at `:830`; no new row key, no signature change. **Both of the build doc's §5 caveats are RESOLVED by reading, in favour of shape (1):** (a) `cancel` is never None inside `generate()`/`stream()` (`:705`, `:852`), so the criteria at `:640` are installed unconditionally; (b) dense's speculative path and transformers both call the criteria AFTER the first token exists (`vaayu_base.py:7731` seeds it before the loop, checked at `:7769`; transformers 5.5.4 appends at `utils.py:2800`, checks at `:2804`), so the two paths report the SAME quantity and shape (2)'s rename is not needed on definitional grounds. **The hole is bigger than the row says:** a census of all 120 surviving `logs/run-*/requests.jsonl` (424 rows) found **141 null `ttft_s` = 33.3 %**, of which **128 are completed non-streaming requests** (122 `finish=length`, 6 `stop`) and only 11 are honest (`stream=true` errors that never reached a token); the 78-min run folder `run-2026-11-24T03-22-54Z` is **GONE from disk**, so the doc's 352-ptok row is a handoff quotation, not a file. **`run_batch` already populates it** (`:1171`, `:1215-1217`, written `:1322`), so this is one of two writers forgetting an argument, not a missing capability. **Task 7's docs target MOVED today:** `requests.jsonl` fields now live in `documentation/log_reference.md` (`ttft_s` at `:49`, `:142-145`, `:299`), not `documentation/server.md`. Fixture: `DEFAULT_STREAM` is GONE from `config_local.py` (md5 now `26ea0f4ddb0c240ddeffca9f7318684b (was `caae6ccf7fd13745458e96b3e3909b79` until 2026-12-19, when V-B corrected a stale comment in it; comment-only, no knob moved)`, the doc's is stale), so send an explicit `"stream": false` — and with `temperature: 0`, no `stop` and no `tools`, or `choose_speculative_target` drops dense off the speculative path (`stop_strings` is dropped regardless, `vaayu_base.py:1261`). Suite floor **4529 passed, 94 skipped, 0 failed** (370.97 s FOREGROUND, 2026-12-02); dense gate is **8** tests. Still UNVERIFIED: the hook's host cost (the one real risk, decides shape 1 vs 2), the cost laws themselves, and any on-device behaviour.
 
 **BUILD DOC for the first bullet (self-contained):** `docs/superpowers/specs/2026-11-25-D6-ttft-nonstreaming-design.md` — **D6 of 8; must precede D7, which consumes it.** NOT a one-liner: only the streaming path has a first-token event (`engine.py:936-940`; the doc's `:855-859` has drifted); the non-streaming path runs generation to completion in a worker thread and only then builds its row (`generate` at `engine.py:702`, `thread.start()` `:780`, row written `:830`), so there is no observation point to read. The second bullet is RUDRA's and is SETTLED — the non-streaming call was the AGENTS.md summariser — `build_model("default", context.cfg, session_id=session_id)` at `src/rudra/loop/engine.py:1818`, OPEN-167 comment at `:1810`, **re-verified 2026-12-02 on Rudra's tree, still `main` `cba6fff`**; the handoff's `:1670-1700` has drifted — confirmed to the second in §12.2, not `probe.py`. Vaayu's own half of it (removing the `DEFAULT_STREAM=False` override) is a D1 task.
 
@@ -624,7 +920,7 @@ not "no rows"; check each pid's `cmd` before calling it a failure.
    — no decoration (the `[named]` case WAS decoration as first written and its prompt was changed so a wrong
    selection breaks it). **Gates, all after the last edit:** suite **4911 passed / 94 skipped / 0 failed
    (395.96 s)** against the 4904/94/0 floor measured here at `40df5f3`; collect-only **4998 → 5005 (+7 =
-   tests added)**; `config_local.py` md5 `caae6ccf7fd13745458e96b3e3909b79` unchanged. Dense gates NOT run
+   tests added)**; `config_local.py` md5 `26ea0f4ddb0c240ddeffca9f7318684b (was `caae6ccf7fd13745458e96b3e3909b79` until 2026-12-19, when V-B corrected a stale comment in it; comment-only, no knob moved)` unchanged. Dense gates NOT run
    and why: no production file changed, so they would re-measure an unchanged engine for GPU time.
    **§8:** no knob (coverage is not operator policy); nothing to plumb; the behaviour IS reachable today at
    defaults — the protect loop runs in `BatchScheduler._run` (`scheduler.py:488`) BEFORE the
