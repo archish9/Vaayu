@@ -33,10 +33,28 @@ source on both sides. `subagents/build.py` and `loop/engine.py` line numbers in 
 | **D4** | `usage.prompt_tokens_details.cached_tokens` on both response paths | `2026-11-25-D4-cached-tokens-usage-design.md` | **row CLOSED and removed** — verdict in `todo-backlog.md`, "ARCHIVE — the 15 closed rows removed from `todo.md` 2026-12-10" | none; **DONE 2026-12-02, handoff §21** |
 | **D5** | advertise the derived SAFE window, so Rudra clamps to a number that cannot go stale | `2026-11-25-D5-safe-window-advert-design.md` | **row CLOSED and removed** — verdict in `todo-backlog.md`, "ARCHIVE — the 15 closed rows removed from `todo.md` 2026-12-10" | none; **DONE 2026-12-02, handoff §22** (awaits Rudra) |
 | **D6** | `ttft_s: null` on non-streaming rows drops them out of every prefill fit | `2026-11-25-D6-ttft-nonstreaming-design.md` | `[bug] RUDRA-RUN-TELEMETRY` 1st bullet | must precede D7 — DONE 2026-12-03 |
-| **D7** | verify the raised ceiling on a real Rudra run — **MEASURE ONLY, no engine code** | `2026-11-25-D7-verify-ceiling-design.md` | `[!] RUDRA-CTX-COMPACTION` 3rd task | **R1 SHIPPED 2026-12-19; re-blocked on `WINDOW-CONTRACT-085-GAP` (V-D approach D must ship first)** |
+| **D7** | verify the raised ceiling on a real Rudra run — **MEASURE ONLY, no engine code** | `2026-11-25-D7-verify-ceiling-design.md`, SUPERSEDED for the protocol by `2026-12-20-D7-window-servable-design.md` | **row CLOSED** — verdict in `[x] RUDRA-CTX-COMPACTION` below, full prior text in `todo-backlog.md`, "ARCHIVE — rows closed 2026-12-20" | **DONE 2026-12-20.** Stop rule discharged (`a7182d7` + Rudra `5c78452`), then RAN: **12 band-length requests across 4 arms on one boot, ZERO refusals**, 32,400 tokens served warm with two capacity-length pool entries resident; Rudra read 32,768 off the advert (`window_from_server: true`) and reached 24,850 tokens on the unitbox seed. The **−22 % wall-clock prediction is UNFALSIFIABLE** on this box and was not tested |
 | **D8** | elastic expert tier on MiniMax — INVESTIGATION, real chance of refutation | `2026-11-25-D8-elastic-tier-minimax-design.md` (+ step C: `2026-12-07-D8-C-ratchet-remeasure-design.md`) | **row CLOSED and removed** — verdict in `todo-backlog.md`, "ARCHIVE — the 15 closed rows removed from `todo.md` 2026-12-10" | none; **DONE 2026-12-07 — REFUTED**: 0 `capped its budget` events over 27 uncapped requests, tier at planned throughout, hit rate 29 %. D2's re-base had already closed the ratchet. Handoff §17 answers the deferred Q8-4 |
 
-**WHERE THE THREAD IS, 2026-12-19 (LATEST, end of session): Rudra shipped R1, R2 and R6 — all default-on at
+**WHERE THE THREAD IS, 2026-12-20 (LATEST): D7 RAN, and `RUDRA-CTX-COMPACTION` — the last of the eight
+handoff features — is CLOSED. With it, ALL EIGHT are done or refuted.** MEASURE ONLY, no engine code, one
+commit (this ledger). The verdict, with every number, is the `[x] RUDRA-CTX-COMPACTION` row below; in one
+line: **the advertised 32,768-token window is SERVABLE — 12 band-length requests across 4 arms on one boot,
+zero refusals of any class, 32,400 tokens served warm with two capacity-length pool entries resident — and
+Rudra now reads that window off the advert (`window_from_server: true`), reaching 24,850 tokens on the
+unitbox seed.** Three things travel onward: the **silent `max_tokens` clamp** at long context
+(`stopping.py:27-37`, a 2,000-token ask became 368 at a 32,400-token prompt, with nothing on the wire — it
+never bit in either Rudra run), the new `[ ] RUDRA-WINDOW-OVERSHOOT-33381` row (Rudra's, handed back), and
+the closed OBSERVATION `PREFIX-POOL-SESSION-IDS-VS-PREFIX-SESSIONS`. **The row's old −22 %-wall-clock
+prediction was never tested and is declared UNFALSIFIABLE here.** Rudra handoff:
+`docs/2026-12-20-D7-window-servable-RUDRA-HANDOFF.md`. **There is no unstarted feature left in this thread.**
+What remains in `todo.md`, read off it rather than recalled: `[~] SSE-PREFILL-HEARTBEAT` (its Rudra-side
+on-device acceptance), `[~] WINDOW-CONTRACT-085-GAP` (Rudra-side residue only — every Vaayu task in it is
+`[x]`), `[ ] PINNED-PARK-BYTES`, `[ ] RUDRA-WINDOW-OVERSHOOT-33381` (Rudra's), and five OPEN `[bug]` rows
+(`ADMISSION-COUNTS-UNUSABLE-POOL`, `TOP-OF-WINDOW-SLACK-UNDER-A-TOLERATED-TENANT`, `SIGNAL-STOP-IGNORED`,
+`RUDRA-RUN-TELEMETRY`, `PEEK-KEY-COUPLED-AND-UNTESTED`).
+
+**PREVIOUS STATUS LINE — 2026-12-19 (end of that session): Rudra shipped R1, R2 and R6 — all default-on at
 `3910a40` — so D7's original blocker is GONE. V-C and V-B are CLOSED the same day. **THE NEXT THING TO WORK IS
 V-D APPROACH D, and it is NOT gated on Rudra** — execute it from
 `docs/superpowers/specs/2026-12-19-V-D-stable-chain-advert-design.md`, which is written to be self-contained for
@@ -583,10 +601,25 @@ with the explicit condition that they land together. Rudra may also answer the h
 pool-capacity number should drive the compaction trigger at all, given one compaction MEASURED at 372/385/368 s
 against a COMPUTED ~177 s for simply taking the prefix miss at ~24 k positions.
 
-**Stop rule:** do not run D7 until Gaps 1+2 land on Rudra's side AND V-D approach D has shipped. V-C has
-observed the advert (DONE), but the observation is what produced V-D, so observing it is no longer sufficient.
-Running it
-before either measures the wrong contract.
+**Stop rule — SATISFIED AND DISCHARGED 2026-12-20; D7 then RAN under it.** It read: *do not run D7 until
+Gaps 1+2 land on Rudra's side AND V-D approach D has shipped. V-C has observed the advert (DONE), but the
+observation is what produced V-D, so observing it is no longer sufficient. Running it before either measures
+the wrong contract.* **Both sides landed:** V-D approach D was merged on Vaayu as `--no-ff` **`a7182d7`**
+(live `/health` and `/v1/models` serve `safe_prefix_chain.tokens` **32768** with `binding_constraint`
+`max_seq_len`), and Rudra deleted `COLD_FIRST_REQUEST_TOKENS` at **`5c78452`** ("delete
+COLD_FIRST_REQUEST_TOKENS; advert is now boot-stable (OPEN-214)" — `safe_window_for` now takes
+`int(32768/0.85) = 38,550`, caps it at the advertised 32,768 and triggers compaction at 27,852), which is
+Gap 1 applied and Gap 2 superseded by measurement rather than left unapplied. **Both commit ids verified by
+`git log` in their own repos 2026-12-21**, not carried from a report.
+**D7 ran 2026-12-20 and the contract half is CONFIRMED END-TO-END on the wire:** a real Rudra run recorded
+`env.window_from_server: True`, `safe_window: 32768` and `safe_window_source:
+data.0.safe_prefix_chain.tokens`, against the prior Mac run's `safe_window: 26215` at the same `max_seq_len`.
+See the CLOSED `RUDRA-CTX-COMPACTION` verdict below for what D7 measured and what it did not.
+
+**THIS ROW STAYS `[~]`, and only for its Rudra-side residue — every Vaayu task in it is `[x]`.** What is
+still open is the handoff's §7 question (whether a pool-capacity number should drive the compaction trigger
+at all), which is Rudra's to answer and has had no reply. Nothing here blocks any Vaayu work, and no Vaayu
+work is planned against it.
 
 ## [bug] TOP-OF-WINDOW-SLACK-UNDER-A-TOLERATED-TENANT — the advert's own measurement left **54 MiB** of VRAM free at the peak, while the server tolerates a foreign GPU process up to **256 MiB** before refusing to load. Found 2026-12-19 by V-D's step-1 probe. **PRE-EXISTING; gates nothing today; no fix attempted**
 
@@ -614,147 +647,149 @@ leave the policy — **what V-D did**, in `documentation/server.md` and `vaayu/s
 (rustdesk, a desktop compositor, a second CUDA process under 256 MiB). Until then this is a documented
 condition, not a defect to spend a boot on.
 
-## [!] RUDRA-CTX-COMPACTION — **R1 LANDED 2026-12-19 (Rudra `3910a40`, OPEN-193), so the original blocker is GONE — but this row STAYS `[!]`, re-blocked on `WINDOW-CONTRACT-085-GAP` above: Rudra consumes the advert one factor of 0.85 off the contract, so D7 would measure a conservative read and credit the ceiling raise for it. Unblocked by Rudra's handoff §5 (Gaps 1+2, together) plus V-C observing the advert. Previous reason, for the record: its only remaining task (D7) waited on Rudra shipping R1, which was gated on D2; re-marked `[~]` -> `[!]` 2026-12-08 per CLAUDE.md §6.** A 78-min Rudra stress run on MiniMax-M2.7 spends **19 % of its wall clock on context compaction forced by `MAX_SEQ_LEN=16384`**. The ceiling can DOUBLE: flash's `S_max` is 32768 (measured on device 2026-11-24) at sdpa-16384's budget profile
+## [x] RUDRA-CTX-COMPACTION — **CLOSED 2026-12-20 by D7: the raised 32,768-token window IS SERVABLE — 12 band-length requests across 4 arms on ONE boot, ZERO refusals of any class, server alive 3 h 22 m — and Rudra now reads that window off Vaayu's advert end-to-end. The row's original −22 %-wall-clock prediction was NEVER TESTED and is declared UNFALSIFIABLE on this box.** Full prior text in `todo-backlog.md`, "ARCHIVE — rows closed 2026-12-20". Detail `docs/2026-12-20-D7-window-servable-RESULTS.md` (written at 635 lines, then annotated by this task with
+the stage-B rerun's superseding figure and one corrected claim); SDD ledger `.superpowers/sdd/2026-12-20-D7-window-servable/progress.md`; Rudra handoff `docs/2026-12-20-D7-window-servable-RUDRA-HANDOFF.md`. **MEASURE ONLY — no engine code was written; `git status --porcelain` was ` M todo.md` for the whole row**
 
-**BUILD DOC for this row's remaining task (self-contained):** `docs/superpowers/specs/2026-11-25-D7-verify-ceiling-design.md` — **D7 of 8, MEASURE ONLY, no engine code.** **BLOCKED until Rudra ships R1**, which is gated on D2. Running it earlier measures the OLD trigger and reads as 'the ceiling raise bought nothing' — a wrong conclusion from a correct measurement.
+**The row keeps its own numbers, because `docs/` is gitignored (CLAUDE.md §7) and none of the three documents
+above survives a fresh clone.**
 
-**Handoff to Rudra:** `HANDOFF-RUDRA-CONTEXT-2026-11-24.md` (repo root, at the user's explicit request —
-self-contained: both cost laws, the 1125 s decomposition, the 7 ranked Rudra asks with prices, Vaayu's own
-build list V1-V5, the NOT-building table, 8 questions and a reply section Rudra fills in and sends back).
-**Rudra replied TWICE (§9/§10, §11.9) and Vaayu answered twice (§11, §12). BUILD GATE LIFTED for V0.**
-Rudra's §11.9: R1 is **held** pending V0 (owner-approved); its 502s match Vaayu's OOM kills to within
-3-4 s and `ff20cbb4bfa5` is Rudra's own session id for Vaayu's named orphan — the OOM diagnosis is
-confirmed from both sides. Rudra's stream-chunk timeout is 600 s / 300 s default, so Vaayu's 17.66 s
-silences CANNOT trip it and the heartbeat cadence defect stays unprioritised. `cached_tokens` confirmed
-zero-parse on `langchain_openai` 1.4.2 (`chat_models/base.py:4168,4222`). R2 now, R3 is the direction
-with no date. Vaayu's §12 settled the non-streaming request as the **AGENTS.md summariser** (bare
-session id, completion at 11:58:42 IST = Rudra's own `close()` time, 140 tokens, `tools: 0`) and found
-[bug] EMPTY-BREAKDOWN-STOP. **§15 (posted after the A/B) tells Rudra the OOM is root-caused and was
-Vaayu's, that the mitigation is live, and that R1 stays held for a NEW reason — COLD-FIRST-LONG-PREFILL-OOM
-rather than host RAM. The release signal for R1 changed: it is now "a cold long first request is safe",
-not "V0 landed".**
-**Earlier state, for the record:** Vaayu's §11 carries three
-corrections (the two OOM kills, the one orphaned request per run, and "42/42 no crash" as survivorship
-bias), the refutation of Rudra's `stream: false` theory for the compaction calls (all three streamed:
-324/328/326 chunks — but max silence 16.96 / 17.66 s against a 10 s keepalive), the `cached_tokens`
-decision, and the request that **Rudra HOLD R1 until HOST-RAM-CEILING is fixed**. **Nothing builds until
-Rudra answers §11.8 (Q9-Q13).** Build order now: V0 (memory) -> R6+R2 (Rudra wiring) -> V3
-(`cached_tokens`) -> R1 -> V1 (verify ceiling) -> R5/R3.
+**STAGE A CARRIES THE SERVABILITY CLAIM.** One boot (PID 112028, run dir `logs/run-2026-12-20T08-48-30Z`,
+MiniMax-M2.7 EXL3, `max_seq_len` 32768, `flash_attention_2`, `PREFIX_COMPRESS=9`, `PREFIX_SESSIONS=3`, server
+inside a `systemd-run --scope -p MemoryMax=28G` unit, the driver OUTSIDE it because production Rudra runs
+off-box). 13 band-length requests fired, **12 ran to their own `finish_reason` and all 12 served** (the
+thirteenth was cancelled by an implementer's own `timeout 590` wrapper, not by the engine):
+rung **30,000** 2/2 served (`stop` ×2) · **31,500** 2/2 (`length` ×2) · **32,400** 8/8 (`length` ×8). Every
+rung landed on the server's own `prompt_tokens` EXACTLY — the rig re-encoded until the prompt counted to the
+target, and the live chat-template overhead was MEASURED at **40 tokens**, identical at two calibration
+lengths (28,500→28,540 and 25,650→25,690). **0 `VramPlanError`, 0 `ContextTooLong`, 0 OOM kills**
+(`oom_kill` 0 on all 24 telemetry lines; cgroup `memory.peak` 29,455,892,480 B = 27.43 GiB against the 28 G
+cap), config md5 `26ea0f4ddb0c240ddeffca9f7318684b` unchanged, repo collect-only **5024**, artefact suite
+**64 passed**. Suite floor re-measured at the start: **4930 passed / 94 skipped / 0 failed in 430.11 s**
+(the plan's 4904/4998 was dated 2026-12-10; the +26 traces to `f1695d2`, V-D).
 
-**Evidence:** `logs/run-2026-11-24T03-22-54Z` (42 requests, snapshot kept at
-`/tmp/.../snap`). Rudra ran off-box (`client.forwarded: true`), so only Vaayu's own telemetry was
-available — no prompt text, by design (`logs-are-a-support-artifact`).
+**THE EVICTION ANSWER (arm 2d, three DISTINCT 32,400-token prompts on `arm2d-s0/s1/s2`, `max_tokens`
+omitted): graceful DISPLACEMENT, never a refusal.** `s0` hit 32,399/32,400 (1 new position, ttft 2.7 s);
+`s1` and `s2` matched only the 34-token template and re-prefilled 32,366 positions (ttft 240.9 / 242.7 s).
+All three served, `finish_mix {"length": 3}`, `refusals: []`. Occupancy pinned at **`pool now 10.08 GB` on
+all three `pool re-budget` lines** — two entries, never three — while the `prefix_cache` `evict` counter rose
+**4 → 7: three evictions for three stores**. So the advert's `chains_at_full_length: 2` against
+`prefix_sessions: 3` is exactly what the engine does. **Per session, reuse COLLAPSES rather than degrading**
+(a displaced session's next turn re-prefills in full), which is what the capacity warning says in words.
+**TRAP, cost two subagents a wrong conclusion: `evicted 0.00 GB` on a `pool re-budget` line is NOT the
+eviction signal** — that line reports only what the RE-BUDGET evicted, while displacement happens at store
+time, which it never sees. **The counter is the oracle.**
+**Stage A measured NO reuse QUALITY and must not be read as having done so:** within one invocation each
+request takes its corpus offset from the rung's sequence number, so two requests on one session share only
+the 34-token template. Arm 1's four "hits" are all `match_len=34`; its `hit_rate=80% saved=136/148130 tok`
+is arithmetically 4 × 34 — template matches, nothing more.
 
-**What the run actually costs (non-overlapping, 4690 s span, server 97 % busy, strictly serial, N=1):**
+**THE HEADLINE PRODUCTION FINDING (arm 3, the Rudra-shaped `max_tokens=2000` ask): `max_tokens` is SILENTLY
+CLAMPED as the prompt nears the window.** `vaayu/server/stopping.py:27-37` returns
+`min(requested, max_seq_len - prompt_len)`. OBSERVED: at prompt 30,000 the `cap` granted was 2000; at 31,500
+it was **1,268**; at 32,400 it was **368**, delivered as `finish_reason: "length"` with **no refusal, no
+error and nothing on the wire** — the clamp is recorded server-side as `cap` in `requests.jsonl` and is
+invisible client-side. COMPUTED rule for clients: `prompt_len ≤ max_seq_len − N` to get N tokens out.
+**In BOTH stage-B runs the clamp never bit** (`cap == max_tokens` on all 19 + all 48 rows), because Rudra's
+asks at long context are small — the longest unitbox row was prompt 24,850 with an 800-token ask and 7,918
+tokens of headroom. **Arm 3 is therefore the GENTLEST arm, not an extra stress** (Ruling R9-A): omitting
+`max_tokens` yields `cap = max_seq_len − prompt_len`, and `min(2000, budget)` equals that budget whenever
+`budget ≤ 2000`, so at 31,500 and 32,400 arm 3 is bit-for-bit the same admission ask as arms 1/2/2d. Only
+rung 30,000 (cap 2,000 against a 2,768 budget) was a new configuration.
 
-| block | s | share |
-|---|---|---|
-| decode, normal turns (0.504 s/token) | 2220 | 47 % |
-| decode, 3 compaction summaries (~600 tok each) | 885 | 19 % |
-| prefill, new-position compute (6.70 ms/position) | 763 | 16 % |
-| prefill, fixed per request (16.4 s x 41) | 672 | 14 % |
-| idle (Rudra think/tool time) | 150 | 3 % |
+**STAGE B CARRIES THE CONTRACT CLAIM AND NOTHING ELSE.** `env.window_from_server: True`,
+`safe_window: 32768`, `safe_window_source: data.0.safe_prefix_chain.tokens`, `ceiling_source:
+data.0.max_seq_len`, `env.platform: Linux 6.17.0-35-generic` — **Rudra read 32,768 off the advert and ran on
+it**, against the prior Mac run's `safe_window: 26215` at the same `max_seq_len`. That also closes this row's
+fourth task ("confirm Rudra reads that field rather than a hardcoded 16 k") with evidence rather than
+inference. **LANDING POINT, verbatim: a real Rudra run at a 32,768 window on the unitbox seed reached 24,850
+tokens, 3,002 short of the band. n=1 is an existence statement, not an average.** (48 rows,
+17:54:50Z–19:24:42Z, 12 sessions: rows ≥ 27,852 **0**, refusals **none**, `could not store session` **0** in
+the window, compaction signature **0**, Rudra `compactions: 0` in every role, finish mix 34 `tool_calls` /
+13 `stop` / 1 `length`, wall 6,019.7 s.) **Stage B ran TWICE and the first run is SUPERSEDED, not hidden:**
+it used the WRONG seed — `scripts/baseline_project/REQUEST.txt` (tempconv, 460 B), because the controller
+wrongly asserted that was `--request-file`'s default — and reached **7,904** tokens. The rerun on the seed
+the user actually chose, `REQUEST-open208.txt` (unitbox, 1,140 B, md5 `a3c35840967bfd98c73c35786e6acce5`),
+reached **24,850**, i.e. **16,946 tokens / 3.1× further**. The two are NOT averaged; 24,850 is this row's
+stage-B number. **NEVER write "the window is servable" of stage B** — it never exceeded 24,850 tokens, 0
+compactions means the compaction bar was never exercised, and the clamp never bit. Stage A carries
+servability, stage B carries the contract, and **neither corroborates the other.**
+Also for the record, not a window result: the unitbox run exited `rc=1` — 4 tasks done, 1 blocked on
+`pytest ModuleNotFoundError: 'unitbox'` in the GENERATED project, i.e. the agent's own task outcome.
+Stage B needed `laya` (absent, then USER-AUTHORISED into `.venv` via `uv sync` + `uv pip install
+'laya[onnx]'`, `import laya` 0.6.0, CPU onnxruntime so it does not contend for the 16 GB of VRAM) and
+`RUDRA_BIN=/home/a/code/ai-ml/agent/RudraAnvil/.venv/bin/rudra` — the `rudra` on PATH is a STALE pipx install
+(`deepagents` `DEEPAGENTS_DEFAULT_SUMMARY_PROMPT` ImportError).
 
-**Two cost laws, both fitted on this run (rms 2.1 s over 41 requests):**
-- `TTFT = 12.8 s (per-request expert disk read) + 3.6 s (first chunk's 256-expert visit) + 6.70 ms x new_positions`
-- `decode = 0.504 s/token` flat (exp_disk 0.270 + compute 0.200), `gb_tok` 2.62 of a 4.40 GB working set,
-  expert cache 25 % RAM / 29 % VRAM. **At the floor** — consistent with `minimax-vram-tier-refuted` (2026-10-16)
-  and ATTN-AB (flash's 2.4x bigger tier moved `gb_tok` 0.08 %).
+**NEW FACT worth carrying forward — pool capacity in SESSIONS scales INVERSELY with context length.** Stage A
+logged *"Budget 10.65 GB holds 2 session(s) at this session's measured 5.04 GB"* (`server.log:2590`); the
+unitbox run logged *"Budget 10.60 GB holds 7 session(s) at this session's measured 1.45 GB"*
+(`server.log:9488`, 18:37:30.422Z, session `7dc786d2e23c-t1-tester`). **Same budget, 2 slots at full length
+and 7 at real agent traffic's length — so `chains_at_full_length: 2` is a WORST-CASE figure**, and real
+traffic pools several times more sessions than the advert's full-length number implies.
 
-**`prefill_chunk_size` is NOT a lever — checked and discarded.** 88 new positions cost the same 3.6 s as a
-full 512 chunk, which looks per-chunk, but 23 chunks cost 81.6 s not 23 x 3.6 + tokens: the per-chunk floor is
-paid ONCE because module-list chunk retention already works (row 45). Only the 3.6 s is chunk-count-bound.
+**REAL LIMITS THAT ANNOUNCED THEMSELVES INSIDE THE BAND (each one served its answer anyway):** **three**
+`could not store session … CUDA out of memory` events across the stage-A boot — `server.log:931` (arm1-s0,
+183.69 MiB free), `:5980` and `:7328` (both arm3-s0, 67.69 and 227.69 MiB free) — **the count is 3, not 1;
+the SDD ledger and the Task 8/8d reports said 1, which was true only until arm 3 ran.** Zero in the unitbox
+window. Plus one `decode graphs refused for model.layers.38` (20.00 MiB ask, 13.69 MiB free), after which the
+boot decoded eagerly.
 
-**The compaction block.** 3 requests, ptok 11750 / 10123 / 7465, `prefix_match_tokens = 7`, `finish = stop`,
-out 555 / 595 / 595, wall 372 / 385 / 368 s = **1125 s**. Each is preceded by a chain that had grown to
-14340 / 12818 / 10172 tokens against `cap = max_seq_len - prompt_tokens`, and followed by a shorter chain that
-also matches 7 — the summarize-then-restart signature. Inferred from shape, not from text.
-With the 7 other full-miss requests the full-miss block is **39 % of busy time**; 42 % of all prompt positions
-sent (113911 of 269083) were re-prefilled.
+**WHAT THIS ROW DID NOT ESTABLISH, stated so nothing travels onward as settled:** **the ceiling** — nothing
+refused, so the edge was never found; 32,400 is the highest length ASKED, and the 32,400–32,767 sliver was
+never fired. **The failure mode by class above the band** — no `VramPlanError` has ever been provoked at any
+prompt length on this box. **Reuse quality** (see above). **Any decode verdict** — the ±3 %-of-0.504 s/token
+bar was WITHDRAWN and decode is RECORDED only, because the published metric is whole-request wall per token
+with prefill included and the reference bucket has n=3; a prefill-removed diagnostic over the 12 served band
+requests is nonetheless tight at median **0.5433 s/token** (range 0.5283–0.5873). **A wall-clock verdict
+against the 4,690 s baseline** — UNFALSIFIABLE here: the baseline run dir is pruned, it straddled the
+2026-11-24 config change, and nothing on hand compacts. **End-to-end servability at the top of the window.**
+**Anything about any other model, quant format, MoE forward or compute device** — this is ONE checkpoint on
+the module-list forward; CLAUDE.md §5 cuts both ways.
 
-**The lever this row exists for — and ATTN-AB already named it.** That row closed `sdpa` as 2.2 % FASTER than
-`flash_attention_2` on decode, measured `reserve_gib` 8.77 vs 4.69 (−4.08 GiB), and said: *"Flash's real
-advantage is the LARGER DERIVED CONTEXT at the same reserve, which this probe deliberately did not measure
-(`MAX_SEQ_LEN` pinned). If that pin is ever removed, re-open the choice."* **This run is that case.** The
-4.08 GiB sdpa charges as score buffer (48 heads x 512 chunk x 16384 keys x 10.9 B/elem = 4.09 GiB, which is
-most of the 8.77 GiB reserve's 4.89 GiB non-KV half) is worth ~17250 tokens of KV at the measured
-248 KiB/token. Raising `MAX_SEQ_LEN` on `sdpa` cannot be paid for: `pinning_budget` is 4.04 GiB against a
-`protected pin demand` of 3.26 GiB, so +2.18 GiB of KV (16384 -> 25599) would push non-expert weights back
-onto the stream.
+**TWO FINDINGS HANDED BACK, as their own entries below:** `RUDRA-WINDOW-OVERSHOOT-33381` (open, Rudra's) and
+`PREFIX-POOL-SESSION-IDS-VS-PREFIX-SESSIONS` (closed, an OBSERVATION refuted by its own run's data).
+Unexercised next step, if the band is ever to be driven end-to-end: a HEAVIER seed than unitbox, with its own
+acceptance for "heavy enough" and a fresh look at comparability — **its own row, not this one.**
 
-**MEASURED ON DEVICE 2026-11-24 — five boots, both kernels.** A boot costs ~30 s (experts stream on
-demand, so the plan line lands 15 s in), so this is cheap to redo. `config_local.py` was restored
-byte-identical afterwards (md5 9492216337655e0781ce2a110369fd38).
+## [ ] RUDRA-WINDOW-OVERSHOOT-33381 — **RUDRA'S TO FIX, handed back 2026-12-20. Tracked here so it is not dropped; Vaayu's refusal was verified CORRECT at source and needs no change. NOT a Vaayu bug, so this is not a `[bug]` row**
 
-| arm | kernel | `MAX_SEQ_LEN` | got | `S_max` | reserve GiB | pinning GiB | expert RAM GB | expert VRAM GB | MoE cache | prefix GB |
-|---|---|---|---|---|---|---|---|---|---|---|
-| run 08-13 | sdpa | 16384 | 16384 | 26111 | 8.77 (KV 3.88) | 4.15 | 9.92 | 3.21 | 45/62 | 12.47 |
-| A | sdpa | unset | **8192** | 26620 | 4.79 (KV 1.94) | 8.22 | 16.16 | 7.56 | all 62 | 6.21 |
-| B | flash | unset | **8192** | **32768** | 3.50 (KV 1.94) | 9.52 | 16.23 | 8.95 | all 62 | 6.19 |
-| C | flash | 16384 | 16384 | 32768 | 4.69 (KV 3.88) | 8.33 | 9.99 | 7.69 | all 62 | 12.21 |
-| D | flash | 32768 | 32768 | 32768 | 8.56 (KV 7.75) | **4.45** | 9.12 | 3.53 | 49/62 | 13.09 |
-| E | sdpa | 26620 | **REFUSED** (`VramPlanError`, exit 3) | — | — | — | — | — | — | — |
+**OBSERVED at source** (re-verified 2026-12-21 by reading the file, not the report):
+`logs/run-2026-12-18T02-40-19Z/requests.jsonl` row index **206** of 242, ts **2026-12-19T09:57:56+00:00**,
+session `0ae8093b5118-t1-a1-1`, `error.type` **`ContextTooLong`**, `prompt_tokens` **null** (as on every
+refused row), message verbatim: *"prompt is 33381 tokens but this model's derived context window is 32768
+tokens, leaving no room to generate. Shorten the prompt by at least 614 tokens."*
 
-- **flash's ceiling is 32768; sdpa's is ~26.1-26.6 k.** Neither is the model's limit — `position_limit` is
-  `max_position_embeddings` = 196608, so both come out of `solve_max_seq_len`, i.e. both are VRAM-bound.
-  flash's lands exactly on a 512-token chunk boundary (64 x 512) and did not move across three boots;
-  sdpa's lands mid-period and DRIFTS with free VRAM — arm E pinned the 26620 arm A had just derived and
-  the next boot refused it. That refusal exits 3, and `RestartPreventExitStatus=3` in `vaayu.service`
-  leaves the unit `failed` with no auto-restart: **a too-large `MAX_SEQ_LEN` takes the box down until a
-  human runs `systemctl start`.** Pin a chunk boundary, not an `S_max` read off an earlier boot.
-- **flash at 32768 costs what sdpa costs at 16384** (arm D vs the 08-13 run): pinning 4.45 vs 4.15 GiB —
-  both clear the 3.26 GiB protected floor — expert VRAM 3.53 vs 3.21 GB, 49/62 vs 45/62 layers cached.
-  **2x the context ceiling for flash's measured +2.2 % decode and nothing else.**
-- **CORRECTION, this paragraph used to say "on `sdpa` the context cannot be raised AT ALL". That was
-  wrong.** The planner does not stop at the 0.78 GiB of slack over the protected floor: it pays the larger
-  score buffer and KV out of the expert VRAM tier, which sits ABOVE that floor. sdpa validates to ~26.1 k.
-  The real sdpa penalty is the smaller, drifting ceiling plus less budget at any shared context — arm C vs
-  the 08-13 run, same 16384: reserve 4.69 vs 8.77 GiB, pinning 8.33 vs 4.15, expert VRAM 7.69 vs 3.21 GB
-  with no partial-caching restriction at all. (That bigger tier is NOT a speed claim — ATTN-AB measured it
-  moving `gb_tok` 0.08 %, and `minimax-vram-tier-refuted` settled it.)
-- **NEW RISK at 32768, absent at 16384:** one full-length prefix entry is 32768 x 248 KiB = 7.75 GiB, so the
-  13.09 GB prefix budget holds ~1.7 of them where 12.47 GB held ~3.2 at 16384. With `PREFIX_SESSIONS=3` the
-  pool can now go over capacity and evict — which the 03-22 run was proved NOT to be doing (no capacity
-  warning). Watch `[Vaayu-Prefix] WARNING: prefix pool over capacity`; compress-on-evict (Plan I, 9-bit) is
-  the existing mitigation and needs >= 2 sessions over budget to engage.
+**Vaayu's side is clean and closed:** correct class, exact arithmetic (613 over the window, 614 to leave room
+for one output token), an actionable remedy, `wall_s 0.0` before any GPU work, and the server survived.
+**CORRECTION to `…-RESULTS.md` §6 finding 3, caught by Task 12 re-reading the rows:** it says *"the next
+request on that session served four minutes later"* — **both halves are wrong.** Session
+`0ae8093b5118-t1-a1-1` has NO further row in that file at all; the next row (idx 207, 2026-12-19T10:02:08Z,
+**4 min 12 s** later) is a DIFFERENT session id, `0ae8093b5118-t1-a1-**2**`, and it finished **`cancelled`**,
+not served. The next row to serve normally is idx 208 at 10:05:10Z (**7 min 14 s** later), session
+`7dbd1981ebbd-t1-a1-1`, 5,075 prompt tokens, `tool_calls`. The survival claim stands; the recovery detail as
+written does not. The refusal fires in `resolve_max_tokens`
+(`vaayu/server/stopping.py:29`) at `prompt_len >= max_seq_len`, so **the advertised window is a hard wall with
+no soft landing below it** — V-D step 1 established there is no 400 path anywhere between 27,803 and 32,767.
 
-**Ownership split — neither side alone clears the block (1125 s).** Vaayu owns the CEILING: a prompt over
-`max_seq_len` is `ContextTooLong` -> 400 (`server/stopping.py:29`), so Rudra cannot opt out of compacting.
-Rudra owns the APPROACH to the ceiling and the PRICE of each compaction; at any ceiling, chains still grow
-(~1806 tokens/turn here) and compaction still fires. Estimated on this run: Vaayu alone (3 compactions -> 1)
-saves ~750 s; Rudra alone (summary output capped ~250 tok instead of 555-595, and summarising a WINDOW
-instead of the whole 7.5-11.8 k history) saves ~627 s; both together leave ~166 s, i.e. **~959 s of 1125 s
-(85 %)**. They are not additive — each shrinks what the other can still save.
+**The overshoot is Rudra's:** it was told 32,768 (`safe_window_source: data.0.safe_prefix_chain.tokens`) and
+assembled 33,381. **Not reproduced by D7** — neither stage-B run carries a single error row, and the heavier
+unitbox seed peaked at 24,850 tokens. **Also handed back in the same document: Rudra's own evidence records no
+DECLARED context** — no `context_tokens` key and no `16384` anywhere in its evidence dirs, `32768` appears only
+as `max_seq_len`/`safe_window`, and `env.window_from_server` defaults `True` (`config/schema.py:196`) so it
+proves the switch is on, not which ceiling bound. The only record of the declared value for the valid arm is
+the `declared-config.json` D7 wrote **by hand**. That is a Rudra instrumentation gap, not a Vaayu one.
 
-**Tasks**
-**Measured 2026-11-24 (evidence this row's premise rests on, not an open task).** Plan line read on both kernels, `MAX_SEQ_LEN` unset and pinned (table above).
-      flash loads on MiniMax (`✅ Attention implementation: flash_attention_2`, 0.00 B/score-element);
-      its `S_max` is **32768** against sdpa's 26111-26620. Note the UNSET derivation is 8192 on BOTH
-      kernels — `plan_vram` derives "largest context whose predicted peak fits the reserve FLOOR", so
-      unsetting `MAX_SEQ_LEN` HALVES today's context. The ceiling must be pinned, not derived.
-- [~] **PIN IS LIVE 2026-11-24** — `config_local.py` now `ATTN_IMPLEMENTATION = "flash_attention_2"` +
-      `MAX_SEQ_LEN = 32768` (the kernel is NAMED, not `None`: a silent fall back to sdpa would pair this pin
-      with sdpa's 26620 and exit 3). Boot `logs/run-2026-11-24T10-45-20Z`: flash active, 0.00 B/score-element,
-      `max_seq_len=32768` validated against `S_max=32768`, reserve 8.56 GiB (KV 7.75), **pinning 4.12 GiB**
-      over the 3.26 GiB protected floor, expert VRAM 3.2 GB restricted to 44/62 layers (the old sdpa-16384
-      run: 3.21 GB, 45/62 — so the tier is UNCHANGED and none of flash's freed VRAM went to it), prefix
-      12.92 GB, loaded in 18.0 s. `/v1/models` advertises `max_seq_len: 32768`. **The re-run is what is left.**
-      Pin margin: this boot solved 32768 with pinning 4.12 vs arm D's 4.45 GiB at 12.71-12.72 GiB free VRAM,
-      so the headroom really is under one 512-token chunk — see the config comment.
-- [ ] Re-run the same
-      Rudra scenario. At 32768 the three chains that compacted (14340 / 12818 / 10172 prompt tokens plus
-      ~600 out) never reach the cap, so the prediction is the WHOLE 1125 s block goes, not two thirds:
-      −1125 s + 68 s of flash decode tax (6159 tokens x 2.2 % x 0.504 s) = **−1057 s of 4690 s, −22 %
-      wall clock.** -> verify: zero requests with `prefix_match_tokens <= 10` and `finish=stop` and
-      `tokens > 400`; no prefix-pool-over-capacity warning; decode within +3 % of 0.504 s/token.
-- [ ] **Blocker on the Rudra side, and it is the whole ownership point:** Vaayu raising the ceiling changes
-      nothing unless Rudra's own compaction trigger follows it. Vaayu already advertises `max_seq_len` on
-      `/health` and `/v1/models` (`server/app.py:670,723`) and Rudra queried `/v1/models` 3x in the 03-22
-      run — so confirm Rudra reads that field rather than a hardcoded 16 k before crediting this row with
-      the −22 %.
+**Where the ask lives:** `docs/2026-12-20-D7-window-servable-RUDRA-HANDOFF.md` §5 and §6.
+**Close this row when** Rudra reports its assembly clamps to the advertised window (and, separately, records
+the declared ceiling in its run metadata). **No Vaayu work is required or planned.**
 
-**Stop rule:** do not re-open the MiniMax expert VRAM tier (SETTLED 2026-10-16, reconfirmed by ATTN-AB from
-the opposite direction). This row is about CONTEXT, not about the tier.
+## [x] PREFIX-POOL-SESSION-IDS-VS-PREFIX-SESSIONS — **OBSERVATION, investigated 2026-12-20 and CLOSED as NOT A DEFECT: 81 distinct session ids against `PREFIX_SESSIONS = 3` is REAL but harmless — the same run's own data refutes the thrashing premise, with `prefix_hit` true on 240 of 242 rows and `prefix_match_tokens > 1000` on 178. Deliberately NOT filed as a `[bug]`: there is nothing to fix.** Full text in `todo-backlog.md`, "ARCHIVE — rows closed 2026-12-20"
+
+**Carried here because the caveat is load-bearing:** the harmless verdict rests on Rudra minting one id **per
+ROLE** and running those roles **SEQUENTIALLY** (`…-t1-a1-1`, `…-architect`, `…-breakdown`, `…-clarify`), so
+few are live at once and three slots suffice. **That is a property of Rudra today, not a guarantee.**
+**RE-OPEN CONDITION: a workload that runs roles CONCURRENTLY** — then the slot count starts to bind and the
+measurement must be redone. The Rudra handoff asks them to say so before that ships.
 
 ## [bug] SIGNAL-STOP-IGNORED — a server survived both SIGINT and SIGTERM; found 2026-11-24 while cycling boots for RUDRA-CTX-COMPACTION. **PREMISE CORRECTED: it was NOT idle.** **STAYS OPEN after D3 (2026-12-03): the INSTRUMENT SHIPPED, the HANG DID NOT REPRODUCE, no fix was built**
 
