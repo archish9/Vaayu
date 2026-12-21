@@ -346,6 +346,83 @@ govern here — there are no chunks on a non-streaming call.
 
 **IT ALSO BOUNDS `[~] SSE-PREFILL-HEARTBEAT`'s pending acceptance:** see that row.
 
+## [~] STREAMING-ADVERT — advertise the derived streaming recommendation on both surfaces, and make Rudra's IN-GRAPH calls stream. **DESIGN APPROVED by the USER 2026-12-21.** The chosen answer to `[ ] NON-STREAMING-SILENCE`, and the first item through a deliberate policy change: **an engine fact the client needs arrives as ADVERT DATA, not as a handoff document** (user's instruction, 2026-12-21 — three numbers have already been hardcoded Rudra-side from past handoffs: `DEFAULT_OUTPUT_RESERVE = 1024` at `summary_cutoff.py:90`, `timeout: 300` / `test_timeout: 600` at `config/schema.py:409`/`:433`)
+
+**DESIGN (self-contained, written to be built COLD in a fresh session):**
+`docs/superpowers/specs/2026-12-21-streaming-advert-and-rudra-stream-design.md`, written at Vaayu `7996649`
+/ Rudra `e8e3221`. **`docs/` is gitignored (§7), so this row carries the load-bearing facts.**
+
+**WHAT THE CHANNEL ALREADY IS, so nobody rebuilds it:** Vaayu publishes `batching: {helps,
+recommended_client_concurrency, reason}` — already a CLIENT-POLICY field — via `batching_hint_payload`
+(`app.py:627-643`) on `/v1/models` (`:1049`) and as `batching_hint` on `/health` (`:1018`); Rudra
+consumes it generically in `src/rudra/llm/batching.py` (one startup probe, ordered defensive key paths,
+a `*_source` tag so a wrong path is falsifiable from `meta.json`, serial fallback on every failure
+class). **This work extends that channel. It does not invent one.**
+
+**THE PREMISE THAT MUST BE SETTLED FIRST, and it contradicts Rudra's own documented model.** Rudra says
+an in-graph `.invoke` streams for free, inheriting the graph run manager's streaming handler
+(`src/rudra/llm/stream.py:1-29`), and streams the out-of-graph calls explicitly because they inherit none
+(`stream_out_of_graph: bool = True`, `schema.py:177`). **Vaayu's wire refutes the first half:** in
+`logs/run-2026-12-20T14-36-16Z` the only TWO streamed requests came from the BARE run-id sessions
+(`5c2f61157ef7`, `7dc786d2e23c`) — the out-of-graph calls, working as designed — while **every
+role-suffixed session (`-architect`, `-clarify`, `-review`, `-t1-tester`, `-t1-a1-1`) arrived
+`stream: false`**, including the 43 ordinary `tool_calls` turns. Cause NOT established; three candidates
+in the doc §5. **`stream_tokens: bool = False` (`schema.py:127`) is the suspect**, set by `--stream`
+(`cli.py:1482`) and resolved at **TWO** sites, `cli.py:1587` AND `cli.py:1801`; its own comment prices the
+risk — "unmeasured against D6's 32B floor" (`schema.py:121-126`).
+**CORRECTION recorded so it is not re-derived: there is NO per-path `stream` argument in Rudra at all.**
+An earlier description in this session ("flip `stream: true` on the architect / clarify / tester paths")
+was inferred from Vaayu's session ids, never read from Rudra's source, and is WRONG.
+
+**VAAYU HALF — specified, small, no forward touched.** One `streaming` block on BOTH surfaces, modelled
+line-for-line on `batching_hint_payload` (total, never raises, stable key set — `/health` is the support
+artifact users mail in): `keepalive_s` = the live `sse_keepalive_s` (`config.py:134` = 10; dataclass
+`app.py:154`; plumbed `__main__.py:55`; consumed `app.py:1207`), `recommended` = true exactly when
+`keepalive_s > 0` (0 means keepalive OFF, `app.py:1479-1498`), and a derived `reason` naming that a
+non-streaming response is one JSON body and cannot carry a heartbeat. **DELIBERATELY EXCLUDED: the
+engine's measured pace** — a client-visible latency promise is a second decision with its own evidence
+bar. **§8, answered not assumed: (1) NO KNOB** — it reports configuration that already has one
+(`SSE_KEEPALIVE_S`); **(2)** nothing new to plumb; **(3)** reachable at N=1, both surfaces are
+unconditional GETs; **(4)** nothing banked IF Rudra's consumer lands in the same work — an unread field
+is decoration, so say which it is.
+
+**ANTI-GOALS (any one means it failed even if green):** the string `rudra` anywhere in Vaayu's advert or
+config (§5 — the engine must not assume one client); a field no consumer reads; a `recommended: true`
+that a `keepalive_s == 0` server cannot honour; flipping a Rudra flag on a guess about where
+`stream: false` comes from.
+
+**HOW IT IS REFUTED:** Rudra's non-streaming read timeout sitting comfortably above ~900 s with nobody
+watching the socket → the silence costs nothing and `NON-STREAMING-SILENCE` closes with option (c), this
+row unbuilt. Check before building.
+
+**TASKS**
+- [~] **T1 — the §5 experiment. MEASURE ONLY, no code either side.** Two short Rudra runs against the
+  live server, one with `--stream` and one without; count `(session, stream)` pairs in Vaayu's
+  `requests.jsonl`. `RUDRA_BIN=/home/a/code/ai-ml/agent/RudraAnvil/.venv/bin/rudra` — the `rudra` on
+  PATH is a STALE pipx install. **Verdict gate: if `--stream` flips the role-suffixed rows to
+  `stream: true` the Rudra lever is `stream_tokens`'s default (price or accept its cost note); if it
+  does not, T4/T5 are VOID and the work re-plans.**
+- [ ] **T2 — Vaayu: the `streaming` payload helper + both surfaces**, with its tests (block present on
+  both, stable key set, `keepalive_s` parametrised including 0.0, `recommended` false exactly when the
+  keepalive is off, helper cannot raise on a missing attribute). At least one seen RED first.
+- [ ] **T3 — Vaayu acceptance:** one live `curl` of `/v1/models` and `/health` showing the block with
+  `keepalive_s` equal to the running server's configured value. Dense/fused gates NOT reachable (no
+  production forward changes) — state the diff as the argument, do not skip silently.
+- [ ] **T4 — Rudra: consume the block** in `llm/batching.py` beside the three fields it already reads
+  (`STREAMING_KEY_PATHS`, a new `EndpointHints` field + `*_source`, a `meta_batching_block` row).
+  Absent block → today's behaviour byte-identical. BLOCKED on T1.
+- [ ] **T5 — Rudra: act on the hint.** Exact edit deliberately unspecified until T1 returns. BLOCKED
+  on T1.
+- [ ] **T6 — ids unchanged.** Same prompt at `temperature: 0` returns the same ids streamed and not,
+  proved on dense Llama-3.2-1B (seconds, not minutes), never MiniMax.
+- [ ] **T7 — close `[ ] NON-STREAMING-SILENCE`** with the measured result, or close it with option (c)
+  if the refutation above fires.
+
+**BUILD DISCIPLINE, the USER's stated condition for approving this:** the session that wrote the design
+does NOT implement it — a FRESH session builds it (`fresh_session_per_row`), subagent-driven
+(`prefer_subagent_driven_execution`), GPU work FOREGROUND. Every `file:line` above is exact at Vaayu
+`7996649` / Rudra `e8e3221` ONLY — re-read, never inherit.
+
 ## [bug] ADMISSION-COUNTS-UNUSABLE-POOL — `admission_headroom` counts reserved-but-unallocated bytes that the admitted allocation cannot reach, so admission can admit a request the card cannot run. **Found 2026-11-27 while root-causing PREFIX-HIT-RESTORE-OOM. THE PER-STREAM FIX IS REFUTED ON DEVICE 2026-11-29 BY ITS OWN PROBE — measured, not reasoned; nothing was built, and `admission_headroom` is UNTOUCHED**
 
 **PROBE (A), 2026-11-29, MEASURE ONLY — branch `d1-q1-attempt2-admission-pool` at `5d65ad5`, engine diff
