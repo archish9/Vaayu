@@ -44,13 +44,16 @@ zero refusals of any class, 32,400 tokens served warm with two capacity-length p
 Rudra now reads that window off the advert (`window_from_server: true`), reaching 24,850 tokens on the
 unitbox seed.** Three things travel onward: the **silent `max_tokens` clamp** at long context
 (`stopping.py:27-37`, a 2,000-token ask became 368 at a 32,400-token prompt, with nothing on the wire — it
-never bit in either Rudra run), the new `[ ] RUDRA-WINDOW-OVERSHOOT-33381` row (Rudra's, handed back), and
+never bit in either Rudra run; **now its own row, `[ ] MAX-TOKENS-CLAMP-IS-SILENT-TO-THE-CLIENT`, filed
+2026-12-21 — a status-line mention was not a tracked row**), the new `[ ] RUDRA-WINDOW-OVERSHOOT-33381` row
+(Rudra's, handed back), and
 the closed OBSERVATION `PREFIX-POOL-SESSION-IDS-VS-PREFIX-SESSIONS`. **The row's old −22 %-wall-clock
 prediction was never tested and is declared UNFALSIFIABLE here.** Rudra handoff:
 `docs/2026-12-20-D7-window-servable-RUDRA-HANDOFF.md`. **There is no unstarted feature left in this thread.**
 What remains in `todo.md`, read off it rather than recalled: `[~] SSE-PREFILL-HEARTBEAT` (its Rudra-side
 on-device acceptance), `[~] WINDOW-CONTRACT-085-GAP` (Rudra-side residue only — every Vaayu task in it is
-`[x]`), `[ ] PINNED-PARK-BYTES`, `[ ] RUDRA-WINDOW-OVERSHOOT-33381` (Rudra's), and five OPEN `[bug]` rows
+`[x]`), `[ ] PINNED-PARK-BYTES`, `[ ] RUDRA-WINDOW-OVERSHOOT-33381` (Rudra's),
+`[ ] MAX-TOKENS-CLAMP-IS-SILENT-TO-THE-CLIENT` (filed 2026-12-21, LATENT), and five OPEN `[bug]` rows
 (`ADMISSION-COUNTS-UNUSABLE-POOL`, `TOP-OF-WINDOW-SLACK-UNDER-A-TOLERATED-TENANT`, `SIGNAL-STOP-IGNORED`,
 `RUDRA-RUN-TELEMETRY`, `PEEK-KEY-COUPLED-AND-UNTESTED`).
 
@@ -621,6 +624,22 @@ still open is the handoff's §7 question (whether a pool-capacity number should 
 at all), which is Rudra's to answer and has had no reply. Nothing here blocks any Vaayu work, and no Vaayu
 work is planned against it.
 
+**D7 did NOT close this (checked 2026-12-21, correcting a claim made in session).** The new handoff
+(`agent/RudraAnvil/HANDOFF-VAAYU-WINDOW-SERVABLE-2026-12-21.md`, committed in Rudra at `84cd4da`) answers
+whether Rudra READS the advert — it does, `window_from_server: true` — but §7's question is a POLICY question
+and is still unanswered: *should a pool-capacity number drive the compaction trigger at all, or only Rudra's
+expectation of prefix reuse, with compaction driven by the request-size limit?* D7 supplies evidence that
+BEARS on it without settling it, and Rudra should have these three before answering:
+1. **A pool-capacity number is a moving target.** Same budget, different lengths: stage A logged *"Budget
+   10.65 GB holds 2 session(s) at this session's measured 5.04 GB"*, the unitbox run *"Budget 10.60 GB holds
+   7 session(s) at ... 1.45 GB"* (`server.log:9488`). So `chains_at_full_length: 2` is a WORST CASE, and a
+   trigger pinned to it is pinned to the wrong end of a 3.5x range.
+2. **Exceeding capacity DISPLACES, it does not refuse** (arm 2d, three distinct full-length sessions, zero
+   refusals, occupancy held at two entries, `evict` +3 for +3 stores). The displaced session re-prefills in
+   full next turn — reuse CYCLES rather than erroring.
+3. **The pool was never the binding constraint on real traffic**: 240/242 and 18/19 rows hit, and the run
+   reached 24,850 tokens.
+
 ## [bug] TOP-OF-WINDOW-SLACK-UNDER-A-TOLERATED-TENANT — the advert's own measurement left **54 MiB** of VRAM free at the peak, while the server tolerates a foreign GPU process up to **256 MiB** before refusing to load. Found 2026-12-19 by V-D's step-1 probe. **PRE-EXISTING; gates nothing today; no fix attempted**
 
 **OBSERVED 2026-12-19** (fresh boot, MiniMax-M2.7 EXL3, `MAX_SEQ_LEN=32768`, Vaayu `66b0f60`): a cold
@@ -750,6 +769,38 @@ the module-list forward; CLAUDE.md §5 cuts both ways.
 `PREFIX-POOL-SESSION-IDS-VS-PREFIX-SESSIONS` (closed, an OBSERVATION refuted by its own run's data).
 Unexercised next step, if the band is ever to be driven end-to-end: a HEAVIER seed than unitbox, with its own
 acceptance for "heavy enough" and a fresh look at comparability — **its own row, not this one.**
+
+## [ ] MAX-TOKENS-CLAMP-IS-SILENT-TO-THE-CLIENT — the server grants `min(max_tokens, max_seq_len - prompt_len)` and tells the caller nothing. **Found 2026-12-20 by D7 arm 3; LATENT — no known client trips it today, so it is filed rather than scheduled**
+
+**MEASURED (D7 arm 3, `logs/run-2026-12-20T08-48-30Z`, rows copied to
+`docs/2026-12-20-D7-artifacts/arm3/run-dir/requests.jsonl`):** at a 32,400-token prompt a `max_tokens: 2000`
+ask was granted `cap: 368` and the answer came back 368 tokens with `finish_reason: "length"`. Full ladder,
+one boot, same ask each time:
+
+| prompt | `max_tokens` | `cap` granted | tokens | finish |
+|---|---|---|---|---|
+| 30,000 | 2000 | 2000 | 1336 | stop |
+| 31,500 | 2000 | **1268** | 1268 | length |
+| 32,400 | 2000 | **368** | 368 | length |
+
+**Mechanism, read at source:** `vaayu/server/stopping.py:27-37` — `budget = max_seq_len - prompt_len`, and a
+requested value returns `min(requested, budget)`. Correct arithmetic; the defect is that it is SILENT. The
+server records the granted value as `cap` in `requests.jsonl`, so Vaayu's own telemetry has it, but nothing
+on the wire carries it. A client sees a short answer with `finish_reason: "length"` and cannot distinguish
+"the model stopped early" from "you asked for 2,000 and were given 368".
+
+**Why it is LATENT and not scheduled (CLAUDE.md §8 reach):** it never bit in either real Rudra run —
+`cap == max_tokens` on all 19 tempconv rows and all 48 unitbox rows. Rudra's asks at long context are small:
+the longest real row was prompt 24,850 with an 800-token ask, **7,918 tokens of headroom**. So this is
+reachable in principle by any client and unreached in practice by the only client there is.
+
+**The open question, which is a DESIGN decision and not a bug fix:** should the clamp be surfaced, and where?
+Candidates, none chosen: a field in `usage` beside the existing counters; a distinct `finish_reason`; a
+response header; or "no — `requests.jsonl` is enough, and a client that cares should read `max_seq_len` off
+the advert and do its own arithmetic". The last is defensible and would close this row with no code.
+
+**Re-open / schedule condition:** any client row where `cap < max_tokens`, or a second client with a
+long-context, large-`max_tokens` shape. Until then this costs a user nothing.
 
 ## [ ] RUDRA-WINDOW-OVERSHOOT-33381 — **RUDRA'S TO FIX, handed back 2026-12-20. Tracked here so it is not dropped; Vaayu's refusal was verified CORRECT at source and needs no change. NOT a Vaayu bug, so this is not a `[bug]` row**
 
