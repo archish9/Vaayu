@@ -496,6 +496,35 @@ row unbuilt. Check before building.
   `stream_tokens` (`schema.py:127`), honouring the advert's `recommended` when a server makes one, plus
   the false-comment fix at `schema.py:121-126`. Both `cli.py` resolution sites (`:1587`, `:1801`) are in
   scope. Price or explicitly accept the "unmeasured against D6's 32B floor" note in the same work.
+
+  **PRE-GATHERED FOR THE RUDRA SESSION, 2026-12-21, read-only at Rudra `e8e3221` (= their HEAD, clean
+  tree) with the Vaayu half committed at `56a4ffe`. Nothing Rudra-side was edited. Every anchor below was
+  re-grepped at that revision; two of them are NEW facts this row did not carry:**
+  - **T4 CANNOT reuse `_read_by_paths`.** It returns the first value passing `_is_ceiling`
+    (`llm/batching.py:137-139`), whose docstring is "A usable ceiling is a positive int -- not a bool,
+    float, or string" and which tests `isinstance(value, int) and not isinstance(value, bool)`. The new
+    block's two useful fields are a **bool** (`recommended`) and a **float** (`keepalive_s`, 10.0 on the
+    wire), so BOTH are rejected by that gate. `_walk` (`:126-134`) IS type-agnostic and reusable; the
+    existing `_read_concurrency` (`:117-123`) shows the other precedent — a direct hardcoded path
+    `body["data"][0]["batching"]["recommended_client_concurrency"]` inside a bare `except`. Pick one of
+    those two shapes, not `_read_by_paths`.
+  - **The probe GETs `/v1/models` ONLY** (`_models_url`, `:111-114`; `read_endpoint_hints`, `:155-188`),
+    never `/health`. The block is published on both, so T4 reads the `/v1/models` copy:
+    `data[0].streaming.{recommended,keepalive_s,reason}`.
+  - Shapes to extend, confirmed present: `EndpointHints` frozen dataclass (`:58-74`, fields
+    `concurrency / max_seq_len / ceiling_source / safe_window / safe_window_source / answered`) and
+    `meta_batching_block` (`:77-94`, one row per endpoint, "numbers and a source, never a key").
+  - **T5 HAS TWO DEFAULT SITES, NOT ONE — this row named only the first.** `stream_tokens: bool = False`
+    at `config/schema.py:127` AND `"stream_tokens": False` at `config/schema.py:417`, inside the
+    `DEFAULTS` dict (`:391`) under its `"agent"` section. Flip one without the other and they disagree.
+  - The false comment is at `config/schema.py:121-126` as filed (verified: "It changes only what the
+    trace shows -- the chunk shape every parse loop depends on is unchanged"), and `--stream`
+    (`cli.py:1482`) still resolves at exactly the two sites `cli.py:1587` and `cli.py:1801`
+    (`stream_tokens=True if stream else None` at both). `cli.py:1582-1585` additionally records that
+    `--stream` was once a DEAD flag that "set verbose and nothing else".
+  - **Precedent for honouring a server advert already exists in their config:** `window_from_server: True`
+    in the same `DEFAULTS["agent"]` block. T5's `recommended` handling should follow that shape rather
+    than invent one.
 - [ ] **T6 — ids unchanged.** Same prompt at `temperature: 0` returns the same ids streamed and not,
   proved on dense Llama-3.2-1B (seconds, not minutes), never MiniMax.
 - [ ] **T7 — close `[ ] NON-STREAMING-SILENCE`** with the measured result, or close it with option (c)
