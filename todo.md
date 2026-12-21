@@ -396,12 +396,39 @@ watching the socket → the silence costs nothing and `NON-STREAMING-SILENCE` cl
 row unbuilt. Check before building.
 
 **TASKS**
-- [~] **T1 — the §5 experiment. MEASURE ONLY, no code either side.** Two short Rudra runs against the
-  live server, one with `--stream` and one without; count `(session, stream)` pairs in Vaayu's
-  `requests.jsonl`. `RUDRA_BIN=/home/a/code/ai-ml/agent/RudraAnvil/.venv/bin/rudra` — the `rudra` on
-  PATH is a STALE pipx install. **Verdict gate: if `--stream` flips the role-suffixed rows to
-  `stream: true` the Rudra lever is `stream_tokens`'s default (price or accept its cost note); if it
-  does not, T4/T5 are VOID and the work re-plans.**
+- [x] **T1 — DONE 2026-12-21, MEASURE ONLY, no code either side. CAUSE (a) CONFIRMED: `--stream` flips
+  the wire, so the Rudra lever IS `stream_tokens`.** Two arms against the LIVE server (pid 283021,
+  MiniMax-M2.7 EXL3, `max_seq_len` 32768, `SSE_KEEPALIVE_S` 10), each a scaffolded user-style project
+  rendered from `scripts/baseline_project/config.toml.template` with `base_url
+  http://127.0.0.1:9999/v1`, `context_tokens 16384`, `timeout 900` (**the template's own default is
+  `localhost:8000` — wrong port for this box, it must be overridden**), same prompt, same role,
+  `--auto --plan` so nothing is written and no shell runs, binary
+  `/home/a/code/ai-ml/agent/RudraAnvil/.venv/bin/rudra` (the PATH `rudra` is a STALE pipx install).
+  **ONE VARIABLE: `--stream`.**
+
+  | arm | flag | session | `stream` | `prompt_tokens` | `ttft_s` | wire |
+  |---|---|---|---|---|---|---|
+  | A | none | `7d60f49f5231-clarify` | **false** | 1,231 | 24.600 | `wire: null` |
+  | B | `--stream` | `e0f58397ee1a-clarify` | **true** | 1,231 | 1.408 | `heartbeats_sent` 0, `max_silence_s` 3.887 |
+
+  **`prompt_tokens` is 1,231 in BOTH arms** — the same in-graph `clarify` call, so the flag is the only
+  difference. Both rows read `finish: cancelled` because each arm was stopped as soon as its arrival
+  landed: **the experiment needs NO generation at all, because `arrivals.jsonl` carries `stream` at
+  request RECEIPT** (that is why it cost ~2 min of GPU instead of the ~30 min a full `--plan` would).
+  **DO NOT read arm B's 1.408 s TTFT as a streaming win** — arm A primed the prefix pool with the same
+  1,231-token prompt, so B is a prefix HIT; it is not a measured effect of streaming and nothing here
+  prices latency. `heartbeats_sent: 0` on B is CORRECT, not a miss: its 1.408 s TTFT never reached the
+  10 s keepalive, so there was no silence to bridge.
+  **T4/T5 are UNBLOCKED, and the lever is named:** `stream_tokens` (`schema.py:127`), set by `--stream`
+  (`cli.py:1482`) and resolved at BOTH `cli.py:1587` and `cli.py:1801`.
+  **A FALSE COMMENT IN RUDRA, found by this arm and worth fixing in the same work:** `schema.py:121-126`
+  says `stream_tokens` "changes only what the trace shows -- the chunk shape every parse loop depends on
+  is unchanged". **The first clause is FALSE: it also flips `stream` on the wire**, which is the whole
+  of this row. The second clause is untouched by this measurement. And `llm/stream.py:1-29` is right
+  about the MECHANISM (an in-graph `.invoke` streams only via an inherited streaming handler) while its
+  implication that in-graph calls are therefore covered holds ONLY under `--stream`.
+  **Cost note still owed before T5 flips a default:** that same comment prices `stream_tokens` as
+  "unmeasured against D6's 32B floor" — price it or accept it explicitly; this arm did not.
 - [ ] **T2 — Vaayu: the `streaming` payload helper + both surfaces**, with its tests (block present on
   both, stable key set, `keepalive_s` parametrised including 0.0, `recommended` false exactly when the
   keepalive is off, helper cannot raise on a missing attribute). At least one seen RED first.
@@ -410,9 +437,11 @@ row unbuilt. Check before building.
   production forward changes) — state the diff as the argument, do not skip silently.
 - [ ] **T4 — Rudra: consume the block** in `llm/batching.py` beside the three fields it already reads
   (`STREAMING_KEY_PATHS`, a new `EndpointHints` field + `*_source`, a `meta_batching_block` row).
-  Absent block → today's behaviour byte-identical. BLOCKED on T1.
-- [ ] **T5 — Rudra: act on the hint.** Exact edit deliberately unspecified until T1 returns. BLOCKED
-  on T1.
+  Absent block → today's behaviour byte-identical. **UNBLOCKED 2026-12-21 by T1.**
+- [ ] **T5 — Rudra: act on the hint.** **UNBLOCKED by T1, and the edit is now NAMED:** the default of
+  `stream_tokens` (`schema.py:127`), honouring the advert's `recommended` when a server makes one, plus
+  the false-comment fix at `schema.py:121-126`. Both `cli.py` resolution sites (`:1587`, `:1801`) are in
+  scope. Price or explicitly accept the "unmeasured against D6's 32B floor" note in the same work.
 - [ ] **T6 — ids unchanged.** Same prompt at `temperature: 0` returns the same ids streamed and not,
   proved on dense Llama-3.2-1B (seconds, not minutes), never MiniMax.
 - [ ] **T7 — close `[ ] NON-STREAMING-SILENCE`** with the measured result, or close it with option (c)
