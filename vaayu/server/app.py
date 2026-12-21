@@ -643,6 +643,47 @@ def batching_hint_payload(model, scheduler) -> dict:
     return {"helps": helps, "recommended_client_concurrency": rec, "reason": reason}
 
 
+def streaming_payload(config) -> dict:
+    """Should the client ask for a streamed response, and what cadence does it
+    get if it does.
+
+    A SERVER-CONFIGURATION fact, not a model property: `sse_keepalive_s > 0`
+    means a stream is kept alive with an empty-content data CHUNK every
+    `keepalive_s` through the queue and prefill windows, and `0` means that
+    keepalive is OFF (the same reading the silence-warning block below applies
+    to 0). So `recommended` is true exactly when the keepalive is on -- a
+    server configured 0 never promises a heartbeat it cannot send.
+
+    `reason` is derived, and says the part a client cannot see: a NON-streaming
+    response is one JSON body, so it has nowhere to put a heartbeat and its
+    whole wall time is wire-silent however long the generation takes.
+
+    Total (never raises), like `batching_hint_payload`: every read defaults, so
+    a missing or unreadable config yields the keepalive-OFF answer rather than a
+    crash -- /health must never be the thing that fails. The key set never
+    varies, for the same reason.
+
+    The engine's measured PACE is deliberately absent: a client-visible latency
+    promise is a separate decision with its own evidence bar.
+    """
+    try:
+        keepalive_s = float(getattr(config, "sse_keepalive_s", 0.0) or 0.0)
+    except Exception:
+        keepalive_s = 0.0
+    if keepalive_s > 0:
+        reason = (f"streamed: a heartbeat chunk every {keepalive_s:g} s of "
+                  f"silence, including through the queue and prefill windows. "
+                  f"Non-streaming: the reply is one JSON body, which cannot "
+                  f"carry a heartbeat, so the whole wall time is wire-silent.")
+    else:
+        reason = ("this server's stream keepalive is off, so a streamed reply "
+                  "gets no heartbeat either. Non-streaming: the reply is one "
+                  "JSON body, which cannot carry a heartbeat at all, so the "
+                  "whole wall time is wire-silent.")
+    return {"recommended": keepalive_s > 0, "keepalive_s": keepalive_s,
+            "reason": reason}
+
+
 def safe_prefix_chain_payload(model, max_seq_len: int) -> dict:
     """TWO facts, published separately (V-D): the chain length this model can
     serve, and how many such chains the live pool budget holds.
@@ -1016,6 +1057,10 @@ def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
             # own batch formation; this is advice to the client on whether to
             # fan out at all). Total, so it never breaks /health's contract.
             "batching_hint": batching_hint_payload(e.model, s),
+            # Whether to ask for a streamed response, and the heartbeat cadence
+            # it gets. Keyed the same on both surfaces (safe_prefix_chain's
+            # precedent, not batching's split spelling). Total.
+            "streaming": streaming_payload(getattr(app.state, "config", None)),
         }
         try:
             import torch
@@ -1047,7 +1092,13 @@ def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
                           # client asking "what is this server" gets its
                           # fan-out answer in the same window.
                           "batching": batching_hint_payload(
-                              e.model, app.state.scheduler)}]}
+                              e.model, app.state.scheduler),
+                          # Same block, same key as on /health: a client
+                          # asking "what is this server" learns here whether a
+                          # streamed request is kept alive, and a
+                          # non-streaming one is silent for its whole duration.
+                          "streaming": streaming_payload(
+                              getattr(app.state, "config", None))}]}
 
     @app.post("/v1/chat/completions")
     async def chat_completions(req: ChatCompletionRequest, request: Request):

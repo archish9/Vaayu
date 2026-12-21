@@ -158,7 +158,21 @@ Status keys: `[ ]` pending · `[~]` in progress · `[x]` done and verified · `[
 Protocol: `CLAUDE.md` §6 (this ledger), §7 (all plans / RESULTS go in `docs/`, gitignored — so every row carries its
 own numbers), §8 (every change must reach the server; say if it is banked).
 
-**Suite floor (CURRENT: `4840 passed, 94 skipped, 0 failed` in 388.25 s, collect-only 4934 — the
+**Suite floor (CURRENT: `4952 passed, 94 skipped, 0 failed` in 397.42 s, collect-only 5046 — the
+STREAMING-ADVERT T2 tree, measured FOREGROUND 2026-12-21 by the controller, not a subagent-reported line.
+Reconciled as the `4930 passed, 94 skipped, 0 failed` / collect-only **5024** floor re-measured the same day
+at `2585b45` BEFORE any code changed (409.87 s) + **22**, every one of them in the single new file
+`tests/test_streaming_advert.py`. **That 4930 / 5024 re-measurement settles which of the two lines this
+paragraph carried was live: the D7 line of 2026-12-20 matched HEAD, and the `4840` / `4934` line below —
+left here from 2026-12-09 and never updated for anything after it — was STALE.** (The +90 between them is
+not one commit: the D7 row records a `4904` / `4998` line of 2026-12-10 and traces its own +26 to
+`f1695d2`, V-D. Those two attributions are quoted from that row, NOT re-derived here.) Reconcile by
+COLLECTED count at each commit, never assume it. Gates at this tree: dense and fused-EXL3 NOT reachable and
+NOT run, with the diff as the argument — `vaayu/server/app.py` only, 52 insertions / 1 deletion, one pure
+payload helper plus two route-body dict entries; no forward, loader, VRAM plan or generation path is
+touched. Re-establish this floor before changing code.)**
+
+**Previous floor (`4840 passed, 94 skipped, 0 failed` in 388.25 s, collect-only 4934 — the
 PREFIX-RESTORE-UNGATED-ON-DENSE half (1) tree, measured FOREGROUND 2026-12-09 by the controller. Reconciled
 as the `4829 passed, 94 skipped, 0 failed` / collect-only **4923** floor measured at `919bf23` the same day
 + **11**, every one of them in `tests/test_admission_tier_eviction.py` (4 `…admits_every_measured_dense_arm`,
@@ -429,12 +443,52 @@ row unbuilt. Check before building.
   implication that in-graph calls are therefore covered holds ONLY under `--stream`.
   **Cost note still owed before T5 flips a default:** that same comment prices `stream_tokens` as
   "unmeasured against D6's 32B floor" — price it or accept it explicitly; this arm did not.
-- [ ] **T2 — Vaayu: the `streaming` payload helper + both surfaces**, with its tests (block present on
-  both, stable key set, `keepalive_s` parametrised including 0.0, `recommended` false exactly when the
-  keepalive is off, helper cannot raise on a missing attribute). At least one seen RED first.
-- [ ] **T3 — Vaayu acceptance:** one live `curl` of `/v1/models` and `/health` showing the block with
-  `keepalive_s` equal to the running server's configured value. Dense/fused gates NOT reachable (no
-  production forward changes) — state the diff as the argument, do not skip silently.
+- [x] **T2 — DONE 2026-12-21. `streaming_payload(config)` at `app.py:646`, published under the SAME key
+  `streaming` on BOTH surfaces** — `/health` `app.py:1063`, `/v1/models` `app.py:1100`. **Spelling call,
+  stated: one key `streaming` on both**, following `safe_prefix_chain`'s precedent (it is published under
+  one identical key at `:1029`/`:1087`); the `batching` / `batching_hint` split (`:1059`/`:1094`) is the
+  anomaly and was NOT renamed. Three keys, always: `recommended` = `keepalive_s > 0`, `keepalive_s` = the
+  live `sse_keepalive_s` as configured, `reason` derived (the on-case names the live cadence; a distinct
+  off-case string). Total, never raises — `None`, a missing attribute, `sse_keepalive_s=None`,
+  a non-numeric value and a bare `object()` all yield the keepalive-OFF answer with the full key set.
+  **`recommended` is HONOURABLE, verified at source, not reasoned:** both heartbeat sites
+  (`app.py:1663`, `:1726`) yield `_chunk(..., delta={"content": ""})` — an empty-content data CHUNK, not
+  an SSE comment — and both are gated on `keepalive_s > 0`, so a `0` server never advertises a heartbeat
+  it cannot send. **The engine's measured pace is DELIBERATELY ABSENT** (a client-visible latency promise
+  is a second decision with its own evidence bar). Tests: new `tests/test_streaming_advert.py`, **22
+  tests**, RED first and SEEN — `ImportError: cannot import name 'streaming_payload' from
+  'vaayu.server.app'`. **Suite 4952 passed / 94 skipped / 0 failed in 397.42 s, collect-only 5046**,
+  re-run by the controller (not a subagent-reported line), reconciled as the floor **4930 / 94 / 0 in
+  409.87 s, collect-only 5024** re-established on this box at `2585b45` BEFORE any code changed, **+22**,
+  every one of them in the single new file. (That floor settles the ledger's two competing lines: the
+  **4930 / 5024** D7 line of 2026-12-20 matches HEAD; the **4840 / 4934** line in the floor paragraph is
+  STALE — reconciled by collected count, not assumed.) **§8, all four answered: (1) NO KNOB** — it reports
+  configuration that already has one (`SSE_KEEPALIVE_S`); `vaayu/server/config.py` is not in the diff.
+  **(2)** nothing new to plumb (`__main__.py:55` already populates it; `app.state.config` is set at
+  `:985`). **(3) REACHABLE** at N=1 — both surfaces are unconditional GETs, proved live by T3.
+  **(4) BANKED, SAID PLAINLY: no consumer reads the field yet.** It is on the wire and correct, but
+  until T4 lands Rudra-side it is decoration. **Anti-goals verified, not assumed:** no client's name
+  anywhere in the change (`{ git diff; cat tests/test_streaming_advert.py; } | grep -in rudra` → CLEAN),
+  no new knob, no `recommended: true` a `keepalive_s == 0` server cannot honour, no extra field.
+- [x] **T3 — DONE 2026-12-21, ACCEPTED ON THE LIVE WIRE.** Both surfaces return the block with
+  `keepalive_s` **10.0**, equal to the running server's configured `SSE_KEEPALIVE_S = 10`
+  (`config.py:134`; `config_local.py` md5 `26ea0f4ddb0c240ddeffca9f7318684b` overrides only `MODEL_PATH`,
+  `ATTN_IMPLEMENTATION`, `MAX_SEQ_LEN`, `PREFIX_COMPRESS` — no keepalive override, and
+  `/proc/<pid>/environ` carried none), key set `['keepalive_s','reason','recommended']`, the two blocks
+  byte-identical:
+  `{"recommended": true, "keepalive_s": 10.0, "reason": "streamed: a heartbeat chunk every 10 s of silence, including through the queue and prefill windows. Non-streaming: the reply is one JSON body, which cannot carry a heartbeat, so the whole wall time is wire-silent."}`
+  **COST ONE ROUND TRIP, RECORD IT: the 19 h server (pid 283021) could NOT serve this** — a running
+  process loaded `app.py` before the edit existed, and both surfaces measurably lacked the key
+  (`/health` keys were `batch, batching_hint, decode_top_k, max_seq_len, model, prefix_cache,
+  queue_depth, queued, safe_prefix_chain, status, vram_free_gib, vram_total_gib`). **The USER restarted
+  `vaayu.service` for this** (new pid 1000034, started 15:51:04 IST against an `app.py` mtime of
+  15:49:03, so the new process demonstrably loaded the T2 code; MiniMax-M2.7 EXL3, `max_seq_len` 32768,
+  prefix cache fresh at `0hit/0miss`). **Any future wire-shape acceptance on this box needs the same
+  restart, and the restart is the USER's call.** **Dense / fused-EXL3 gates NOT reachable, with the diff
+  as the argument:** `git diff --stat` is **`vaayu/server/app.py | 53 +++…`, one file, 52 insertions /
+  1 deletion** — one pure function plus two route-body dict entries. No forward, no loader, no VRAM
+  plan, no generation path is touched, so those gates have nothing to re-prove; not skipped silently,
+  and no GPU was spent on them.
 - [ ] **T4 — Rudra: consume the block** in `llm/batching.py` beside the three fields it already reads
   (`STREAMING_KEY_PATHS`, a new `EndpointHints` field + `*_source`, a `meta_batching_block` row).
   Absent block → today's behaviour byte-identical. **UNBLOCKED 2026-12-21 by T1.**
