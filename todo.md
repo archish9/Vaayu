@@ -36,17 +36,24 @@ source on both sides. `subagents/build.py` and `loop/engine.py` line numbers in 
 | **D7** | verify the raised ceiling on a real Rudra run — **MEASURE ONLY, no engine code** | `2026-11-25-D7-verify-ceiling-design.md`, SUPERSEDED for the protocol by `2026-12-20-D7-window-servable-design.md` | **row CLOSED** — verdict in `[x] RUDRA-CTX-COMPACTION` below, full prior text in `todo-backlog.md`, "ARCHIVE — rows closed 2026-12-20" | **DONE 2026-12-20.** Stop rule discharged (`a7182d7` + Rudra `5c78452`), then RAN: **12 band-length requests across 4 arms on one boot, ZERO refusals**, 32,400 tokens served warm with two capacity-length pool entries resident; Rudra read 32,768 off the advert (`window_from_server: true`) and reached 24,850 tokens on the unitbox seed. The **−22 % wall-clock prediction is UNFALSIFIABLE** on this box and was not tested |
 | **D8** | elastic expert tier on MiniMax — INVESTIGATION, real chance of refutation | `2026-11-25-D8-elastic-tier-minimax-design.md` (+ step C: `2026-12-07-D8-C-ratchet-remeasure-design.md`) | **row CLOSED and removed** — verdict in `todo-backlog.md`, "ARCHIVE — the 15 closed rows removed from `todo.md` 2026-12-10" | none; **DONE 2026-12-07 — REFUTED**: 0 `capped its budget` events over 27 uncapped requests, tier at planned throughout, hit rate 29 %. D2's re-base had already closed the ratchet. Handoff §17 answers the deferred Q8-4 |
 
-**WHERE THE THREAD IS, 2026-12-21 (LATEST, second session of the day): `STREAMING-ADVERT`'s Rudra half
-SHIPPED, and the queue is now TWO ITEMS LONG AND ORDERED BY THE USER: `T6` first, then
-`[ ] MFLASHKV-SSD-KV` — and MFlashKV does NOT start until T6 is CLOSED CLEAN (the user's explicit
-condition: "close T6 completely without any bugs and only then work on mflashkv").** T4 and T5 are
-`[x]` below with their commits; **T5's default flip shipped AHEAD of T6's check, at the USER's explicit
-call after the risk was stated** — so T6 is now a back-stop rather than a gate, which is exactly the
-inversion this row's own ORDERING FINDING warned about. A MiniMax-side wire measurement ran today and
-**exonerated the stream axis at 48 tokens** (4 arms x 2 prompts, byte-identical across the flag) but
-**does NOT satisfy T6, which names dense Llama-3.2-1B and says "never MiniMax"**. That 200-token matrix
-also surfaced a SEPARATE, PARKED question (prefix coverage changes the answer at `temperature: 0`) which
-the user has ruled is NOT to be acted on now — see `[ ] MFLASHKV-SSD-KV`'s note.
+**WHERE THE THREAD IS, 2026-12-21 (LATEST, third session of the day): `T6` IS CLOSED CLEAN, so
+`[x] STREAMING-ADVERT` CLOSES ENTIRELY and `[ ] MFLASHKV-SSD-KV` IS UNBLOCKED — it is the next row, and
+the USER's stated condition for starting it ("close T6 completely without any bugs and only then work on
+mflashkv") is MET.** T6's verdict: **on dense Llama-3.2-1B the `stream` flag moves ZERO token ids** —
+greedy, coverage held equal at `match=0` on all 20 pool-off requests, 256 generated tokens per arm, four
+interleaved arms id-identical, reproduced in two independent trials (`docs/2026-12-21-T6-stream-vs-nonstream-ids-RESULTS.md`).
+So T5's default flip, which shipped AHEAD of this check at the USER's explicit call, cost nothing and no
+revert lever is needed; T7 then closed `[x] NON-STREAMING-SILENCE` at source. **Three `vaayu.service`
+restarts were spent, all run by the user, and `config_local.py` was restored byte-for-byte (md5
+`dde126f8bacae12293f3d1e0034cf309`) — the box is on the DENSE checkpoint, not MiniMax, and the running
+process is still the sdpa/pool-on arm until the next restart.** **ONE NEW ROW WAS FILED, and it is the
+reason T6's passing arms are the pool-OFF ones:** `[ ] PREFIX-HIT-NONDETERMINISM-DENSE` — with the prefix
+pool in the path, the same prompt returns different ids run-to-run with coverage pinned EQUAL, under BOTH
+attention kernels, which contradicts a claim recorded in `config_local.py`. It is orthogonal to the stream
+flag (two identical STREAMED requests diverge the same way), its prime suspect is the PARKED 9-bit
+`PREFIX_COMPRESS` question, and it carries a one-line discriminator for whoever picks it up. The earlier
+MiniMax 48-token matrix remains what it was: an exoneration of the stream axis on a module-list MoE, and
+NOT a discharge of T6.
 
 **PREVIOUS STATUS LINE — 2026-12-21 (first session): the thread is DONE — all eight features closed or refuted —
 and this session spent NO code and NO GPU.** It filed one new row and closed three tracking rows, all from
@@ -91,8 +98,9 @@ the closed OBSERVATION `PREFIX-POOL-SESSION-IDS-VS-PREFIX-SESSIONS`. **The row's
 prediction was never tested and is declared UNFALSIFIABLE here.** Rudra handoff:
 `docs/2026-12-20-D7-window-servable-RUDRA-HANDOFF.md`. **There is no unstarted feature left in this thread.**
 What remained in `todo.md` as that line was written is SUPERSEDED by the 2026-12-21 line above, which closed
-three of the rows it lists. **Current pending set, as of 2026-12-21:** `[ ] NON-STREAMING-SILENCE` (new,
-waiting on a USER decision), `[~] SSE-PREFILL-HEARTBEAT` (Rudra-side acceptance, now n=2 partial and bounded
+three of the rows it lists. **Current pending set, as of 2026-12-21 (third session):** `[ ] MFLASHKV-SSD-KV`
+(UNBLOCKED — T6 closed clean; the next row), `[ ] PREFIX-HIT-NONDETERMINISM-DENSE` (new, not a `[bug]`,
+gates nothing), `[~] SSE-PREFILL-HEARTBEAT` (Rudra-side acceptance, now n=2 partial and bounded
 to ~8 % of traffic), and five OPEN `[bug]` rows (`ADMISSION-COUNTS-UNUSABLE-POOL`,
 `TOP-OF-WINDOW-SLACK-UNDER-A-TOLERATED-TENANT`, `SIGNAL-STOP-IGNORED`, `RUDRA-RUN-TELEMETRY`,
 `PEEK-KEY-COUPLED-AND-UNTESTED`).
@@ -317,7 +325,7 @@ several of them by name; that is where their detail now lives.
 row's one-line `[x]` verdicts are what stop a later session re-doing a half that is already done. See
 `[bug] SIGNAL-STOP-IGNORED`'s *CLOSED PARTS* list.
 
-## [ ] MFLASHKV-SSD-KV — carry active attention KV between the SSD and Vaayu, to buy resident weights. **HIGH PRIORITY, the USER's call 2026-12-21. GATED: does not start until `T6` is CLOSED CLEAN.** The scope the user stated: **implement it and TEST IT, with and against, because whether it helps THIS workload is unknown** — MFlashKV is theory on this box until a measured arm says otherwise
+## [ ] MFLASHKV-SSD-KV — carry active attention KV between the SSD and Vaayu, to buy resident weights. **HIGH PRIORITY, the USER's call 2026-12-21. THE GATE IS LIFTED 2026-12-21: `T6` CLOSED CLEAN (the `stream` flag moves zero token ids on dense Llama-3.2-1B, reproduced twice — see `[x] STREAMING-ADVERT`), so this row is UNBLOCKED and is the next item.** The scope the user stated: **implement it and TEST IT, with and against, because whether it helps THIS workload is unknown** — MFlashKV is theory on this box until a measured arm says otherwise
 
 **THE GATE, in the user's words:** "close T6 completely without any bugs and only then work on mflashkv".
 So: T6 first; if T6 finds an id divergence, that bug is fixed and closed before this row is opened. When
@@ -390,321 +398,69 @@ prefill shapes "can confound BF16 rounding", and this is that confound, sized: i
 nuisance, it rewrites the answer from character 30. Knowing the baseline's behaviour is what lets a
 future session tell "the SSD backend changed the answer" from "prefix reuse always changes the answer".
 
-## [ ] NON-STREAMING-SILENCE — **Rudra's real traffic is 92 % `stream: false` (65 of 71 rows), so Vaayu's SSE chunk heartbeat is INERT on it BY CONSTRUCTION and such a request is wire-silent for its whole wall time. Worst MEASURED: 805.5 s — 13 min 25 s on one request. FILED 2026-12-21, MEASURE-ONLY, no Vaayu code written.** Deliberately **NOT a `[bug]`**: the server is correct — a non-streaming response is ONE JSON body and cannot carry a keepalive — and the lever is Rudra's. Same precedent as the closed `RUDRA-WINDOW-OVERSHOOT-33381`
+## [x] NON-STREAMING-SILENCE — **CLOSED 2026-12-21 by `[x] STREAMING-ADVERT`'s T7: repaired AT SOURCE, not with option (c).** The refutation this row offered (Rudra's non-streaming read timeout sitting comfortably above ~900 s with nobody watching the socket, so the silence costs nothing) **never fired**. Instead T5 shipped Rudra's default flip (`186e476` + `103f487` + `f0b9675`), so its in-graph calls now stream and Vaayu's SSE chunk heartbeat is REACHABLE on traffic that was **92 % `stream: false` (65 of 71 rows, worst measured 805.5 s — 13 min 25 s wire-silent on one request)**. T6 then proved on dense Llama-3.2-1B that the flip costs **ZERO token ids** (256-token arms, coverage pinned, reproduced twice — `docs/2026-12-21-T6-stream-vs-nonstream-ids-RESULTS.md`), so the repair is free. **No Vaayu code was ever owed and none was written beyond the advert itself** (T2/T3): the server was always correct — a non-streaming reply is ONE JSON body and cannot carry a keepalive. **Re-open only if** a client's traffic goes majority-`stream: false` again. Full prior text in `todo-backlog.md`, "ARCHIVE — rows closed 2026-12-21".
+## [x] STREAMING-ADVERT — **CLOSED 2026-12-21, ALL SEVEN TASKS DONE. Vaayu advertises the derived streaming recommendation on both surfaces, Rudra reads it, and Rudra's in-graph calls now stream by default — at no cost in token ids.** Vaayu-side: `streaming_payload(config)` (`app.py:646`) publishes `streaming: {recommended, keepalive_s, reason}` on `/health` and `/v1/models`, alongside the pre-existing `batching_hint` it deliberately EXTENDS rather than duplicates; accepted on the live wire (T3) and shipped at `56a4ffe`. Rudra-side: `bb31ca2` reads the advert off the startup probe (T4), then `186e476` + `103f487` + `f0b9675` flip the default (T5). **T5 shipped AHEAD of T6's id check, knowingly, at the USER's explicit call after the risk was stated** — which made T6 a back-stop rather than a gate. **T6 PASSED (2026-12-21): the `stream` flag moves ZERO token ids on dense Llama-3.2-1B** — greedy, coverage held equal at `match=0` on all 20 pool-off requests, **256 generated tokens** per arm, all four interleaved arms id-identical, reproduced in two independent trials. So no revert lever is needed; for the record it would have been an explicit `stream_tokens = false` / `--no-stream`, or reverting **both** `186e476` and `103f487` (never `103f487` alone — the advert still streams an unset user in the silent case). T7 then closed `[x] NON-STREAMING-SILENCE` at source. **Policy precedent this row set, and the reason it was first:** an engine fact the client needs arrives as **ADVERT DATA, not as a handoff document**. **Side-finding, filed and NOT swept up:** `[ ] PREFIX-HIT-NONDETERMINISM-DENSE` — with the prefix pool in the path, dense-1B returns different ids for the same prompt run-to-run with coverage pinned equal, under BOTH attention kernels; orthogonal to the stream flag, and it is why T6's passing arms are the pool-off ones. Evidence: `docs/2026-12-21-T6-stream-vs-nonstream-ids-RESULTS.md` + `docs/t6-stream-ids-2026-12-21/`. Full prior text, including the design, all seven task records and the anti-goals, in `todo-backlog.md`, "ARCHIVE — rows closed 2026-12-21".
+## [ ] PREFIX-HIT-NONDETERMINISM-DENSE — with the prefix pool in the path, dense Llama-3.2-1B returns DIFFERENT token ids for the SAME prompt on consecutive requests at `temperature: 0`, with `prefix_match_tokens` pinned EQUAL. **FOUND 2026-12-21 as a side-finding of T6 (which it did NOT block — T6 passed with the pool off). NOT MARKED `[bug]`: the prime suspect is a documented, accepted lossy behaviour, so "defect" is not established.** Reproduced under BOTH attention kernels, which CONTRADICTS a claim recorded in `vaayu/server/config_local.py`
 
-**WHERE THE NUMBERS COME FROM, and they were already on disk** (nothing was run for this row):
-`logs/run-2026-12-20T14-36-16Z` — the LIVE `vaayu.service` boot, pid **283021**, started
-**2026-12-20 20:06:13 IST** in `system.slice/vaayu.service` with `MemoryMax=30064771072` (28 GiB),
-MiniMax-M2.7 EXL3, `max_seq_len` 32768, `flash_attention_2`, `PREFIX_COMPRESS=9`, `PREFIX_SESSIONS=3`,
-`env.json` commit `c9c11d5` — and `git diff c9c11d5..6fe4e4c` touches `todo.md`/`todo-backlog.md` ONLY, so
-that boot's engine code IS `main`. It carries D7's stage-B unitbox run plus the 2026-12-21 probe rows.
+**IT IS NOT THE STREAM FLAG.** Two byte-identical *streamed* requests diverge from each other exactly as
+a streamed/non-streamed pair does, so this is orthogonal to `[x] STREAMING-ADVERT`'s T6 and does not
+reopen it.
 
-**THE SPLIT.** 71 rows: **65 `stream: false`, 6 `stream: true`** — and **4 of those 6 are the 2026-12-21
-refusal probes**, so **Rudra made exactly TWO streamed requests in 18 hours**.
+**MEASURED, 2026-12-21, dense Llama-3.2-1B (`/home/a/code/ai-ml/models/Llama-3.2-1B-Instruct`), through
+the live `vaayu.service` on port 9999, `temperature: 0`, `max_tokens: 256`, prompt = "Explain in detail
+how a hash table works, including collision resolution by chaining and by open addressing." prefixed
+with a per-run UUID nonce held CONSTANT across the run's arms. Rig: one discarded PRIME, then
+stream/nostream/stream/nostream interleaved.**
 
-**THE SILENCE, over the 65 non-streaming rows** (`wall_s`, which for a non-streaming row IS the silent
-window — first byte of the response is the last): **median 66.6 s, p90 254.2 s, max 805.5 s**; **36 rows
-over 60 s, 6 over 300 s, 3 over 600 s**. The five worst, each one request:
+| arm | pool | kernel | speculation | result on the prose prompt |
+|---|---|---|---|---|
+| A | ON | flash | ON | 4 arms, 4 distinct id sequences, first divergent index **0** |
+| B | ON | flash | **OFF** | 4 distinct, first index **8 / 142 / 194** |
+| C, D | **OFF** | flash | ON | **all 4 IDENTICAL, both trials** (256 ids) |
+| E | ON | **sdpa** | ON | 4 distinct, first index **20 / 99** |
 
-| wall_s | session | prompt_tokens | ttft_s | tokens | finish |
-|---|---|---|---|---|---|
-| **805.5** | `7dc786d2e23c-architect` | 2,563 | 31.6 | 1,500 | stop |
-| 626.1 | `7dc786d2e23c-clarify` | 1,723 | 27.7 | 1,164 | stop |
-| 601.4 | `7dc786d2e23c-t1-a1-1` | 6,193 | 55.6 | 1,054 | stop |
-| 486.5 | `5c2f61157ef7-architect` | 1,863 | 27.6 | 889 | stop |
-| 471.9 | `7dc786d2e23c-t1-tester` | 8,606 | 25.8 | 850 | stop |
+**WHAT IS RULED OUT, each by a measured arm, not by reasoning:**
+- **Coverage drift (T6 trap 3) — RULED OUT.** `prefix_match_tokens` was pinned EQUAL across the four
+  measured arms in every pool-on run: 66/66/66/66 (arm A, counting prompt), 69/69/69/69 (A, prose),
+  73/73/73/73 (E, prose), read from `logs/run-*/requests.jsonl`. Trap 3's stated remedy — prime once,
+  then compare equally-warm arms — was satisfied and the divergence SURVIVED it.
+- **Speculative decoding — RULED OUT** by arm B (prompt lookup off via an impossible `stop` string;
+  see T6's method notes for why that works without a restart).
+- **The attention kernel — RULED OUT** by arm E.
+- **The pool itself is NECESSARY:** removing it removes the divergence entirely (arms C, D).
 
-The wall is DECODE, not prefill — 805.5 s on 1,500 tokens after a 31.6 s TTFT is **0.516 s/token**, i.e.
-MiniMax's measured decode floor, not a defect. **The long PROMPTS are non-streaming too** (ptok 24,850
-ttft 38.67 wall 58.2; ptok 22,161 ttft 137.15 wall 215.57), so the silence is not confined to one role.
+**IT CONTRADICTS A SETTLED CLAIM, and that is the part to resolve.** `vaayu/server/config_local.py`'s
+`ATTN_IMPLEMENTATION` comment, carrying the closed SDPA-PREFIX-HIT row's finding, states that on dense
+Llama-3.2-1B "under sdpa the HIT is EXACT and under FLASH it diverges (char 39, sim 0.823, reproduced
+byte-for-byte twice)". **Arm E shows the dense HIT diverging under sdpa too.** Two differences from
+that row are candidates and NEITHER is settled: this boot ran `PREFIX_COMPRESS = 9`, and this is
+run-to-run divergence rather than the HIT-vs-no-pool comparison that row made.
 
-**WHAT IT COST IN THIS RUN: NOTHING, and that is stated first so the row is not read as a live failure.**
-Zero rows cancelled, zero `abandoned_queued`, zero errors but the four deliberate probes; the 805.5 s
-request served `finish: stop` with all 1,500 tokens. Rudra tolerated it.
+**PRIME SUSPECT: the parked 9-bit prefix-pool question.** `/health` reported `compress=9b` with
+**`10pack/9unpack`** on both pool-on boots, so every restore went through the 9-bit packed path, and
+`config_local.py`'s own `PREFIX_COMPRESS` comment says "restored KV is 9-bit packed so output bits
+change". **DELIBERATELY NOT INVESTIGATED:** the USER ruled the 9-bit question parked until MFlashKV is
+settled (recorded inside `[ ] MFLASHKV-SSD-KV`), and it was an explicit anti-goal of T6. This row does
+not open it.
 
-**WHY IT IS FILED ANYWAY.** This is the exact mechanism behind the perceived-death reports in repo memory
-(`rudra_perceived_death_stream_false`: `stream:false` uncapped -> **369-602 s** silent answers, read as
-"vaayu keeps dying"). **805.5 s is 1.34x the worst of those**, measured on today's engine. And the ledger
-under-counted it: `[bug] RUDRA-RUN-TELEMETRY`'s third bullet says *"Rudra still has at least one
-non-streaming call path"* — it is the DOMINANT mode, 65 of 71.
+**THE DISCRIMINATOR, one config line and one restart, for whoever picks this up:** boot with
+`PREFIX_COMPRESS = None`, pool ON, flash, dense-1B, and re-run arm A. **If the prose prompt goes
+identical x4, the cause is the 9-bit restore and nothing else** — accepted-by-design, and this row
+closes as NOT A DEFECT with the `config_local.py` comment corrected to drop its sdpa claim. **If it
+still diverges, the HIT path itself is non-reproducible on dense**, which is a larger finding and
+deserves a `[bug]`.
 
-**CLAUDE.md §8 reach — Vaayu has NO wire lever, said plainly rather than engineered around.** A
-non-streaming response is a single JSON body; there is nowhere to put a keepalive without breaking it.
-So the options are: **(a) HAND BACK** — Rudra sets `stream: true` on the architect / clarify / tester /
-`t1-a1-*` paths; **zero Vaayu code**, and the heartbeat already shipped (2026-11-23) covers it the moment
-they do. **(b) A VAAYU-SIDE ADVISORY** — advertise a recommended streaming mode beside the existing
-batching hint, or WARN at admission when a request's predicted wall exceeds the keepalive horizon; small,
-reaches the server, but it needs the knob question answered (§8.1) and warns an operator who is not the
-one choosing `stream`. **(c) CLOSE as Rudra's**, recording the numbers here and nothing else.
-**No option is chosen — that is the USER's call and it is what this row is waiting on.**
+**WHY IT MAY MATTER BEYOND DENSE:** Rudra serves against MiniMax-M2.7 with `PREFIX_COMPRESS = 9` and
+the pool ON, i.e. this exact configuration class. The MiniMax side is UNMEASURED here — the 2026-12-21
+MiniMax arms were byte-identical per prompt at `max_tokens: 48`, which is a much shorter generation
+than the 256 at which dense diverges, so that is NOT evidence of absence. Re-running this rig on
+MiniMax at 256 tokens is the cheap check.
 
-**HOW IT WOULD BE REFUTED (one measurement, Rudra-side):** read Rudra's non-streaming read timeout. If it
-sits comfortably above ~900 s, this costs a user nothing today and the row closes with (c). Their
-inter-chunk timeout (600 s in the measured runs, 300 s default, `src/rudra/config/schema.py`) does **NOT**
-govern here — there are no chunks on a non-streaming call.
-
-**IT ALSO BOUNDS `[~] SSE-PREFILL-HEARTBEAT`'s pending acceptance:** see that row.
-
-## [~] STREAMING-ADVERT — advertise the derived streaming recommendation on both surfaces, and make Rudra's IN-GRAPH calls stream. **DESIGN APPROVED by the USER 2026-12-21.** The chosen answer to `[ ] NON-STREAMING-SILENCE`, and the first item through a deliberate policy change: **an engine fact the client needs arrives as ADVERT DATA, not as a handoff document** (user's instruction, 2026-12-21 — three numbers have already been hardcoded Rudra-side from past handoffs: `DEFAULT_OUTPUT_RESERVE = 1024` at `summary_cutoff.py:90`, `timeout: 300` / `test_timeout: 600` at `config/schema.py:409`/`:433`)
-
-**DESIGN (self-contained, written to be built COLD in a fresh session):**
-`docs/superpowers/specs/2026-12-21-streaming-advert-and-rudra-stream-design.md`, written at Vaayu `7996649`
-/ Rudra `e8e3221`. **`docs/` is gitignored (§7), so this row carries the load-bearing facts.**
-
-**WHAT THE CHANNEL ALREADY IS, so nobody rebuilds it:** Vaayu publishes `batching: {helps,
-recommended_client_concurrency, reason}` — already a CLIENT-POLICY field — via `batching_hint_payload`
-(`app.py:627-643`) on `/v1/models` (`:1049`) and as `batching_hint` on `/health` (`:1018`); Rudra
-consumes it generically in `src/rudra/llm/batching.py` (one startup probe, ordered defensive key paths,
-a `*_source` tag so a wrong path is falsifiable from `meta.json`, serial fallback on every failure
-class). **This work extends that channel. It does not invent one.**
-
-**THE PREMISE THAT MUST BE SETTLED FIRST, and it contradicts Rudra's own documented model.** Rudra says
-an in-graph `.invoke` streams for free, inheriting the graph run manager's streaming handler
-(`src/rudra/llm/stream.py:1-29`), and streams the out-of-graph calls explicitly because they inherit none
-(`stream_out_of_graph: bool = True`, `schema.py:177`). **Vaayu's wire refutes the first half:** in
-`logs/run-2026-12-20T14-36-16Z` the only TWO streamed requests came from the BARE run-id sessions
-(`5c2f61157ef7`, `7dc786d2e23c`) — the out-of-graph calls, working as designed — while **every
-role-suffixed session (`-architect`, `-clarify`, `-review`, `-t1-tester`, `-t1-a1-1`) arrived
-`stream: false`**, including the 43 ordinary `tool_calls` turns. Cause NOT established; three candidates
-in the doc §5. **`stream_tokens: bool = False` (`schema.py:127`) is the suspect**, set by `--stream`
-(`cli.py:1482`) and resolved at **TWO** sites, `cli.py:1587` AND `cli.py:1801`; its own comment prices the
-risk — "unmeasured against D6's 32B floor" (`schema.py:121-126`).
-**CORRECTION recorded so it is not re-derived: there is NO per-path `stream` argument in Rudra at all.**
-An earlier description in this session ("flip `stream: true` on the architect / clarify / tester paths")
-was inferred from Vaayu's session ids, never read from Rudra's source, and is WRONG.
-
-**VAAYU HALF — specified, small, no forward touched.** One `streaming` block on BOTH surfaces, modelled
-line-for-line on `batching_hint_payload` (total, never raises, stable key set — `/health` is the support
-artifact users mail in): `keepalive_s` = the live `sse_keepalive_s` (`config.py:134` = 10; dataclass
-`app.py:154`; plumbed `__main__.py:55`; consumed `app.py:1207`), `recommended` = true exactly when
-`keepalive_s > 0` (0 means keepalive OFF, `app.py:1479-1498`), and a derived `reason` naming that a
-non-streaming response is one JSON body and cannot carry a heartbeat. **DELIBERATELY EXCLUDED: the
-engine's measured pace** — a client-visible latency promise is a second decision with its own evidence
-bar. **§8, answered not assumed: (1) NO KNOB** — it reports configuration that already has one
-(`SSE_KEEPALIVE_S`); **(2)** nothing new to plumb; **(3)** reachable at N=1, both surfaces are
-unconditional GETs; **(4)** nothing banked IF Rudra's consumer lands in the same work — an unread field
-is decoration, so say which it is.
-
-**ANTI-GOALS (any one means it failed even if green):** the string `rudra` anywhere in Vaayu's advert or
-config (§5 — the engine must not assume one client); a field no consumer reads; a `recommended: true`
-that a `keepalive_s == 0` server cannot honour; flipping a Rudra flag on a guess about where
-`stream: false` comes from.
-
-**HOW IT IS REFUTED:** Rudra's non-streaming read timeout sitting comfortably above ~900 s with nobody
-watching the socket → the silence costs nothing and `NON-STREAMING-SILENCE` closes with option (c), this
-row unbuilt. Check before building.
-
-**TASKS**
-- [x] **T1 — DONE 2026-12-21, MEASURE ONLY, no code either side. CAUSE (a) CONFIRMED: `--stream` flips
-  the wire, so the Rudra lever IS `stream_tokens`.** Two arms against the LIVE server (pid 283021,
-  MiniMax-M2.7 EXL3, `max_seq_len` 32768, `SSE_KEEPALIVE_S` 10), each a scaffolded user-style project
-  rendered from `scripts/baseline_project/config.toml.template` with `base_url
-  http://127.0.0.1:9999/v1`, `context_tokens 16384`, `timeout 900` (**the template's own default is
-  `localhost:8000` — wrong port for this box, it must be overridden**), same prompt, same role,
-  `--auto --plan` so nothing is written and no shell runs, binary
-  `/home/a/code/ai-ml/agent/RudraAnvil/.venv/bin/rudra` (the PATH `rudra` is a STALE pipx install).
-  **ONE VARIABLE: `--stream`.**
-
-  | arm | flag | session | `stream` | `prompt_tokens` | `ttft_s` | wire |
-  |---|---|---|---|---|---|---|
-  | A | none | `7d60f49f5231-clarify` | **false** | 1,231 | 24.600 | `wire: null` |
-  | B | `--stream` | `e0f58397ee1a-clarify` | **true** | 1,231 | 1.408 | `heartbeats_sent` 0, `max_silence_s` 3.887 |
-
-  **`prompt_tokens` is 1,231 in BOTH arms** — the same in-graph `clarify` call, so the flag is the only
-  difference. Both rows read `finish: cancelled` because each arm was stopped as soon as its arrival
-  landed: **the experiment needs NO generation at all, because `arrivals.jsonl` carries `stream` at
-  request RECEIPT** (that is why it cost ~2 min of GPU instead of the ~30 min a full `--plan` would).
-  **DO NOT read arm B's 1.408 s TTFT as a streaming win** — arm A primed the prefix pool with the same
-  1,231-token prompt, so B is a prefix HIT; it is not a measured effect of streaming and nothing here
-  prices latency. `heartbeats_sent: 0` on B is CORRECT, not a miss: its 1.408 s TTFT never reached the
-  10 s keepalive, so there was no silence to bridge.
-  **T4/T5 are UNBLOCKED, and the lever is named:** `stream_tokens` (`schema.py:127`), set by `--stream`
-  (`cli.py:1482`) and resolved at BOTH `cli.py:1587` and `cli.py:1801`.
-  **A FALSE COMMENT IN RUDRA, found by this arm and worth fixing in the same work:** `schema.py:121-126`
-  says `stream_tokens` "changes only what the trace shows -- the chunk shape every parse loop depends on
-  is unchanged". **The first clause is FALSE: it also flips `stream` on the wire**, which is the whole
-  of this row. The second clause is untouched by this measurement. And `llm/stream.py:1-29` is right
-  about the MECHANISM (an in-graph `.invoke` streams only via an inherited streaming handler) while its
-  implication that in-graph calls are therefore covered holds ONLY under `--stream`.
-  **Cost note still owed before T5 flips a default:** that same comment prices `stream_tokens` as
-  "unmeasured against D6's 32B floor" — price it or accept it explicitly; this arm did not.
-- [x] **T2 — DONE 2026-12-21. `streaming_payload(config)` at `app.py:646`, published under the SAME key
-  `streaming` on BOTH surfaces** — `/health` `app.py:1063`, `/v1/models` `app.py:1100`. **Spelling call,
-  stated: one key `streaming` on both**, following `safe_prefix_chain`'s precedent (it is published under
-  one identical key at `:1029`/`:1087`); the `batching` / `batching_hint` split (`:1059`/`:1094`) is the
-  anomaly and was NOT renamed. Three keys, always: `recommended` = `keepalive_s > 0`, `keepalive_s` = the
-  live `sse_keepalive_s` as configured, `reason` derived (the on-case names the live cadence; a distinct
-  off-case string). Total, never raises — `None`, a missing attribute, `sse_keepalive_s=None`,
-  a non-numeric value and a bare `object()` all yield the keepalive-OFF answer with the full key set.
-  **`recommended` is HONOURABLE, verified at source, not reasoned:** both heartbeat sites
-  (`app.py:1663`, `:1726`) yield `_chunk(..., delta={"content": ""})` — an empty-content data CHUNK, not
-  an SSE comment — and both are gated on `keepalive_s > 0`, so a `0` server never advertises a heartbeat
-  it cannot send. **The engine's measured pace is DELIBERATELY ABSENT** (a client-visible latency promise
-  is a second decision with its own evidence bar). Tests: new `tests/test_streaming_advert.py`, **22
-  tests**, RED first and SEEN — `ImportError: cannot import name 'streaming_payload' from
-  'vaayu.server.app'`. **Suite 4952 passed / 94 skipped / 0 failed in 397.42 s, collect-only 5046**,
-  re-run by the controller (not a subagent-reported line), reconciled as the floor **4930 / 94 / 0 in
-  409.87 s, collect-only 5024** re-established on this box at `2585b45` BEFORE any code changed, **+22**,
-  every one of them in the single new file. (That floor settles the ledger's two competing lines: the
-  **4930 / 5024** D7 line of 2026-12-20 matches HEAD; the **4840 / 4934** line in the floor paragraph is
-  STALE — reconciled by collected count, not assumed.) **§8, all four answered: (1) NO KNOB** — it reports
-  configuration that already has one (`SSE_KEEPALIVE_S`); `vaayu/server/config.py` is not in the diff.
-  **(2)** nothing new to plumb (`__main__.py:55` already populates it; `app.state.config` is set at
-  `:985`). **(3) REACHABLE** at N=1 — both surfaces are unconditional GETs, proved live by T3.
-  **(4) BANKED, SAID PLAINLY: no consumer reads the field yet.** It is on the wire and correct, but
-  until T4 lands Rudra-side it is decoration. **Anti-goals verified, not assumed:** no client's name
-  anywhere in the change (`{ git diff; cat tests/test_streaming_advert.py; } | grep -in rudra` → CLEAN),
-  no new knob, no `recommended: true` a `keepalive_s == 0` server cannot honour, no extra field.
-- [x] **T3 — DONE 2026-12-21, ACCEPTED ON THE LIVE WIRE.** Both surfaces return the block with
-  `keepalive_s` **10.0**, equal to the running server's configured `SSE_KEEPALIVE_S = 10`
-  (`config.py:134`; `config_local.py` md5 `26ea0f4ddb0c240ddeffca9f7318684b` overrides only `MODEL_PATH`,
-  `ATTN_IMPLEMENTATION`, `MAX_SEQ_LEN`, `PREFIX_COMPRESS` — no keepalive override, and
-  `/proc/<pid>/environ` carried none), key set `['keepalive_s','reason','recommended']`, the two blocks
-  byte-identical:
-  `{"recommended": true, "keepalive_s": 10.0, "reason": "streamed: a heartbeat chunk every 10 s of silence, including through the queue and prefill windows. Non-streaming: the reply is one JSON body, which cannot carry a heartbeat, so the whole wall time is wire-silent."}`
-  **COST ONE ROUND TRIP, RECORD IT: the 19 h server (pid 283021) could NOT serve this** — a running
-  process loaded `app.py` before the edit existed, and both surfaces measurably lacked the key
-  (`/health` keys were `batch, batching_hint, decode_top_k, max_seq_len, model, prefix_cache,
-  queue_depth, queued, safe_prefix_chain, status, vram_free_gib, vram_total_gib`). **The USER restarted
-  `vaayu.service` for this** (new pid 1000034, started 15:51:04 IST against an `app.py` mtime of
-  15:49:03, so the new process demonstrably loaded the T2 code; MiniMax-M2.7 EXL3, `max_seq_len` 32768,
-  prefix cache fresh at `0hit/0miss`). **Any future wire-shape acceptance on this box needs the same
-  restart, and the restart is the USER's call.** **Dense / fused-EXL3 gates NOT reachable, with the diff
-  as the argument:** `git diff --stat` is **`vaayu/server/app.py | 53 +++…`, one file, 52 insertions /
-  1 deletion** — one pure function plus two route-body dict entries. No forward, no loader, no VRAM
-  plan, no generation path is touched, so those gates have nothing to re-prove; not skipped silently,
-  and no GPU was spent on them.
-- [x] **T4 — DONE 2026-12-21, Rudra `bb31ca2` ("read the server's streaming advert off the startup
-  probe"), and it is the ONE commit of the four that is PUSHED (`origin/main` = `bb31ca2`).** Shipped as
-  specified: `STREAMING_KEY_PATHS` in `llm/batching.py`, new `EndpointHints` fields + `*_source`, and a
-  `meta_batching_block` row. Absent block → prior behaviour byte-identical. Built by a prior Rudra
-  session; RE-VERIFIED at their HEAD rather than rebuilt.
-- [x] **T5 — DONE 2026-12-21, Rudra `186e476` + `103f487` + `f0b9675`, all THREE UNPUSHED at the user's
-  standing rule (they push).** Suite **4488 passed / 4 skipped (157.22 s)**, `ruff check` + `ruff format
-  --check` clean, measured by the building session at each commit; the floor it started from was
-  **4467 / 4** at `bb31ca2`, re-measured rather than inherited (the 4424/4452 figures this ledger once
-  quoted were STALE, as the handoff warned).
-  - `186e476` — honours the advert: `stream_advert(hint)` + `resolve_stream_tokens(cfg, role, adverts)`
-    in `llm/batching.py`, threaded through `SubagentContext`, `planner_agent` and both `cli.py`
-    resolution sites; **`--stream` became three-state** (`--stream/--no-stream`, default `None`) so an
-    explicit OFF can beat an advert. Precedence, the USER's choice: **user wins, the advert decides only
-    the silent case.** A `recommended: true` from a server whose `keepalive_s` is `0.0` is IGNORED.
-    The false comment at `schema.py:121-126` corrected — **first clause retracted with T1's numbers,
-    SECOND clause preserved verbatim** per the design's anti-goal.
-  - `103f487` — the default flip, in its own commit so it reverts alone.
-  - `f0b9675` — §8a debuggability: the run archive now records `stream_tokens`, plus two doc pages the
-    flip falsified.
-  - **CORRECTION to this row's own scope, found while building: there are FOUR default sites, not the
-    `schema.py:127` + two `cli.py` sites named above.** `schema.py`'s field, `schema.py`'s `DEFAULTS`
-    dict, `loader.py`'s `.get("stream_tokens", ...)` fallback, and **`config/template.py:63`, which was
-    the only one shipping the key LIVE and uncommented** — the generated user config would have pinned
-    `false` at layer 3 and silently beaten the flipped builtin. Flipping three of four would have been a
-    no-op for every new project. Default-ON siblings in that template are commented out
-    (`# stream_out_of_graph`, `# window_from_server`), and `stream_tokens` now matches them.
-  - **THE FLIP SHIPPED BEFORE T6 RAN, knowingly.** The risk was stated to the user before the commit and
-    they chose to ship. **REVERT LEVER, corrected — "revert `103f487` alone" is WRONG** and was said
-    once in-session before being re-read: with the default back to `false`, an unset user against a
-    server advertising `recommended: true` STILL streams, because `186e476` honours the advert in the
-    silent case. The real levers are an explicit `stream_tokens = false` / `--no-stream`, or reverting
-    **both** `186e476` and `103f487`.
-  - The "unmeasured against D6's 32B floor" note: **ACCEPTED, not priced** — recorded as such in the
-    commit rather than left implicit.
-
-  **PRE-GATHERED FOR THE RUDRA SESSION, 2026-12-21, read-only at Rudra `e8e3221` (= their HEAD, clean
-  tree) with the Vaayu half committed at `56a4ffe`. Nothing Rudra-side was edited. Every anchor below was
-  re-grepped at that revision; two of them are NEW facts this row did not carry:**
-  - **T4 CANNOT reuse `_read_by_paths`.** It returns the first value passing `_is_ceiling`
-    (`llm/batching.py:137-139`), whose docstring is "A usable ceiling is a positive int -- not a bool,
-    float, or string" and which tests `isinstance(value, int) and not isinstance(value, bool)`. The new
-    block's two useful fields are a **bool** (`recommended`) and a **float** (`keepalive_s`, 10.0 on the
-    wire), so BOTH are rejected by that gate. `_walk` (`:126-134`) IS type-agnostic and reusable; the
-    existing `_read_concurrency` (`:117-123`) shows the other precedent — a direct hardcoded path
-    `body["data"][0]["batching"]["recommended_client_concurrency"]` inside a bare `except`. Pick one of
-    those two shapes, not `_read_by_paths`.
-  - **The probe GETs `/v1/models` ONLY** (`_models_url`, `:111-114`; `read_endpoint_hints`, `:155-188`),
-    never `/health`. The block is published on both, so T4 reads the `/v1/models` copy:
-    `data[0].streaming.{recommended,keepalive_s,reason}`.
-  - Shapes to extend, confirmed present: `EndpointHints` frozen dataclass (`:58-74`, fields
-    `concurrency / max_seq_len / ceiling_source / safe_window / safe_window_source / answered`) and
-    `meta_batching_block` (`:77-94`, one row per endpoint, "numbers and a source, never a key").
-  - **T5 HAS TWO DEFAULT SITES, NOT ONE — this row named only the first.** `stream_tokens: bool = False`
-    at `config/schema.py:127` AND `"stream_tokens": False` at `config/schema.py:417`, inside the
-    `DEFAULTS` dict (`:391`) under its `"agent"` section. Flip one without the other and they disagree.
-  - The false comment is at `config/schema.py:121-126` as filed (verified: "It changes only what the
-    trace shows -- the chunk shape every parse loop depends on is unchanged"), and `--stream`
-    (`cli.py:1482`) still resolves at exactly the two sites `cli.py:1587` and `cli.py:1801`
-    (`stream_tokens=True if stream else None` at both). `cli.py:1582-1585` additionally records that
-    `--stream` was once a DEAD flag that "set verbose and nothing else".
-  - **Precedent for honouring a server advert already exists in their config:** `window_from_server: True`
-    in the same `DEFAULTS["agent"]` block (`schema.py:196`, second site `:424`), consumed at
-    `context/budget.py:313` and recorded in the run archive at `state/archive.py:301`. T5's `recommended`
-    handling should follow that shape rather than invent one. The two-site pattern is their CONVENTION,
-    not an anomaly: `stream_out_of_graph` sits at `:177`/`:423` too.
-  - **T4's REACH is real but PER-PROVIDER GATED — found 2026-12-21 while writing the handoff, and it
-    would have bitten.** The chain exists: `agent/main_agent.py:28` imports `resolve_endpoint_hints`,
-    `meta_batching_block` and `ceiling_silence_notices`, and `resolve_endpoint_hints`
-    (`llm/batching.py:206-237`) calls `read_endpoint_hints` (`:156-187`) through its `fetch` default.
-    **But `:228` skips the probe entirely unless `entry.reads_batching_hint`**
-    (`llm/providers.py:109`, default False). Both relevant entries set it True — `"openai_compatible"`
-    (`:260-262`) and `"vaayu"` (`:285-287`) — and `"openai"` sets it False (`:310`), so the field reaches
-    production on this box's own provider and is correctly inert elsewhere. A T4 that added a field
-    without checking this gate could have shipped an unreachable one.
-  - Test homes that already exist, so T4 does not invent a file: `tests/llm/test_batching_hint.py`,
-    `tests/llm/test_batching_resolve.py`, `tests/state/test_meta_batching.py`. `read_endpoint_hints`
-    takes a `_transport` seam (`httpx.MockTransport`), so no T4 test needs a live server.
-  - **THE PASTE-READY HANDOFF PROMPT IS WRITTEN:**
-    `docs/2026-12-21-streaming-advert-T4-T5-RUDRA-HANDOFF.md` (185 lines, §7 so gitignored — the facts
-    above are the durable copy). It is self-contained by design so the Rudra session never opens a Vaayu
-    file, which is this row's own policy. It also carries the ORDERING FINDING below.
-  - **ORDERING FINDING, 2026-12-21: T6 should precede T5's default flip, not follow it as this task list
-    has them.** T5 makes every in-graph call stream; T6 is the check that ids are identical streamed and
-    not. If T6 fails after T5 ships, every answer in the tree changed and T5 reverts. T6 is Vaayu-side
-    (a pure wire property) and needs a dense-1B server, i.e. another `vaayu.service` restart — the USER's
-    call. The handoff tells the Rudra session to land T4 freely and to ASK before T5's flip ships.
-- [ ] **T6 — ids unchanged. THE NEXT ITEM, and the gate on `[ ] MFLASHKV-SSD-KV`.** Same prompt at
-  `temperature: 0` returns the same ids streamed and not, proved on **dense Llama-3.2-1B**
-  (`/home/a/code/ai-ml/models/Llama-3.2-1B-Instruct`, verified on disk 2026-12-21 — seconds, not
-  minutes), **never MiniMax**. Needs a `vaayu.service` restart onto the dense checkpoint, which is the
-  USER's call and is why this did not ride today's MiniMax boot.
-
-  **PARTIAL, ON THE WRONG MODEL — today's measurement does NOT discharge this task, and the distinction
-  is the point.** Against the live MiniMax-M2.7 boot (pid 1045011, port **9999**), two prompts x four
-  interleaved arms at `max_tokens: 48` came back **byte-identical per prompt across the stream flag**
-  (`3a77484ec02a1457`, `9ba23685ef748177`) while `cached_tokens` moved 31->56 and 31->53. So the stream
-  axis is EXONERATED at 48 tokens on a MoE module-list forward. T6's bar is dense-1B at generation
-  length, and that is still unmeasured.
-
-  **TRAPS, all paid for once today — do not re-discover them:**
-  - `REQUIRE_SESSION_ID = True` (`vaayu/server/config.py:37`): an unnamed request is a **400**.
-  - `DEFAULT_STREAM = True` (`:95`): a request that OMITS `stream` is served **SSE**, so a "non-streaming"
-    arm must send `"stream": false` EXPLICITLY or both arms stream.
-  - **Prefix coverage is a confound and it is LARGER than the effect under test.** A 200-token MiniMax
-    matrix read 972 / 897 / 897 / 879 chars and looked like engine nondeterminism; it is not. With a
-    UUID-nonce prompt and coverage pinned, `warm1 == warm2` byte-identical in both trials, `cold != warm`
-    (first divergence at char 117 and char **30**). **Either hold coverage equal across the arms (prime
-    once, then compare) or set `AUTO_PREFIX_MATCH` off for the run.** An unpinned A/B measures the pool,
-    not the flag.
-  - Compare **token ids**, not text — `logprobs` or a tokenizer pass, since the bar is ids.
-
-  **ACCEPTANCE, stated so the close is unambiguous (the USER's condition: close it CLEAN or not at
-  all):** on dense Llama-3.2-1B at `temperature: 0`, with coverage held equal, a streamed arm and a
-  non-streamed arm of the SAME prompt return the SAME id sequence, at a generation length long enough to
-  matter (>= 128 tokens), reproduced at least twice. Any id difference is a BUG and is filed here with
-  its first divergent index before anything else proceeds — including MFlashKV.
-
-  **Evidence from today's partial run** (gitignored `docs/` in the OTHER repo, the only copy — copy it
-  into Vaayu's `docs/` if it must be durable):
-  `/home/a/code/ai-ml/agent/RudraAnvil/docs/superpowers/plans/2026-12-21-stream-vs-nonstream-ids-RESULTS.md`
-  plus `idcheck.py` / `idcheck.jsonl` / `idcheck_long.jsonl` / `noncetest.py` / `noncetest.jsonl` beside
-  it. Vaayu-side those 19 requests are in `logs/*/requests.jsonl` under session-id prefixes
-  `idcheck-*` and `nonce-*`, with `prefix_match_tokens` beside `prompt_tokens`.
-- [ ] **T7 — close `[ ] NON-STREAMING-SILENCE`** with the measured result, or close it with option (c)
-  if the refutation above fires.
-
-**BUILD DISCIPLINE, the USER's stated condition for approving this:** the session that wrote the design
-does NOT implement it — a FRESH session builds it (`fresh_session_per_row`), subagent-driven
-(`prefer_subagent_driven_execution`), GPU work FOREGROUND. Every `file:line` above is exact at Vaayu
-`7996649` / Rudra `e8e3221` ONLY — re-read, never inherit.
+**EVIDENCE:** `docs/2026-12-21-T6-stream-vs-nonstream-ids-RESULTS.md` §4 and
+`docs/t6-stream-ids-2026-12-21/` (rig `t6_idcheck.py`, comparator `t6_diff.py`, and
+`t6_trial{A,B_nospec,C_pooloff,D_pooloff,E_sdpa_poolon}.jsonl`). Server-side:
+`logs/run-2026-12-21T13-26-25Z` (A, B), `logs/run-2026-12-21T13-35-47Z` (E), session ids `t6-trial*`.
+`docs/` and `logs/` are both gitignored/pruned, so the numbers in THIS row are the durable copy.
 
 ## [bug] ADMISSION-COUNTS-UNUSABLE-POOL — `admission_headroom` counts reserved-but-unallocated bytes that the admitted allocation cannot reach, so admission can admit a request the card cannot run. **Found 2026-11-27 while root-causing PREFIX-HIT-RESTORE-OOM. THE PER-STREAM FIX IS REFUTED ON DEVICE 2026-11-29 BY ITS OWN PROBE — measured, not reasoned; nothing was built, and `admission_headroom` is UNTOUCHED**
 
@@ -1160,9 +916,14 @@ each `heartbeats_sent: 1`, `comments_sent: 1` (the queue-position notice, not a 
 defect above), `max_silence_s` **10.000 / 10.001 s** = `SSE_KEEPALIVE_S` exactly, both `finish: stop`, zero
 `abandoned_queued` anywhere in the run. So the client honours the chunk; **n=2 is an existence statement, not an
 acceptance run**, and ids-identical-to-pre-fix is still unmeasured.
-**AND THE ROW'S VALUE IS NOW BOUNDED — see `[ ] NON-STREAMING-SILENCE`:** those two are 2 of 71 rows, because
-**65 of 71 were `stream: false`**, where the heartbeat cannot reach by construction. Whatever this row proves, it
-governs ~8 % of Rudra's real traffic until they switch the other paths to `stream: true`. **Runs inside the single sustained run of `docs/2026-12-04-ONE-RUN-RUNBOOK.md` — no separate
+**THE BOUND ON THIS ROW'S VALUE WAS LIFTED 2026-12-21 — UPDATE, do not read the old figure as current:** those
+two were 2 of 71 rows because **65 of 71 were `stream: false`**, where the heartbeat cannot reach by construction,
+so this row used to govern only ~8 % of Rudra's real traffic *"until they switch the other paths to
+`stream: true`"*. **They have now switched** — `[x] STREAMING-ADVERT`'s T5 flipped Rudra's in-graph default
+(`186e476` + `103f487` + `f0b9675`) and T6 proved the flip costs zero token ids — so the heartbeat is
+REACHABLE on the traffic it could not reach before, and this row's value is no longer bounded at ~8 %. The
+new share is UNMEASURED: it needs a post-flip Rudra run to count `stream: true` rows, and the 92 % figure
+above is now HISTORY. **Runs inside the single sustained run of `docs/2026-12-04-ONE-RUN-RUNBOOK.md` — no separate
 boot needed.** NOTE for reading the result: `heartbeats_sent`/`comments_sent` are **NESTED under `wire`**, and
 `wire` is `null` on a non-streaming row, so a top-level grep reads nothing; the sheet carries the correct reader. Rudra-side (in the handoff): serialize to concurrency 1
 (`recommended_client_concurrency=1`; streamed-MoE batching is a net loss), raise the chunk/read timeout minutes-safe,
