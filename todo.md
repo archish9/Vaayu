@@ -36,7 +36,35 @@ source on both sides. `subagents/build.py` and `loop/engine.py` line numbers in 
 | **D7** | verify the raised ceiling on a real Rudra run — **MEASURE ONLY, no engine code** | `2026-11-25-D7-verify-ceiling-design.md`, SUPERSEDED for the protocol by `2026-12-20-D7-window-servable-design.md` | **row CLOSED** — verdict in `[x] RUDRA-CTX-COMPACTION` below, full prior text in `todo-backlog.md`, "ARCHIVE — rows closed 2026-12-20" | **DONE 2026-12-20.** Stop rule discharged (`a7182d7` + Rudra `5c78452`), then RAN: **12 band-length requests across 4 arms on one boot, ZERO refusals**, 32,400 tokens served warm with two capacity-length pool entries resident; Rudra read 32,768 off the advert (`window_from_server: true`) and reached 24,850 tokens on the unitbox seed. The **−22 % wall-clock prediction is UNFALSIFIABLE** on this box and was not tested |
 | **D8** | elastic expert tier on MiniMax — INVESTIGATION, real chance of refutation | `2026-11-25-D8-elastic-tier-minimax-design.md` (+ step C: `2026-12-07-D8-C-ratchet-remeasure-design.md`) | **row CLOSED and removed** — verdict in `todo-backlog.md`, "ARCHIVE — the 15 closed rows removed from `todo.md` 2026-12-10" | none; **DONE 2026-12-07 — REFUTED**: 0 `capped its budget` events over 27 uncapped requests, tier at planned throughout, hit rate 29 %. D2's re-base had already closed the ratchet. Handoff §17 answers the deferred Q8-4 |
 
-**WHERE THE THREAD IS, 2026-12-20 (LATEST): D7 RAN, and `RUDRA-CTX-COMPACTION` — the last of the eight
+**WHERE THE THREAD IS, 2026-12-21 (LATEST): the thread is DONE — all eight features closed or refuted —
+and this session spent NO code and NO GPU.** It filed one new row and closed three tracking rows, all from
+evidence already on disk. **Filed: `[ ] NON-STREAMING-SILENCE`** — Rudra's real traffic is **92 %
+`stream: false` (65 of 71 rows)**, so the SSE chunk heartbeat is inert on it by construction and a request
+is wire-silent for its whole wall time, worst measured **805.5 s** (1.34x the 369-602 s perceived-death
+window in repo memory). It cost nothing in that run (0 cancels, 0 `abandoned_queued`, the 805.5 s request
+served `stop`), and Vaayu has no wire lever — the row is waiting on the USER to pick hand-back / advisory /
+close. **Closed: `[x] RUDRA-WINDOW-OVERSHOOT-33381`** (fixed Rudra-side at `6d5ac24` + `e4118a6` + `91d65ec`
+and LIVE-VERIFIED against this box 2026-12-21T06:46Z — a 44,454-token prompt refused locally with 0 requests,
+a real 50,041-token request refused 400; the `meta.json` `windows` half is met at source `b3d4c85` but
+UNEXERCISED), **`[x] MAX-TOKENS-CLAMP-IS-SILENT-TO-THE-CLIENT`** (closed WITH NO CODE — Rudra's reply §5 says
+in writing they are not asking for it on the wire, and `cap == max_tokens` on all 67 capped rows of the live
+boot), and **`[x] PINNED-PARK-BYTES`** (on the user's word; the measurement was done 2026-12-02).
+
+**BOX FACT, measured 2026-12-21 and contradicting what several rows below still say: `vaayu.service` IS
+ACTIVE.** pid **283021** since **2026-12-20 20:06:13 IST**, in `system.slice/vaayu.service` with
+`MemoryMax=30064771072` (28 GiB) — still **`disabled`** at boot, so "disabled" is right and "inactive" is
+not. **18 h of live service health, read off its own run dir** (`logs/run-2026-12-20T14-36-16Z`, 71 requests):
+**0 stall dumps** (67 `stallwatch armed` lines, 0 non-`armed` lines), **0 orphans** (71 arrivals = 71 rows),
+and the elastic prefix pool (`53e721a`) **fired in production** — shrank 10.65 -> 8.88 GB under real cgroup
+pressure and kept 7 sessions, with the capacity warning printed. **D3's tripwire did NOT fire.**
+
+**CHOSEN AGAINST, and still the next real spend: the LIVE ACCEPTANCE run of Rudra's window work** — ~100 min
+wall (D7 stage B was 6,019.7 s), FOREGROUND, and the service stop/start is the USER's. The ceiling and the
+overflow classifier are already live-verified, so what is missing is narrower than it looks: **no agentic
+Rudra run has ever executed under them**, and `meta.json`'s per-role `windows` block has never been written
+by a real run (every `meta.json` in their tree predates the 2026-12-21 11:51 commit). Its own session.
+
+**PREVIOUS STATUS LINE — 2026-12-20: D7 RAN, and `RUDRA-CTX-COMPACTION` — the last of the eight
 handoff features — is CLOSED. With it, ALL EIGHT are done or refuted.** MEASURE ONLY, no engine code, one
 commit (this ledger). The verdict, with every number, is the `[x] RUDRA-CTX-COMPACTION` row below; in one
 line: **the advertised 32,768-token window is SERVABLE — 12 band-length requests across 4 arms on one boot,
@@ -50,13 +78,12 @@ never bit in either Rudra run; **now its own row, `[ ] MAX-TOKENS-CLAMP-IS-SILEN
 the closed OBSERVATION `PREFIX-POOL-SESSION-IDS-VS-PREFIX-SESSIONS`. **The row's old −22 %-wall-clock
 prediction was never tested and is declared UNFALSIFIABLE here.** Rudra handoff:
 `docs/2026-12-20-D7-window-servable-RUDRA-HANDOFF.md`. **There is no unstarted feature left in this thread.**
-What remains in `todo.md`, read off it rather than recalled: `[~] SSE-PREFILL-HEARTBEAT` (its Rudra-side
-on-device acceptance), ~~`[~] WINDOW-CONTRACT-085-GAP`~~ (Rudra-side residue only — every Vaayu task in it is
-`[x]` — **and as of 2026-12-21 the row itself is CLOSED, Rudra answered §7**), `[ ] PINNED-PARK-BYTES`,
-`[ ] RUDRA-WINDOW-OVERSHOOT-33381` (Rudra's),
-`[ ] MAX-TOKENS-CLAMP-IS-SILENT-TO-THE-CLIENT` (filed 2026-12-21, LATENT), and five OPEN `[bug]` rows
-(`ADMISSION-COUNTS-UNUSABLE-POOL`, `TOP-OF-WINDOW-SLACK-UNDER-A-TOLERATED-TENANT`, `SIGNAL-STOP-IGNORED`,
-`RUDRA-RUN-TELEMETRY`, `PEEK-KEY-COUPLED-AND-UNTESTED`).
+What remained in `todo.md` as that line was written is SUPERSEDED by the 2026-12-21 line above, which closed
+three of the rows it lists. **Current pending set, as of 2026-12-21:** `[ ] NON-STREAMING-SILENCE` (new,
+waiting on a USER decision), `[~] SSE-PREFILL-HEARTBEAT` (Rudra-side acceptance, now n=2 partial and bounded
+to ~8 % of traffic), and five OPEN `[bug]` rows (`ADMISSION-COUNTS-UNUSABLE-POOL`,
+`TOP-OF-WINDOW-SLACK-UNDER-A-TOLERATED-TENANT`, `SIGNAL-STOP-IGNORED`, `RUDRA-RUN-TELEMETRY`,
+`PEEK-KEY-COUPLED-AND-UNTESTED`).
 
 **PREVIOUS STATUS LINE — 2026-12-19 (end of that session): Rudra shipped R1, R2 and R6 — all default-on at
 `3910a40` — so D7's original blocker is GONE. V-C and V-B are CLOSED the same day. **THE NEXT THING TO WORK IS
@@ -263,6 +290,61 @@ several of them by name; that is where their detail now lives.
 **Closed BULLETS inside rows that stay open were deliberately KEPT** (USER's call, 2026-12-10): an open
 row's one-line `[x]` verdicts are what stop a later session re-doing a half that is already done. See
 `[bug] SIGNAL-STOP-IGNORED`'s *CLOSED PARTS* list.
+
+## [ ] NON-STREAMING-SILENCE — **Rudra's real traffic is 92 % `stream: false` (65 of 71 rows), so Vaayu's SSE chunk heartbeat is INERT on it BY CONSTRUCTION and such a request is wire-silent for its whole wall time. Worst MEASURED: 805.5 s — 13 min 25 s on one request. FILED 2026-12-21, MEASURE-ONLY, no Vaayu code written.** Deliberately **NOT a `[bug]`**: the server is correct — a non-streaming response is ONE JSON body and cannot carry a keepalive — and the lever is Rudra's. Same precedent as the closed `RUDRA-WINDOW-OVERSHOOT-33381`
+
+**WHERE THE NUMBERS COME FROM, and they were already on disk** (nothing was run for this row):
+`logs/run-2026-12-20T14-36-16Z` — the LIVE `vaayu.service` boot, pid **283021**, started
+**2026-12-20 20:06:13 IST** in `system.slice/vaayu.service` with `MemoryMax=30064771072` (28 GiB),
+MiniMax-M2.7 EXL3, `max_seq_len` 32768, `flash_attention_2`, `PREFIX_COMPRESS=9`, `PREFIX_SESSIONS=3`,
+`env.json` commit `c9c11d5` — and `git diff c9c11d5..6fe4e4c` touches `todo.md`/`todo-backlog.md` ONLY, so
+that boot's engine code IS `main`. It carries D7's stage-B unitbox run plus the 2026-12-21 probe rows.
+
+**THE SPLIT.** 71 rows: **65 `stream: false`, 6 `stream: true`** — and **4 of those 6 are the 2026-12-21
+refusal probes**, so **Rudra made exactly TWO streamed requests in 18 hours**.
+
+**THE SILENCE, over the 65 non-streaming rows** (`wall_s`, which for a non-streaming row IS the silent
+window — first byte of the response is the last): **median 66.6 s, p90 254.2 s, max 805.5 s**; **36 rows
+over 60 s, 6 over 300 s, 3 over 600 s**. The five worst, each one request:
+
+| wall_s | session | prompt_tokens | ttft_s | tokens | finish |
+|---|---|---|---|---|---|
+| **805.5** | `7dc786d2e23c-architect` | 2,563 | 31.6 | 1,500 | stop |
+| 626.1 | `7dc786d2e23c-clarify` | 1,723 | 27.7 | 1,164 | stop |
+| 601.4 | `7dc786d2e23c-t1-a1-1` | 6,193 | 55.6 | 1,054 | stop |
+| 486.5 | `5c2f61157ef7-architect` | 1,863 | 27.6 | 889 | stop |
+| 471.9 | `7dc786d2e23c-t1-tester` | 8,606 | 25.8 | 850 | stop |
+
+The wall is DECODE, not prefill — 805.5 s on 1,500 tokens after a 31.6 s TTFT is **0.516 s/token**, i.e.
+MiniMax's measured decode floor, not a defect. **The long PROMPTS are non-streaming too** (ptok 24,850
+ttft 38.67 wall 58.2; ptok 22,161 ttft 137.15 wall 215.57), so the silence is not confined to one role.
+
+**WHAT IT COST IN THIS RUN: NOTHING, and that is stated first so the row is not read as a live failure.**
+Zero rows cancelled, zero `abandoned_queued`, zero errors but the four deliberate probes; the 805.5 s
+request served `finish: stop` with all 1,500 tokens. Rudra tolerated it.
+
+**WHY IT IS FILED ANYWAY.** This is the exact mechanism behind the perceived-death reports in repo memory
+(`rudra_perceived_death_stream_false`: `stream:false` uncapped -> **369-602 s** silent answers, read as
+"vaayu keeps dying"). **805.5 s is 1.34x the worst of those**, measured on today's engine. And the ledger
+under-counted it: `[bug] RUDRA-RUN-TELEMETRY`'s third bullet says *"Rudra still has at least one
+non-streaming call path"* — it is the DOMINANT mode, 65 of 71.
+
+**CLAUDE.md §8 reach — Vaayu has NO wire lever, said plainly rather than engineered around.** A
+non-streaming response is a single JSON body; there is nowhere to put a keepalive without breaking it.
+So the options are: **(a) HAND BACK** — Rudra sets `stream: true` on the architect / clarify / tester /
+`t1-a1-*` paths; **zero Vaayu code**, and the heartbeat already shipped (2026-11-23) covers it the moment
+they do. **(b) A VAAYU-SIDE ADVISORY** — advertise a recommended streaming mode beside the existing
+batching hint, or WARN at admission when a request's predicted wall exceeds the keepalive horizon; small,
+reaches the server, but it needs the knob question answered (§8.1) and warns an operator who is not the
+one choosing `stream`. **(c) CLOSE as Rudra's**, recording the numbers here and nothing else.
+**No option is chosen — that is the USER's call and it is what this row is waiting on.**
+
+**HOW IT WOULD BE REFUTED (one measurement, Rudra-side):** read Rudra's non-streaming read timeout. If it
+sits comfortably above ~900 s, this costs a user nothing today and the row closes with (c). Their
+inter-chunk timeout (600 s in the measured runs, 300 s default, `src/rudra/config/schema.py`) does **NOT**
+govern here — there are no chunks on a non-streaming call.
+
+**IT ALSO BOUNDS `[~] SSE-PREFILL-HEARTBEAT`'s pending acceptance:** see that row.
 
 ## [bug] ADMISSION-COUNTS-UNUSABLE-POOL — `admission_headroom` counts reserved-but-unallocated bytes that the admitted allocation cannot reach, so admission can admit a request the card cannot run. **Found 2026-11-27 while root-causing PREFIX-HIT-RESTORE-OOM. THE PER-STREAM FIX IS REFUTED ON DEVICE 2026-11-29 BY ITS OWN PROBE — measured, not reasoned; nothing was built, and `admission_headroom` is UNTOUCHED**
 
@@ -472,69 +554,9 @@ the module-list forward; CLAUDE.md §5 cuts both ways.
 Unexercised next step, if the band is ever to be driven end-to-end: a HEAVIER seed than unitbox, with its own
 acceptance for "heavy enough" and a fresh look at comparability — **its own row, not this one.**
 
-## [ ] MAX-TOKENS-CLAMP-IS-SILENT-TO-THE-CLIENT — the server grants `min(max_tokens, max_seq_len - prompt_len)` and tells the caller nothing. **Found 2026-12-20 by D7 arm 3; LATENT — no known client trips it today, so it is filed rather than scheduled**
+## [x] MAX-TOKENS-CLAMP-IS-SILENT-TO-THE-CLIENT — **CLOSED 2026-12-21 WITH NO CODE, on the only client's written answer.** The row existed to decide a DESIGN question (surface the clamp in `usage`, as a distinct `finish_reason`, in a header, or not at all), and Rudra answered it in `agent/RudraAnvil/HANDOFF-RUDRA-WINDOW-CONTRACT-REPLY-2026-12-21.md` §5, verbatim: *"We reserve the role's output (`output_reserve`, e.g. coder 2,000) **inside** the window, so Rudra keeps `prompt_len ≤ max_seq_len − N` and will not walk into the clamp at long context. We are **not** asking you to surface the clamp on the wire — that stays your engine decision. We just stopped needing it to."* So the candidate this row listed LAST is the one taken: `requests.jsonl`'s `cap` is enough, and a client that cares reads `max_seq_len` off the advert and does its own arithmetic. The mechanism is unchanged and correct — `vaayu/server/stopping.py:27-37`, `budget = max_seq_len - prompt_len` at `:27` then `return min(requested, budget)` at `:37`, both RE-READ 2026-12-21 and still exact. Measured ladder kept for the record: at a 30,000 / 31,500 / 32,400-token prompt the same `max_tokens: 2000` ask was granted **2000 / 1268 / 368**, the last delivered as `finish_reason: "length"` with nothing on the wire. **It has still never bitten a real client:** `cap == max_tokens` on all 19 tempconv rows, all 48 unitbox rows, and all 67 capped rows of the 18 h live `vaayu.service` boot (`logs/run-2026-12-20T14-36-16Z`, checked 2026-12-21 — 0 rows with `cap < max_tokens`; distinct pairs (800,800), (1500,1500), (2000,2000), (4000,4000)). **Re-open:** a SECOND client with a long-context, large-`max_tokens` shape, or any client row where `cap < max_tokens`. Full prior text in `todo-backlog.md`, "ARCHIVE — rows closed 2026-12-21".
 
-**MEASURED (D7 arm 3, `logs/run-2026-12-20T08-48-30Z`, rows copied to
-`docs/2026-12-20-D7-artifacts/arm3/run-dir/requests.jsonl`):** at a 32,400-token prompt a `max_tokens: 2000`
-ask was granted `cap: 368` and the answer came back 368 tokens with `finish_reason: "length"`. Full ladder,
-one boot, same ask each time:
-
-| prompt | `max_tokens` | `cap` granted | tokens | finish |
-|---|---|---|---|---|
-| 30,000 | 2000 | 2000 | 1336 | stop |
-| 31,500 | 2000 | **1268** | 1268 | length |
-| 32,400 | 2000 | **368** | 368 | length |
-
-**Mechanism, read at source:** `vaayu/server/stopping.py:27-37` — `budget = max_seq_len - prompt_len`, and a
-requested value returns `min(requested, budget)`. Correct arithmetic; the defect is that it is SILENT. The
-server records the granted value as `cap` in `requests.jsonl`, so Vaayu's own telemetry has it, but nothing
-on the wire carries it. A client sees a short answer with `finish_reason: "length"` and cannot distinguish
-"the model stopped early" from "you asked for 2,000 and were given 368".
-
-**Why it is LATENT and not scheduled (CLAUDE.md §8 reach):** it never bit in either real Rudra run —
-`cap == max_tokens` on all 19 tempconv rows and all 48 unitbox rows. Rudra's asks at long context are small:
-the longest real row was prompt 24,850 with an 800-token ask, **7,918 tokens of headroom**. So this is
-reachable in principle by any client and unreached in practice by the only client there is.
-
-**The open question, which is a DESIGN decision and not a bug fix:** should the clamp be surfaced, and where?
-Candidates, none chosen: a field in `usage` beside the existing counters; a distinct `finish_reason`; a
-response header; or "no — `requests.jsonl` is enough, and a client that cares should read `max_seq_len` off
-the advert and do its own arithmetic". The last is defensible and would close this row with no code.
-
-**Re-open / schedule condition:** any client row where `cap < max_tokens`, or a second client with a
-long-context, large-`max_tokens` shape. Until then this costs a user nothing.
-
-## [ ] RUDRA-WINDOW-OVERSHOOT-33381 — **RUDRA'S TO FIX, handed back 2026-12-20. Tracked here so it is not dropped; Vaayu's refusal was verified CORRECT at source and needs no change. NOT a Vaayu bug, so this is not a `[bug]` row**
-
-**OBSERVED at source** (re-verified 2026-12-21 by reading the file, not the report):
-`logs/run-2026-12-18T02-40-19Z/requests.jsonl` row index **206** of 242, ts **2026-12-19T09:57:56+00:00**,
-session `0ae8093b5118-t1-a1-1`, `error.type` **`ContextTooLong`**, `prompt_tokens` **null** (as on every
-refused row), message verbatim: *"prompt is 33381 tokens but this model's derived context window is 32768
-tokens, leaving no room to generate. Shorten the prompt by at least 614 tokens."*
-
-**Vaayu's side is clean and closed:** correct class, exact arithmetic (613 over the window, 614 to leave room
-for one output token), an actionable remedy, `wall_s 0.0` before any GPU work, and the server survived.
-**CORRECTION to `…-RESULTS.md` §6 finding 3, caught by Task 12 re-reading the rows:** it says *"the next
-request on that session served four minutes later"* — **both halves are wrong.** Session
-`0ae8093b5118-t1-a1-1` has NO further row in that file at all; the next row (idx 207, 2026-12-19T10:02:08Z,
-**4 min 12 s** later) is a DIFFERENT session id, `0ae8093b5118-t1-a1-**2**`, and it finished **`cancelled`**,
-not served. The next row to serve normally is idx 208 at 10:05:10Z (**7 min 14 s** later), session
-`7dbd1981ebbd-t1-a1-1`, 5,075 prompt tokens, `tool_calls`. The survival claim stands; the recovery detail as
-written does not. The refusal fires in `resolve_max_tokens`
-(`vaayu/server/stopping.py:29`) at `prompt_len >= max_seq_len`, so **the advertised window is a hard wall with
-no soft landing below it** — V-D step 1 established there is no 400 path anywhere between 27,803 and 32,767.
-
-**The overshoot is Rudra's:** it was told 32,768 (`safe_window_source: data.0.safe_prefix_chain.tokens`) and
-assembled 33,381. **Not reproduced by D7** — neither stage-B run carries a single error row, and the heavier
-unitbox seed peaked at 24,850 tokens. **Also handed back in the same document: Rudra's own evidence records no
-DECLARED context** — no `context_tokens` key and no `16384` anywhere in its evidence dirs, `32768` appears only
-as `max_seq_len`/`safe_window`, and `env.window_from_server` defaults `True` (`config/schema.py:196`) so it
-proves the switch is on, not which ceiling bound. The only record of the declared value for the valid arm is
-the `declared-config.json` D7 wrote **by hand**. That is a Rudra instrumentation gap, not a Vaayu one.
-
-**Where the ask lives:** `docs/2026-12-20-D7-window-servable-RUDRA-HANDOFF.md` §5 and §6.
-**Close this row when** Rudra reports its assembly clamps to the advertised window (and, separately, records
-the declared ceiling in its run metadata). **No Vaayu work is required or planned.**
+## [x] RUDRA-WINDOW-OVERSHOOT-33381 — **CLOSED 2026-12-21: fixed on RUDRA's side and LIVE-VERIFIED against this box. No Vaayu work was ever required, planned or done.** Rudra ships a hard pre-send ceiling of `max_seq_len − output_reserve` (`6d5ac24`, `TailAwareSummarizationMiddleware` raises `PromptTooLong` locally; reserve = the role's resolved output cap, floor `DEFAULT_OUTPUT_RESERVE = 1024`), classifies a window refusal on its own path instead of retrying it blind (`e4118a6`, `is_context_overflow` in `llm/retry.py`, deliberately NOT folded into `is_transient`; retry once, then block), plus review fixes (`91d65ec`); their reply is restored at `e8e3221`. **LIVE-VERIFIED 2026-12-21T06:46Z against `max_seq_len` 32,768 on this box, and the rows are on disk** (`logs/run-2026-12-20T14-36-16Z/requests.jsonl`, idx 69-71, session `vaayu-overshoot-probe`): a **44,454-token assembled prompt was refused LOCALLY with ZERO requests to Vaayu**, and a real **50,041-token** request returned the expected 400 — *"prompt is 50041 tokens but this model's derived context window is 32768 tokens, leaving no room to generate. Shorten the prompt by at least 17274 tokens."* — which Rudra now reads as a window overflow rather than a retryable flap, while the sibling `MissingSessionId` 400 (idx 68) is correctly NOT classified as one. **The close condition's SECOND half is met AT SOURCE but UNEXERCISED, stated rather than glossed:** `b3d4c85` adds the per-role `windows` block to `meta.json` (`declared_context_tokens`, `effective_context_tokens`, and a `window_source` tag from a closed set, via one pure helper so the recorded source and the number the role ran with cannot disagree; threaded through `run_meta` / `write_run_meta` / `archive_run`), but **no Rudra run exists after those commits** — every `meta.json` under their tree predates 2026-12-21 11:51 — so the block has never been written by a real run. Closed anyway, because nothing in it is Vaayu's to verify and Vaayu's own refusal was already verified correct at source. Rudra's suite as recorded in their commit messages (not re-run here): 4424 passed / 2 skipped at `6d5ac24`, 4452 / 2 at `b3d4c85`. **Re-open only if** a Rudra run hands Vaayu an assembled prompt over the advertised window again. The ask itself: `docs/2026-12-20-D7-window-servable-RUDRA-HANDOFF.md` §5-§6. Full prior text in `todo-backlog.md`, "ARCHIVE — rows closed 2026-12-21".
 
 ## [x] PREFIX-POOL-SESSION-IDS-VS-PREFIX-SESSIONS — **OBSERVATION, investigated 2026-12-20 and CLOSED as NOT A DEFECT: 81 distinct session ids against `PREFIX_SESSIONS = 3` is REAL but harmless — the same run's own data refutes the thrashing premise, with `prefix_hit` true on 240 of 242 rows and `prefix_match_tokens > 1000` on 178. Deliberately NOT filed as a `[bug]`: there is nothing to fix.** Full text in `todo-backlog.md`, "ARCHIVE — rows closed 2026-12-20"
 
@@ -654,7 +676,7 @@ not "no rows"; check each pid's `cmd` before calling it a failure.
 **OPEN, carried out of D3:**
 **2026-12-10 — three of these bullets are CLOSED in place as STALLWATCH-SELF-REPORT A/B/C (the two self-report defects and the `arrivals.jsonl` table row); scope was settled with the USER at step 0: the 2026-12-07 ruling closes the INVESTIGATION, not the whole-branch review's findings. THE ROW STAYS OPEN and does NOT move to `todo-backlog.md`'s archive — its tripwire ruling (re-open on any stop over 10 s with NO long prefill in flight) and its other six bullets are untouched. Suite 4911 -> 4921 (collect-only 5005 -> 5015, +10 = exactly the tests added, 0 failed, skips 94); dense gates both green AFTER the last edit, Llama-3.2-1B ppl 11.90 and Llama-3.3-70B-exl3 ppl 8.87, causality 0.000e+00 each, identical to the 2026-12-09 reference. RESULTS: `docs/2026-12-10-STALLWATCH-SELF-REPORT-RESULTS.md`.**
 - [!] **Step 4 — the cgroup-pressure arm. HELD on the USER's explicit instruction**, unblocked only by their go-ahead. Needs a bounded arm (a transient scope with its OWN `memory.max`, so pressure cannot escape to `user@1000.service`); the manual `vte-spawn` scope has `memory.max = max`, so it cannot produce the condition at all. Precedent for the surface signature from a different mechanism: `docs/2026-11-19-rudra-health-hang-memoryhigh-throttle.md`.
-- [ ] **The USER runs the systemd stop verification** (decision 3 — Claude does not enable/start the unit or re-run the installer). Sheet: `docs/2026-12-03-D3-systemd-verification.md` (gitignored; **verified runnable as written** by review on 2026-12-03, and corrected again at this row's close). Durable essentials, so the sheet is reconstructable: unit is **disabled/inactive** and was **hand-edited** (`MemoryHigh` dropped 2026-11-19) so the installer must NOT be re-run; `KillSignal=SIGINT`, `TimeoutStopSec=120`, `Restart=always`, `RestartSec=5`, `RestartPreventExitStatus=3`, `MemoryMax=28G`; port **9999**; swap `MODEL_PATH` to Llama-3.2-1B for seconds-not-minutes starts and restore `config_local.py` to md5 `26ea0f4ddb0c240ddeffca9f7318684b (was `caae6ccf7fd13745458e96b3e3909b79` until 2026-12-19, when V-B corrected a stale comment in it; comment-only, no knob moved)` afterwards; **every journal expectation in it is labelled UNOBSERVED** (neither author nor reviewer may run `systemctl`), so the verdict keys on three objective things — `Result=success`, elapsed well inside `TimeoutStopSec=120` (~120 s IS the hang), and no leftover process or GPU memory. The in-flight request MUST carry a `session_id` (`REQUIRE_SESSION_ID=True`, so a session-less curl gets a 400 and nothing is in flight — the false PASS that review caught), and the in-flight premise is proved by a ` REQ ` line in `sessions/d3-stop-test.log` with no matching `requests.jsonl` row.
+- [ ] **The USER runs the systemd stop verification** (decision 3 — Claude does not enable/start the unit or re-run the installer). Sheet: `docs/2026-12-03-D3-systemd-verification.md` (gitignored; **verified runnable as written** by review on 2026-12-03, and corrected again at this row's close). Durable essentials, so the sheet is reconstructable: unit is **`disabled` at boot** and was **hand-edited** (and it is **ACTIVE as of 2026-12-21** — pid 283021 since 2026-12-20 20:06:13 IST, so the old "inactive" half of this clause is stale; a stop test would be stopping a LIVE 18 h server) (`MemoryHigh` dropped 2026-11-19) so the installer must NOT be re-run; `KillSignal=SIGINT`, `TimeoutStopSec=120`, `Restart=always`, `RestartSec=5`, `RestartPreventExitStatus=3`, `MemoryMax=28G`; port **9999**; swap `MODEL_PATH` to Llama-3.2-1B for seconds-not-minutes starts and restore `config_local.py` to md5 `26ea0f4ddb0c240ddeffca9f7318684b (was `caae6ccf7fd13745458e96b3e3909b79` until 2026-12-19, when V-B corrected a stale comment in it; comment-only, no knob moved)` afterwards; **every journal expectation in it is labelled UNOBSERVED** (neither author nor reviewer may run `systemctl`), so the verdict keys on three objective things — `Result=success`, elapsed well inside `TimeoutStopSec=120` (~120 s IS the hang), and no leftover process or GPU memory. The in-flight request MUST carry a `session_id` (`REQUIRE_SESSION_ID=True`, so a session-less curl gets a 400 and nothing is in flight — the false PASS that review caught), and the in-flight premise is proved by a ` REQ ` line in `sessions/d3-stop-test.log` with no matching `requests.jsonl` row.
 - [ ] **The worst single-token decode gap is UNMEASURED** — a known unmeasured quantity, recorded with its settling condition rather than guessed. The 60 s decode floor is **~113x the measured MEAN token** (0.5297 s/token cold), but the worst single token was never recorded: `wire.max_silence_s` 10.71 s is **NOT** that quantity (it begins at `max_silence_at_s` 60.03 s with `heartbeats_sent` 6 and `tokens_held_at_max_silence` 5, i.e. a heartbeat-bounded prefill-to-first-chunk span inside a 67.8 s prefill — an earlier write-up called it "5.6x of margin against the 60 s decode floor", which **compares unlike things** and is withdrawn). Settling it needs per-token gap instrumentation that does not exist (token summaries resolve to 100 ms, `decode_ab_resolution_traps`). **Ruled: do not spend an on-device run on it** — one token would have to take > 60 s for a false fire, and the cost of being wrong is one spurious traceback appended to a file.
 - [ ] [bug] **CARRIED, pre-existing, NOT introduced here: `_session_write` has no `_MAX_REOPEN_FAILURES` bound.** After a drop the key is cleared, so the next line re-`open()`s; on a permanently failing target (read-only `sessions/`, ENOSPC) that is **one failed `open()` syscall per emitted line, for the life of the process** — the reopen storm the sink's `_MAX_REOPEN_FAILURES = 3` exists to stop. **HEAD behaved identically** (its `except OSError` also reset the key), so this change neither adds nor worsens it, and the ValueError case it fixes recovers on the next line and cannot storm. Blast radius is bounded and quiet: a failed syscall, no output flood (unlike the sink, nothing here prints on recovery). **Fix shape if taken: mirror the sink — a failure counter, bounded reopens, reset at the `LIVENESS_EVERY` boundary.** *Re-open condition: a run whose `sessions/` is unwritable mid-run, or any measurement showing the per-line `open()` on the pump thread costing something.*
 - [x] **`stallwatch.py`'s own failure messages are invisible to the repo's warning channel.** **CLOSED 2026-12-10 (STALLWATCH-SELF-REPORT A): `_warn`'s prefix is now `stallwatch WARNING: `, so all SEVEN `_note` messages (the bullet said five) survive `note_if_warning`'s substring test and land in `collected_warnings()` / `env.json`.** Premise re-verified first: `grep -in warning vaayu/server/stallwatch.py` was exit 1, ZERO hits in 407 lines. Flood-safe, checked not assumed: `_note` rate-limits to 1 line / 5 s, `note_if_warning` dedupes by message and `_WARNING_LIMIT = 200` drops the NEWEST, so a storming instrument cannot evict the startup warnings. Test `tests/test_stallwatch_wiring.py::test_a_stallwatch_failure_reaches_the_repo_warning_channel` drives a REAL refusal through `format_line` + `note_if_warning` (not the prefix string); RED at HEAD with `assert []`. RESIDUAL, not a blocker: nothing drives a stallwatch line through the real pump's fd 2 in one process (`tests/test_logs.py:108` covers the fd-2 leg, this test the substring leg), and `grep -rh stallwatch logs/*/server.log` is EMPTY because no recorded run ever failed to arm. RESULTS: `docs/2026-12-10-STALLWATCH-SELF-REPORT-RESULTS.md`. ORIGINAL: `_warn` prints `stallwatch: not armed for …` (and five sibling messages), while `note_if_warning` (`vaayu/server/logs.py`) returns unless `"warning"` appears in the line — so a **silently-off instrument reports itself in a form** neither `collected_warnings()`/`env.json` nor an operator's `grep -i warning` picks up, which is the exact failure class this row exists to end. One word in `_warn`'s prefix.
@@ -737,28 +759,7 @@ not "no rows"; check each pid's `cmd` before calling it a failure.
    `_select_locked` left `peek_match` still reporting a match); identical on HEAD, so a drift hazard rather
    than a defect, and out of this row's scope.
 
-## [ ] PINNED-PARK-BYTES — the pinned park's byte figure: **MECHANISM MEASURED 2026-12-02**, kept open at the USER's call, ready to close on their word
-The pinned host
-allocator rounds every allocation up to the **next power of two**: an isolated probe (no checkpoint)
-shows a pinned `torch.empty` of 28,497,920 B consuming **33,554,432 B** of `RssShmem`, reproducible at
-1/2/3/4 allocations, pageable control 0; and `124 x 33,554,432 = 4,160,749,568` is the per-entry
-`d_shmem` the pinned arm shows TO THE BYTE on 7 of 8 parks (124 = 62 MiniMax layers x
-`key_cache`/`value_cache`, derived from `config.json`; 2,048 B per token per layer-tensor = 8 kv-heads
-x 128 x 2 B bf16). **Both rivals this row carried are refuted.** (a) "transient double allocation":
-the delta is persistent, byte-exact, and read from per-request `memory.stat` AFTER the request
-completed, not from a 1 Hz sample. (b) "capacity length": `next_pow2(used)` coincides with
-capacity-length only while `capacity/2 < used < capacity`, so a SHORT entry separates them 8x — the
-warm 1,500-token park steps `shmem` by **520,093,696 B = 124 x next_pow2(1,515 x 2,048)** (`pin` pos 1
-t+55 s; pos 4 the same total across two samples) against the 4,160,749,568 B capacity predicts for ANY
-entry. **No non-power-of-2 `MAX_SEQ_LEN` arm is needed** — an earlier note claiming one was is wrong.
-The 32 k arithmetic (`124 x next_pow2(42.09 MiB)` = 8.32 GB vs used-length 5.48 GB) closes the old
-"unexplained ~2.8 GB" but is arithmetic on a pre-fix run; both MEASURED confirmations are at 16 k.
-Same class as repo memory `misplaced_feature_audit` F0 (pow2 pinned-alloc waste), different site.
-Nothing to build — this is a bookkeeping item. Re-open condition: n/a, it is live until closed.
-
-**Why it is still here at all:** nothing to build — it is a bookkeeping item, carried out of HOST-RAM-CEILING when that row closed 2026-12-02 so it would not be buried in the archive. Close it whenever you are satisfied; the measurement is done.
-
-Evidence: `docs/superpowers/specs/2026-12-02-D1-task4-hit-restore-RESULTS.md` (gitignored; this row is the durable copy). Raw artifacts: `.superpowers/sdd/2026-12-02-D1-task4-abba/`.
+## [x] PINNED-PARK-BYTES — **CLOSED 2026-12-21 on the USER's word, as the row invited ("close it whenever you are satisfied; the measurement is done").** Nothing was ever pending but the decision: the mechanism was MEASURED 2026-12-02 and both rival explanations refuted. The pinned host allocator rounds every allocation up to the **next power of two** — an isolated probe (no checkpoint) shows a pinned `torch.empty` of 28,497,920 B consuming **33,554,432 B** of `RssShmem`, reproducible at 1/2/3/4 allocations, pageable control 0 — and `124 x 33,554,432 = 4,160,749,568` is the per-entry `d_shmem` the pinned arm shows TO THE BYTE on 7 of 8 parks (124 = 62 MiniMax layers x `key_cache`/`value_cache`, derived from `config.json`). Refuted rivals: "transient double allocation" (the delta is persistent, byte-exact, read from per-request `memory.stat` after the request completed) and "capacity length" (a SHORT entry separates them 8x — the warm 1,500-token park steps `shmem` by **520,093,696 B = 124 x next_pow2(1,515 x 2,048)**, against the 4,160,749,568 B capacity predicts for ANY entry). Same class as repo memory `misplaced_feature_audit` F0, different site. **No code was ever owed and none was written.** Evidence: `docs/superpowers/specs/2026-12-02-D1-task4-hit-restore-RESULTS.md` (gitignored; this verdict is the durable copy); raw artifacts `.superpowers/sdd/2026-12-02-D1-task4-abba/`. Full prior text in `todo-backlog.md`, "ARCHIVE — rows closed 2026-12-21".
 
 ## [~] SSE-PREFILL-HEARTBEAT — queue/prefill keepalive was a COMMENT clients ignore → perceived death in the QUEUE; CODE MERGED to `main` 2026-11-23 (`dffdde5..dc77870`, 4 commits); ON-DEVICE ACCEPTANCE PENDING (user)
 
@@ -791,7 +792,17 @@ notice, **NOT** a keepalive. A literal `== 0` check FAILS a passing run. Restate
 chunk (`heartbeats_sent > 0`) and no keepalive is emitted as a comment.
 **STILL OPEN (needs Rudra, which was down 2026-12-04):** that Rudra's own client accepts an empty-content DATA
 chunk instead of abandoning — a local `urllib` client proves the server emits them, not that Rudra honours them.
-Plus ids identical to a pre-fix run. **Runs inside the single sustained run of `docs/2026-12-04-ONE-RUN-RUNBOOK.md` — no separate
+Plus ids identical to a pre-fix run.
+**PARTIAL ANSWER, n=2, found 2026-12-21 in the 18 h live `vaayu.service` boot** (`logs/run-2026-12-20T14-36-16Z`):
+Rudra made exactly **two** streamed requests in that whole run, and **both took a heartbeat and did not abandon** —
+`5c2f61157ef7` (ptok 271, ttft 17.18 s, wall 123.6 s) and `7dc786d2e23c` (ptok 321, ttft 18.13 s, wall 215.91 s),
+each `heartbeats_sent: 1`, `comments_sent: 1` (the queue-position notice, not a keepalive — see the criterion
+defect above), `max_silence_s` **10.000 / 10.001 s** = `SSE_KEEPALIVE_S` exactly, both `finish: stop`, zero
+`abandoned_queued` anywhere in the run. So the client honours the chunk; **n=2 is an existence statement, not an
+acceptance run**, and ids-identical-to-pre-fix is still unmeasured.
+**AND THE ROW'S VALUE IS NOW BOUNDED — see `[ ] NON-STREAMING-SILENCE`:** those two are 2 of 71 rows, because
+**65 of 71 were `stream: false`**, where the heartbeat cannot reach by construction. Whatever this row proves, it
+governs ~8 % of Rudra's real traffic until they switch the other paths to `stream: true`. **Runs inside the single sustained run of `docs/2026-12-04-ONE-RUN-RUNBOOK.md` — no separate
 boot needed.** NOTE for reading the result: `heartbeats_sent`/`comments_sent` are **NESTED under `wire`**, and
 `wire` is `null` on a non-streaming row, so a top-level grep reads nothing; the sheet carries the correct reader. Rudra-side (in the handoff): serialize to concurrency 1
 (`recommended_client_concurrency=1`; streamed-MoE batching is a net loss), raise the chunk/read timeout minutes-safe,

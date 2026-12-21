@@ -332,6 +332,93 @@ BEARS on it without settling it, and Rudra should have these three before answer
 
 ---
 
+## [ ] RUDRA-WINDOW-OVERSHOOT-33381 — **RUDRA'S TO FIX, handed back 2026-12-20. Tracked here so it is not dropped; Vaayu's refusal was verified CORRECT at source and needs no change. NOT a Vaayu bug, so this is not a `[bug]` row**
+
+**OBSERVED at source** (re-verified 2026-12-21 by reading the file, not the report):
+`logs/run-2026-12-18T02-40-19Z/requests.jsonl` row index **206** of 242, ts **2026-12-19T09:57:56+00:00**,
+session `0ae8093b5118-t1-a1-1`, `error.type` **`ContextTooLong`**, `prompt_tokens` **null** (as on every
+refused row), message verbatim: *"prompt is 33381 tokens but this model's derived context window is 32768
+tokens, leaving no room to generate. Shorten the prompt by at least 614 tokens."*
+
+**Vaayu's side is clean and closed:** correct class, exact arithmetic (613 over the window, 614 to leave room
+for one output token), an actionable remedy, `wall_s 0.0` before any GPU work, and the server survived.
+**CORRECTION to `…-RESULTS.md` §6 finding 3, caught by Task 12 re-reading the rows:** it says *"the next
+request on that session served four minutes later"* — **both halves are wrong.** Session
+`0ae8093b5118-t1-a1-1` has NO further row in that file at all; the next row (idx 207, 2026-12-19T10:02:08Z,
+**4 min 12 s** later) is a DIFFERENT session id, `0ae8093b5118-t1-a1-**2**`, and it finished **`cancelled`**,
+not served. The next row to serve normally is idx 208 at 10:05:10Z (**7 min 14 s** later), session
+`7dbd1981ebbd-t1-a1-1`, 5,075 prompt tokens, `tool_calls`. The survival claim stands; the recovery detail as
+written does not. The refusal fires in `resolve_max_tokens`
+(`vaayu/server/stopping.py:29`) at `prompt_len >= max_seq_len`, so **the advertised window is a hard wall with
+no soft landing below it** — V-D step 1 established there is no 400 path anywhere between 27,803 and 32,767.
+
+**The overshoot is Rudra's:** it was told 32,768 (`safe_window_source: data.0.safe_prefix_chain.tokens`) and
+assembled 33,381. **Not reproduced by D7** — neither stage-B run carries a single error row, and the heavier
+unitbox seed peaked at 24,850 tokens. **Also handed back in the same document: Rudra's own evidence records no
+DECLARED context** — no `context_tokens` key and no `16384` anywhere in its evidence dirs, `32768` appears only
+as `max_seq_len`/`safe_window`, and `env.window_from_server` defaults `True` (`config/schema.py:196`) so it
+proves the switch is on, not which ceiling bound. The only record of the declared value for the valid arm is
+the `declared-config.json` D7 wrote **by hand**. That is a Rudra instrumentation gap, not a Vaayu one.
+
+**Where the ask lives:** `docs/2026-12-20-D7-window-servable-RUDRA-HANDOFF.md` §5 and §6.
+**Close this row when** Rudra reports its assembly clamps to the advertised window (and, separately, records
+the declared ceiling in its run metadata). **No Vaayu work is required or planned.**
+
+## [ ] MAX-TOKENS-CLAMP-IS-SILENT-TO-THE-CLIENT — the server grants `min(max_tokens, max_seq_len - prompt_len)` and tells the caller nothing. **Found 2026-12-20 by D7 arm 3; LATENT — no known client trips it today, so it is filed rather than scheduled**
+
+**MEASURED (D7 arm 3, `logs/run-2026-12-20T08-48-30Z`, rows copied to
+`docs/2026-12-20-D7-artifacts/arm3/run-dir/requests.jsonl`):** at a 32,400-token prompt a `max_tokens: 2000`
+ask was granted `cap: 368` and the answer came back 368 tokens with `finish_reason: "length"`. Full ladder,
+one boot, same ask each time:
+
+| prompt | `max_tokens` | `cap` granted | tokens | finish |
+|---|---|---|---|---|
+| 30,000 | 2000 | 2000 | 1336 | stop |
+| 31,500 | 2000 | **1268** | 1268 | length |
+| 32,400 | 2000 | **368** | 368 | length |
+
+**Mechanism, read at source:** `vaayu/server/stopping.py:27-37` — `budget = max_seq_len - prompt_len`, and a
+requested value returns `min(requested, budget)`. Correct arithmetic; the defect is that it is SILENT. The
+server records the granted value as `cap` in `requests.jsonl`, so Vaayu's own telemetry has it, but nothing
+on the wire carries it. A client sees a short answer with `finish_reason: "length"` and cannot distinguish
+"the model stopped early" from "you asked for 2,000 and were given 368".
+
+**Why it is LATENT and not scheduled (CLAUDE.md §8 reach):** it never bit in either real Rudra run —
+`cap == max_tokens` on all 19 tempconv rows and all 48 unitbox rows. Rudra's asks at long context are small:
+the longest real row was prompt 24,850 with an 800-token ask, **7,918 tokens of headroom**. So this is
+reachable in principle by any client and unreached in practice by the only client there is.
+
+**The open question, which is a DESIGN decision and not a bug fix:** should the clamp be surfaced, and where?
+Candidates, none chosen: a field in `usage` beside the existing counters; a distinct `finish_reason`; a
+response header; or "no — `requests.jsonl` is enough, and a client that cares should read `max_seq_len` off
+the advert and do its own arithmetic". The last is defensible and would close this row with no code.
+
+**Re-open / schedule condition:** any client row where `cap < max_tokens`, or a second client with a
+long-context, large-`max_tokens` shape. Until then this costs a user nothing.
+
+## [ ] PINNED-PARK-BYTES — the pinned park's byte figure: **MECHANISM MEASURED 2026-12-02**, kept open at the USER's call, ready to close on their word
+The pinned host
+allocator rounds every allocation up to the **next power of two**: an isolated probe (no checkpoint)
+shows a pinned `torch.empty` of 28,497,920 B consuming **33,554,432 B** of `RssShmem`, reproducible at
+1/2/3/4 allocations, pageable control 0; and `124 x 33,554,432 = 4,160,749,568` is the per-entry
+`d_shmem` the pinned arm shows TO THE BYTE on 7 of 8 parks (124 = 62 MiniMax layers x
+`key_cache`/`value_cache`, derived from `config.json`; 2,048 B per token per layer-tensor = 8 kv-heads
+x 128 x 2 B bf16). **Both rivals this row carried are refuted.** (a) "transient double allocation":
+the delta is persistent, byte-exact, and read from per-request `memory.stat` AFTER the request
+completed, not from a 1 Hz sample. (b) "capacity length": `next_pow2(used)` coincides with
+capacity-length only while `capacity/2 < used < capacity`, so a SHORT entry separates them 8x — the
+warm 1,500-token park steps `shmem` by **520,093,696 B = 124 x next_pow2(1,515 x 2,048)** (`pin` pos 1
+t+55 s; pos 4 the same total across two samples) against the 4,160,749,568 B capacity predicts for ANY
+entry. **No non-power-of-2 `MAX_SEQ_LEN` arm is needed** — an earlier note claiming one was is wrong.
+The 32 k arithmetic (`124 x next_pow2(42.09 MiB)` = 8.32 GB vs used-length 5.48 GB) closes the old
+"unexplained ~2.8 GB" but is arithmetic on a pre-fix run; both MEASURED confirmations are at 16 k.
+Same class as repo memory `misplaced_feature_audit` F0 (pow2 pinned-alloc waste), different site.
+Nothing to build — this is a bookkeeping item. Re-open condition: n/a, it is live until closed.
+
+**Why it is still here at all:** nothing to build — it is a bookkeeping item, carried out of HOST-RAM-CEILING when that row closed 2026-12-02 so it would not be buried in the archive. Close it whenever you are satisfied; the measurement is done.
+
+Evidence: `docs/superpowers/specs/2026-12-02-D1-task4-hit-restore-RESULTS.md` (gitignored; this row is the durable copy). Raw artifacts: `.superpowers/sdd/2026-12-02-D1-task4-abba/`.
+
 ## ARCHIVE — rows closed 2026-12-20 (moved from `todo.md`)
 
 **Why this section exists (CLAUDE.md §6).** D7 ran on 2026-12-20 and closed `RUDRA-CTX-COMPACTION`. Its
