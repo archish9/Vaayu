@@ -36,7 +36,19 @@ source on both sides. `subagents/build.py` and `loop/engine.py` line numbers in 
 | **D7** | verify the raised ceiling on a real Rudra run — **MEASURE ONLY, no engine code** | `2026-11-25-D7-verify-ceiling-design.md`, SUPERSEDED for the protocol by `2026-12-20-D7-window-servable-design.md` | **row CLOSED** — verdict in `[x] RUDRA-CTX-COMPACTION` below, full prior text in `todo-backlog.md`, "ARCHIVE — rows closed 2026-12-20" | **DONE 2026-12-20.** Stop rule discharged (`a7182d7` + Rudra `5c78452`), then RAN: **12 band-length requests across 4 arms on one boot, ZERO refusals**, 32,400 tokens served warm with two capacity-length pool entries resident; Rudra read 32,768 off the advert (`window_from_server: true`) and reached 24,850 tokens on the unitbox seed. The **−22 % wall-clock prediction is UNFALSIFIABLE** on this box and was not tested |
 | **D8** | elastic expert tier on MiniMax — INVESTIGATION, real chance of refutation | `2026-11-25-D8-elastic-tier-minimax-design.md` (+ step C: `2026-12-07-D8-C-ratchet-remeasure-design.md`) | **row CLOSED and removed** — verdict in `todo-backlog.md`, "ARCHIVE — the 15 closed rows removed from `todo.md` 2026-12-10" | none; **DONE 2026-12-07 — REFUTED**: 0 `capped its budget` events over 27 uncapped requests, tier at planned throughout, hit rate 29 %. D2's re-base had already closed the ratchet. Handoff §17 answers the deferred Q8-4 |
 
-**WHERE THE THREAD IS, 2026-12-21 (LATEST): the thread is DONE — all eight features closed or refuted —
+**WHERE THE THREAD IS, 2026-12-21 (LATEST, second session of the day): `STREAMING-ADVERT`'s Rudra half
+SHIPPED, and the queue is now TWO ITEMS LONG AND ORDERED BY THE USER: `T6` first, then
+`[ ] MFLASHKV-SSD-KV` — and MFlashKV does NOT start until T6 is CLOSED CLEAN (the user's explicit
+condition: "close T6 completely without any bugs and only then work on mflashkv").** T4 and T5 are
+`[x]` below with their commits; **T5's default flip shipped AHEAD of T6's check, at the USER's explicit
+call after the risk was stated** — so T6 is now a back-stop rather than a gate, which is exactly the
+inversion this row's own ORDERING FINDING warned about. A MiniMax-side wire measurement ran today and
+**exonerated the stream axis at 48 tokens** (4 arms x 2 prompts, byte-identical across the flag) but
+**does NOT satisfy T6, which names dense Llama-3.2-1B and says "never MiniMax"**. That 200-token matrix
+also surfaced a SEPARATE, PARKED question (prefix coverage changes the answer at `temperature: 0`) which
+the user has ruled is NOT to be acted on now — see `[ ] MFLASHKV-SSD-KV`'s note.
+
+**PREVIOUS STATUS LINE — 2026-12-21 (first session): the thread is DONE — all eight features closed or refuted —
 and this session spent NO code and NO GPU.** It filed one new row and closed three tracking rows, all from
 evidence already on disk. **Filed: `[ ] NON-STREAMING-SILENCE`** — Rudra's real traffic is **92 %
 `stream: false` (65 of 71 rows)**, so the SSE chunk heartbeat is inert on it by construction and a request
@@ -305,6 +317,79 @@ several of them by name; that is where their detail now lives.
 row's one-line `[x]` verdicts are what stop a later session re-doing a half that is already done. See
 `[bug] SIGNAL-STOP-IGNORED`'s *CLOSED PARTS* list.
 
+## [ ] MFLASHKV-SSD-KV — carry active attention KV between the SSD and Vaayu, to buy resident weights. **HIGH PRIORITY, the USER's call 2026-12-21. GATED: does not start until `T6` is CLOSED CLEAN.** The scope the user stated: **implement it and TEST IT, with and against, because whether it helps THIS workload is unknown** — MFlashKV is theory on this box until a measured arm says otherwise
+
+**THE GATE, in the user's words:** "close T6 completely without any bugs and only then work on mflashkv".
+So: T6 first; if T6 finds an id divergence, that bug is fixed and closed before this row is opened. When
+T6 closes clean and the user asks what is next, **the answer is this row** — they will then state what
+they want done with MFlashKV, so do NOT pre-design it here.
+
+**THE INVESTIGATION IS ALREADY WRITTEN — read it FIRST and do not redo it:** `MFlashKV.md` at the repo
+root (273 lines, decision as of 2026-12-10, grandfathered under CLAUDE.md §7). It carries the transport
+contract, the backend matrix, the VRAM arithmetic, what has already been verified, a five-stage Linux
+runbook and the shipping decision. Its own verdict: **no Vaayu run in that investigation demonstrated
+extra resident weights, a working GPU-to-SSD path, or any speedup.** Local checkout
+`Intregrations/MFlashKV` (gitignored, spelling is upstream's), pinned upstream
+`3bcbf26cca40efcdc13659608851bdfb58d89649`.
+
+**THE USER'S PLAN, recorded 2026-12-21:** store KV at **BF16** rather than compressed, "because we have
+more space now" on SSD, and measure with and without. **That is sound for the ACTIVE cache this row is
+about, and it is a DIFFERENT CACHE from the parked 9-bit question below** — `MFlashKV.md:53` and `:58`
+make the split: active KV, parked prefix pool and weight caches have different owners, and moving parked
+files "does not reduce the active-KV reservation used for weight pinning".
+
+**TWO HARD FACTS MEASURED ON THIS BOX 2026-12-21, before any planning:**
+1. **ONE NVMe controller exists** — `/dev/nvme0` with `nvme0n1p1` + `p2`, nothing else (`ls /dev/nvme*`).
+   `MFlashKV.md:164` is this repo's own STOP RULE: the target takes the WHOLE controller exclusively, the
+   normal Linux driver loses ALL namespaces on it during takeover, "a second partition on the checkpoint
+   SSD provides no isolation", and if the only controller serves the OS or live model files, **record
+   local hardware test blocked and stop this path.** That is this box. **So step 1 of the feature is a
+   second, disposable NVMe device, ahead of any design work.**
+2. **The GPU PASSES the capability check** — `nvidia-smi --query-gpu=compute_cap` reports **12.0** on the
+   RTX 5060 Ti, against both CUDA paths' `major >= 9`. The "SM 8.9" in the historical note is WRONG;
+   `MFlashKV.md:162`'s instruction to settle it with a live query was right. Hardware is not the blocker;
+   the single controller is.
+
+**THE NUMBER THAT DECIDES IT, and both inputs are already ours.** `MFlashKV.md:81`: at 32,768 positions
+one layer holds **128 MiB**, and eight layers held only on SSD need **1 GiB of historical reads per
+single-token forward** for exact full attention. Against CLAUDE.md §5's measured drive — **~7.1 GB/s at
+2 readers, FALLING to ~5.15 at 8** — that is roughly **140-200 ms added per token** before contention
+with weight streaming. MiniMax's measured token is ~493 ms, so it is a large fraction of it; on the fast
+dense paths it would dominate. **ARITHMETIC, NOT A MEASUREMENT** — stated as such — and it is the same
+conclusion `MFlashKV.md:226` reaches, which is why `:3` picks streamed dense Llama-3.3-70B as the first
+experiment: the per-token budget there is largest. **An exact CPU-backed offload control is the arm that
+isolates what MFlashKV itself contributes.**
+
+**WHAT IT MUST NOT BE READ AS:** a capacity win alone is not the requested outcome. `MFlashKV.md:257`:
+if the only gain is lower host RAM, a lower planner line, or a shorter supported context, **the
+weight-residency benefit remains unproven.**
+
+**TWO LIVE ROWS IT TOUCHES, so neither is re-derived mid-build:**
+- `[bug] SIGNAL-STOP-IGNORED`'s tripwire becomes relevant again. D3 ruled out "uninterruptible native
+  call" AGAINST EVIDENCE on the current I/O path; a GPU-issued NVMe wait is exactly that shape. A stop
+  over 10 s with no long prefill in flight re-opens that row.
+- `todo-backlog.md`'s parked `[bug] HARD-HANG / CVE-2026-64017`. Canary after any long run:
+  `journalctl -b -k | grep blk_mq_submit_bio` must stay empty.
+
+**PARKED, DELIBERATELY, AT THE USER'S INSTRUCTION 2026-12-21 — do NOT fold it into this row and do NOT
+act on it now: the 9-bit prefix-pool question.** Today's T6 side-measurement showed that at
+`temperature: 0` the delivered answer depends on prefix COVERAGE (nonce triples, `warm1 == warm2`
+byte-identical, `cold != warm`, first divergence char 117 / char **30** of a 200-token reply), on a stock
+configuration with `DECODE_TOP_K` off, speculation inactive, batching off and 0 evictions. Two candidate
+mechanisms are UNDISTINGUISHED: (a) the pooled-KV 9-bit pack — `/health` reports `compress=9b` with one
+pack per request while `config.py` ships `PREFIX_COMPRESS = None`, so `None` resolves to 9 bits; (b) a
+numerical residue from the cached head positions being computed at a different GEMM row count, which
+`sdpa_prefix_hit_bug` in repo memory records as investigated and NOT a defect. **One source read decides
+it: does a prefix HIT hand the model dequantised 9-bit K/V or exact bf16?** Consequences if it is (a):
+`DECODE_TOP_K`'s comment asserts "**every other default preserves the model's output exactly**", which
+would then be FALSE, and `PREFIX_COMPRESS`'s comment documents capacity only, no output cost, against
+CLAUDE.md §8's rule. Either way the knob owes one line and `None`'s resolved value should be stated.
+**The USER ruled: leave this row alone for now; if MFlashKV does not work out, come back to it.** It also
+matters to MFlashKV's OWN acceptance design — `MFlashKV.md:248` already warns that comparing different
+prefill shapes "can confound BF16 rounding", and this is that confound, sized: it is not a last-bit
+nuisance, it rewrites the answer from character 30. Knowing the baseline's behaviour is what lets a
+future session tell "the SSD backend changed the answer" from "prefix reuse always changes the answer".
+
 ## [ ] NON-STREAMING-SILENCE — **Rudra's real traffic is 92 % `stream: false` (65 of 71 rows), so Vaayu's SSE chunk heartbeat is INERT on it BY CONSTRUCTION and such a request is wire-silent for its whole wall time. Worst MEASURED: 805.5 s — 13 min 25 s on one request. FILED 2026-12-21, MEASURE-ONLY, no Vaayu code written.** Deliberately **NOT a `[bug]`**: the server is correct — a non-streaming response is ONE JSON body and cannot carry a keepalive — and the lever is Rudra's. Same precedent as the closed `RUDRA-WINDOW-OVERSHOOT-33381`
 
 **WHERE THE NUMBERS COME FROM, and they were already on disk** (nothing was run for this row):
@@ -489,13 +574,41 @@ row unbuilt. Check before building.
   1 deletion** — one pure function plus two route-body dict entries. No forward, no loader, no VRAM
   plan, no generation path is touched, so those gates have nothing to re-prove; not skipped silently,
   and no GPU was spent on them.
-- [ ] **T4 — Rudra: consume the block** in `llm/batching.py` beside the three fields it already reads
-  (`STREAMING_KEY_PATHS`, a new `EndpointHints` field + `*_source`, a `meta_batching_block` row).
-  Absent block → today's behaviour byte-identical. **UNBLOCKED 2026-12-21 by T1.**
-- [ ] **T5 — Rudra: act on the hint.** **UNBLOCKED by T1, and the edit is now NAMED:** the default of
-  `stream_tokens` (`schema.py:127`), honouring the advert's `recommended` when a server makes one, plus
-  the false-comment fix at `schema.py:121-126`. Both `cli.py` resolution sites (`:1587`, `:1801`) are in
-  scope. Price or explicitly accept the "unmeasured against D6's 32B floor" note in the same work.
+- [x] **T4 — DONE 2026-12-21, Rudra `bb31ca2` ("read the server's streaming advert off the startup
+  probe"), and it is the ONE commit of the four that is PUSHED (`origin/main` = `bb31ca2`).** Shipped as
+  specified: `STREAMING_KEY_PATHS` in `llm/batching.py`, new `EndpointHints` fields + `*_source`, and a
+  `meta_batching_block` row. Absent block → prior behaviour byte-identical. Built by a prior Rudra
+  session; RE-VERIFIED at their HEAD rather than rebuilt.
+- [x] **T5 — DONE 2026-12-21, Rudra `186e476` + `103f487` + `f0b9675`, all THREE UNPUSHED at the user's
+  standing rule (they push).** Suite **4488 passed / 4 skipped (157.22 s)**, `ruff check` + `ruff format
+  --check` clean, measured by the building session at each commit; the floor it started from was
+  **4467 / 4** at `bb31ca2`, re-measured rather than inherited (the 4424/4452 figures this ledger once
+  quoted were STALE, as the handoff warned).
+  - `186e476` — honours the advert: `stream_advert(hint)` + `resolve_stream_tokens(cfg, role, adverts)`
+    in `llm/batching.py`, threaded through `SubagentContext`, `planner_agent` and both `cli.py`
+    resolution sites; **`--stream` became three-state** (`--stream/--no-stream`, default `None`) so an
+    explicit OFF can beat an advert. Precedence, the USER's choice: **user wins, the advert decides only
+    the silent case.** A `recommended: true` from a server whose `keepalive_s` is `0.0` is IGNORED.
+    The false comment at `schema.py:121-126` corrected — **first clause retracted with T1's numbers,
+    SECOND clause preserved verbatim** per the design's anti-goal.
+  - `103f487` — the default flip, in its own commit so it reverts alone.
+  - `f0b9675` — §8a debuggability: the run archive now records `stream_tokens`, plus two doc pages the
+    flip falsified.
+  - **CORRECTION to this row's own scope, found while building: there are FOUR default sites, not the
+    `schema.py:127` + two `cli.py` sites named above.** `schema.py`'s field, `schema.py`'s `DEFAULTS`
+    dict, `loader.py`'s `.get("stream_tokens", ...)` fallback, and **`config/template.py:63`, which was
+    the only one shipping the key LIVE and uncommented** — the generated user config would have pinned
+    `false` at layer 3 and silently beaten the flipped builtin. Flipping three of four would have been a
+    no-op for every new project. Default-ON siblings in that template are commented out
+    (`# stream_out_of_graph`, `# window_from_server`), and `stream_tokens` now matches them.
+  - **THE FLIP SHIPPED BEFORE T6 RAN, knowingly.** The risk was stated to the user before the commit and
+    they chose to ship. **REVERT LEVER, corrected — "revert `103f487` alone" is WRONG** and was said
+    once in-session before being re-read: with the default back to `false`, an unset user against a
+    server advertising `recommended: true` STILL streams, because `186e476` honours the advert in the
+    silent case. The real levers are an explicit `stream_tokens = false` / `--no-stream`, or reverting
+    **both** `186e476` and `103f487`.
+  - The "unmeasured against D6's 32B floor" note: **ACCEPTED, not priced** — recorded as such in the
+    commit rather than left implicit.
 
   **PRE-GATHERED FOR THE RUDRA SESSION, 2026-12-21, read-only at Rudra `e8e3221` (= their HEAD, clean
   tree) with the Vaayu half committed at `56a4ffe`. Nothing Rudra-side was edited. Every anchor below was
@@ -548,8 +661,43 @@ row unbuilt. Check before building.
     not. If T6 fails after T5 ships, every answer in the tree changed and T5 reverts. T6 is Vaayu-side
     (a pure wire property) and needs a dense-1B server, i.e. another `vaayu.service` restart — the USER's
     call. The handoff tells the Rudra session to land T4 freely and to ASK before T5's flip ships.
-- [ ] **T6 — ids unchanged.** Same prompt at `temperature: 0` returns the same ids streamed and not,
-  proved on dense Llama-3.2-1B (seconds, not minutes), never MiniMax.
+- [ ] **T6 — ids unchanged. THE NEXT ITEM, and the gate on `[ ] MFLASHKV-SSD-KV`.** Same prompt at
+  `temperature: 0` returns the same ids streamed and not, proved on **dense Llama-3.2-1B**
+  (`/home/a/code/ai-ml/models/Llama-3.2-1B-Instruct`, verified on disk 2026-12-21 — seconds, not
+  minutes), **never MiniMax**. Needs a `vaayu.service` restart onto the dense checkpoint, which is the
+  USER's call and is why this did not ride today's MiniMax boot.
+
+  **PARTIAL, ON THE WRONG MODEL — today's measurement does NOT discharge this task, and the distinction
+  is the point.** Against the live MiniMax-M2.7 boot (pid 1045011, port **9999**), two prompts x four
+  interleaved arms at `max_tokens: 48` came back **byte-identical per prompt across the stream flag**
+  (`3a77484ec02a1457`, `9ba23685ef748177`) while `cached_tokens` moved 31->56 and 31->53. So the stream
+  axis is EXONERATED at 48 tokens on a MoE module-list forward. T6's bar is dense-1B at generation
+  length, and that is still unmeasured.
+
+  **TRAPS, all paid for once today — do not re-discover them:**
+  - `REQUIRE_SESSION_ID = True` (`vaayu/server/config.py:37`): an unnamed request is a **400**.
+  - `DEFAULT_STREAM = True` (`:95`): a request that OMITS `stream` is served **SSE**, so a "non-streaming"
+    arm must send `"stream": false` EXPLICITLY or both arms stream.
+  - **Prefix coverage is a confound and it is LARGER than the effect under test.** A 200-token MiniMax
+    matrix read 972 / 897 / 897 / 879 chars and looked like engine nondeterminism; it is not. With a
+    UUID-nonce prompt and coverage pinned, `warm1 == warm2` byte-identical in both trials, `cold != warm`
+    (first divergence at char 117 and char **30**). **Either hold coverage equal across the arms (prime
+    once, then compare) or set `AUTO_PREFIX_MATCH` off for the run.** An unpinned A/B measures the pool,
+    not the flag.
+  - Compare **token ids**, not text — `logprobs` or a tokenizer pass, since the bar is ids.
+
+  **ACCEPTANCE, stated so the close is unambiguous (the USER's condition: close it CLEAN or not at
+  all):** on dense Llama-3.2-1B at `temperature: 0`, with coverage held equal, a streamed arm and a
+  non-streamed arm of the SAME prompt return the SAME id sequence, at a generation length long enough to
+  matter (>= 128 tokens), reproduced at least twice. Any id difference is a BUG and is filed here with
+  its first divergent index before anything else proceeds — including MFlashKV.
+
+  **Evidence from today's partial run** (gitignored `docs/` in the OTHER repo, the only copy — copy it
+  into Vaayu's `docs/` if it must be durable):
+  `/home/a/code/ai-ml/agent/RudraAnvil/docs/superpowers/plans/2026-12-21-stream-vs-nonstream-ids-RESULTS.md`
+  plus `idcheck.py` / `idcheck.jsonl` / `idcheck_long.jsonl` / `noncetest.py` / `noncetest.jsonl` beside
+  it. Vaayu-side those 19 requests are in `logs/*/requests.jsonl` under session-id prefixes
+  `idcheck-*` and `nonce-*`, with `prefix_match_tokens` beside `prompt_tokens`.
 - [ ] **T7 — close `[ ] NON-STREAMING-SILENCE`** with the measured result, or close it with option (c)
   if the refutation above fires.
 
