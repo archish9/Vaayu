@@ -523,8 +523,31 @@ row unbuilt. Check before building.
     (`stream_tokens=True if stream else None` at both). `cli.py:1582-1585` additionally records that
     `--stream` was once a DEAD flag that "set verbose and nothing else".
   - **Precedent for honouring a server advert already exists in their config:** `window_from_server: True`
-    in the same `DEFAULTS["agent"]` block. T5's `recommended` handling should follow that shape rather
-    than invent one.
+    in the same `DEFAULTS["agent"]` block (`schema.py:196`, second site `:424`), consumed at
+    `context/budget.py:313` and recorded in the run archive at `state/archive.py:301`. T5's `recommended`
+    handling should follow that shape rather than invent one. The two-site pattern is their CONVENTION,
+    not an anomaly: `stream_out_of_graph` sits at `:177`/`:423` too.
+  - **T4's REACH is real but PER-PROVIDER GATED — found 2026-12-21 while writing the handoff, and it
+    would have bitten.** The chain exists: `agent/main_agent.py:28` imports `resolve_endpoint_hints`,
+    `meta_batching_block` and `ceiling_silence_notices`, and `resolve_endpoint_hints`
+    (`llm/batching.py:206-237`) calls `read_endpoint_hints` (`:156-187`) through its `fetch` default.
+    **But `:228` skips the probe entirely unless `entry.reads_batching_hint`**
+    (`llm/providers.py:109`, default False). Both relevant entries set it True — `"openai_compatible"`
+    (`:260-262`) and `"vaayu"` (`:285-287`) — and `"openai"` sets it False (`:310`), so the field reaches
+    production on this box's own provider and is correctly inert elsewhere. A T4 that added a field
+    without checking this gate could have shipped an unreachable one.
+  - Test homes that already exist, so T4 does not invent a file: `tests/llm/test_batching_hint.py`,
+    `tests/llm/test_batching_resolve.py`, `tests/state/test_meta_batching.py`. `read_endpoint_hints`
+    takes a `_transport` seam (`httpx.MockTransport`), so no T4 test needs a live server.
+  - **THE PASTE-READY HANDOFF PROMPT IS WRITTEN:**
+    `docs/2026-12-21-streaming-advert-T4-T5-RUDRA-HANDOFF.md` (185 lines, §7 so gitignored — the facts
+    above are the durable copy). It is self-contained by design so the Rudra session never opens a Vaayu
+    file, which is this row's own policy. It also carries the ORDERING FINDING below.
+  - **ORDERING FINDING, 2026-12-21: T6 should precede T5's default flip, not follow it as this task list
+    has them.** T5 makes every in-graph call stream; T6 is the check that ids are identical streamed and
+    not. If T6 fails after T5 ships, every answer in the tree changed and T5 reverts. T6 is Vaayu-side
+    (a pure wire property) and needs a dense-1B server, i.e. another `vaayu.service` restart — the USER's
+    call. The handoff tells the Rudra session to land T4 freely and to ASK before T5's flip ships.
 - [ ] **T6 — ids unchanged.** Same prompt at `temperature: 0` returns the same ids streamed and not,
   proved on dense Llama-3.2-1B (seconds, not minutes), never MiniMax.
 - [ ] **T7 — close `[ ] NON-STREAMING-SILENCE`** with the measured result, or close it with option (c)
