@@ -11,6 +11,10 @@ whole layer would waste most of the disk bandwidth, so Vaayu reads only what is 
 4. The experts run, and their results are combined.
 5. Experts for the next layer may be fetched in the background.
 
+While a prompt is being read, experts loaded from disk are kept in the RAM cache only
+if it has free room, and nothing is evicted to make room; a cache that is already full
+is left as it was.
+
 An index of where each expert lives is built from the file headers on first load.
 
 ## Supported layouts
@@ -35,6 +39,8 @@ model, please [report it](server.md#logs-and-reporting-problems).
 |---|---|
 | `[Vaayu-MoE] MoE detected: ...` | recognised as MoE |
 | `expert_cache=Nhit/Mmiss hit_rate=X%` | cache effectiveness per token |
+| `[Vaayu-MoE] prefill RAM admission: admitted=N declined=M cache=U/BGB` | per prompt read: how many disk-loaded experts the RAM cache kept, and how full it is ([fields](log_reference.md#moe-prefill-lines)) |
+| `[Vaayu-MoE] prefill stager: skipped_cached=... pageable=...` | fused-EXL3 models only: how the prompt read's background expert staging went; `pageable` above 0 is correct but slower ([fields](log_reference.md#moe-prefill-lines)) |
 | `WARNING` mentioning kernels or delivery | a faster path was refused; output is still produced by the standard path |
 
 Source: `vaayu/moe_patch.py`, `vaayu/persist/`.

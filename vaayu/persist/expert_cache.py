@@ -456,9 +456,11 @@ class ExpertRAMCache:
 
         put_slab() returning False leaves the caller owning `slab_idx` while it
         still holds views into it. Rather than make every caller thread its own
-        release through the forward, the release is tied to the pin the decode
-        miss path already takes: `_dispatch_expert_misses` pins every miss key
-        before dispatching, and every MoE forward that loads through
+        release through the forward, the release is tied to the pin the miss
+        paths already take: `_dispatch_expert_misses` pins every miss key before
+        dispatching, on the decode miss path and on the prefill admission path
+        (a duplicate adopt there reaches this method too), and every MoE
+        forward that loads through
         `_dispatch_expert_misses` unpins in a finally that runs after
         their H2D copy is issued and record_read() has armed the arena's event
         guard. So the slab stays out of the free list for exactly the window the
@@ -486,14 +488,16 @@ class ExpertRAMCache:
                 # exists to fix, and an unpinned key means we cannot know
                 # whether the read window is over. Losing capacity is
                 # recoverable; handing out a live buffer is not.
-                # Unreachable on the decode path today: reaching put_slab
-                # implies an arena and a non-prefill pass, which is exactly the
-                # condition under which _dispatch_expert_misses pins the key.
+                # Unreachable today on both callers: the decode miss path (put_slab
+                # implies an arena and a non-prefill pass) and the prefill admission
+                # path (a duplicate adopt) each run under the pin that
+                # _dispatch_expert_misses takes for every miss key.
                 _log.warning(
                     "[Vaayu-MoE] orphan_slab: slab %d declined for unpinned key "
                     "%s — leaking one slab rather than risk reuse under a live "
-                    "read. This should be unreachable; if it appears, the "
-                    "decode miss path stopped pinning before dispatch.",
+                    "read. This should be unreachable; if it appears, a caller "
+                    "(the decode miss path or the prefill admission path in "
+                    "_dispatch_expert_misses) stopped pinning before dispatch.",
                     slab_idx, key)
 
     def pin(self, layer_idx: int, expert_idx: int) -> None:

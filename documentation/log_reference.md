@@ -6,6 +6,40 @@ Some paragraphs describe how behaviour changed on a given date.
 
 ---
 
+### MoE prefill lines
+
+**`[Vaayu-MoE] Prefill stager reserve: R x S MB slabs (G GB) withheld from the
+expert RAM cache so the stager stays on pinned slabs (depth d, E experts/layer,
+B resident/layer at full budget)`** prints once at load, on fused-EXL3 models
+whose prompt reads stage experts ahead of the layers. `R` slabs of `S` MB each
+(`G` GB in all) are taken out of the expert RAM cache's budget so the stager
+always has pinned buffers to read into; `d` is the stager's look-ahead depth in
+layers, `E` the experts per layer, and `B` how many experts per layer the cache
+would hold at its full budget. It is absent when no reserve is needed.
+
+**`[Vaayu-MoE] prefill stager: skipped_cached=a staged=b pageable=c adopted=d
+resident/layer min=x max=y`** prints once per prompt read on which the stager ran
+(and not at all otherwise). `skipped_cached`: experts the stager did not read
+because the RAM cache already held them. `staged`: experts it read from disk
+into pinned slabs. `pageable`: experts it had to read into ordinary (pageable)
+memory because no pinned slab was free. `adopted`: staged experts the RAM cache
+kept, instead of discarding, once the layer had used them. `min`/`max`: the fewest
+and most experts of any one layer that the RAM cache already held when the stager
+reached that layer.
+`pageable` above 0 is correct but slower: a layer far below the even share of
+the cache can need more slabs than the reserve provides.
+
+**`[Vaayu-MoE] prefill RAM admission: admitted=n declined=m cache=U/BGB`**
+prints once per prompt read on a model with a RAM expert cache, next to that
+forward's `[VAAYU-IO] token summary`. `admitted`: experts the cache kept during
+this forward. `declined`: offers the cache refused under its lock, counting both
+a reservation for an expert about to be read that found no room and a staged
+expert offered to the cache that it did not take. Visits that saw a full cache and skipped the attempt without asking
+are not counted. `cache=U/B`: GB held and the GB budget after the forward. On a
+model whose experts far exceed RAM, once the cache is full nothing is offered,
+so the line reads `admitted=0 declined=0`. Nothing is ever evicted to admit an
+expert during a prompt read, and no prompt text appears in either line.
+
 **`requests.jsonl`** is the per-request companion to `server.log`: one JSON
 object, appended when the request ends — whether it completed, was refused
 before generation, raised, or was abandoned mid-stream by the client. A

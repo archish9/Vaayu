@@ -632,3 +632,22 @@ def test_whole_layer_fallback_still_caches_nothing(tmp_path):
     assert len(cache.cache) == 0
     assert cache.prefill_admits == 0
     routed_t._assert_clean(cache, GENERAL)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_admission_counters_move_only_in_prefill(tmp_path, kind):
+    """The deltas the `[Vaayu-MoE] prefill RAM admission` line prints (admitted =
+    delta of prefill_admits, declined = delta of prefill_declines): positive admits
+    on a prefill forward with room, and zero movement on decode."""
+    run, cache, ref = _room(kind, tmp_path)
+    ref._moe_prefill_pass = True
+    admits0, declines0 = cache.prefill_admits, cache.prefill_declines
+    run()
+    assert cache.prefill_admits - admits0 > 0, "a prefill with room admitted nothing"
+    assert cache.prefill_declines - declines0 == 0
+
+    ref._moe_prefill_pass = False
+    admits1, declines1 = cache.prefill_admits, cache.prefill_declines
+    run()
+    assert (cache.prefill_admits, cache.prefill_declines) == (admits1, declines1), \
+        "decode moved the prefill counters"

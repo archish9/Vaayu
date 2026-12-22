@@ -6995,14 +6995,20 @@ class VaayuBaseModel(GenerationMixin):
         executor = self._fwd_executor
         with torch.inference_mode():
 
-            # Prefill flag: sparse_forward variants read this to skip cache puts
-            # during prompt ingestion (prefill routes ~all experts once; caching
-            # them is one full-model clone memcpy for content decode replaces).
+            # Prefill flag: marks prompt ingestion. Decode-only paths key on it
+            # (decode puts, lookahead). Prefill never evicts from the RAM expert
+            # cache: its disk reads are kept only while the cache has free room
+            # (the dispatch admission path / the fused-EXL3 stager's slab release),
+            # and a full cache is left exactly as it was.
             self._moe_prefill_pass = self.is_moe and compute_prefill_pass(
                 seq_len=int(_seq_total),
                 has_speculator=self.speculator is not None,
                 draft_tokens=getattr(self, "draft_tokens", 0) or 0,
             )
+            # Snapshot for the per-prefill admission line printed next to the token
+            # summary (admitted/declined are deltas across this forward).
+            _adm_admits0 = getattr(self._expert_cache, "prefill_admits", 0)
+            _adm_declines0 = getattr(self._expert_cache, "prefill_declines", 0)
             # First decode pass after prefill: reset cache stats once so decode
             # hit-rate telemetry excludes prefill's ~100%-miss pollution. (The old
             # guard here tested `_token_count == 0 and shape[1] == 1`, which is
@@ -7444,6 +7450,13 @@ class VaayuBaseModel(GenerationMixin):
                                 for _sidx in _layer_slabs.values():
                                     if _sidx is not None:
                                         _arena.release(_sidx)
+                    # One support line per stager prefill: counts only, no prompt text.
+                    _sc = getattr(self, "_stage_counts", None)
+                    if _sc:
+                        print(f"[Vaayu-MoE] prefill stager: skipped_cached={_sc['skipped_cached']} "
+                              f"staged={_sc['staged']} pageable={_sc['pageable']} "
+                              f"adopted={_sc['adopted']} "
+                              f"resident/layer min={_sc['resident_min']} max={_sc['resident_max']}")
 
                 # S12/I1: every forward, eligible or not -- lets a finished request's
                 # cache (its GPU KV / linear-attention state) die with the request
@@ -7515,6 +7528,13 @@ class VaayuBaseModel(GenerationMixin):
         _bytes_str = format_byte_fields(
             _read_bytes() - getattr(self, "_token_read_bytes_base", 0))
         print(f"[VAAYU-IO] token summary: total={_total:.1f}s  io_wait={_io_wait_s:.1f}s  expert_disk={_expert_disk_s:.1f}s  gpu_load={_gpu_load_s:.1f}s  compute={_compute_only_s:.1f}s  other={_other_s:.1f}s  cache={_cache_stats}  expert_cache={_expert_cache_stats}  this_token={_expert_cache_delta}  vram={_vram_stats}{_la_str}{_rss_str}{_bytes_str}")
+        if (self._moe_prefill_pass and self._expert_cache is not None
+                and self._expert_cache.arena is not None):
+            _ec = self._expert_cache
+            print(f"[Vaayu-MoE] prefill RAM admission: "
+                  f"admitted={_ec.prefill_admits - _adm_admits0} "
+                  f"declined={_ec.prefill_declines - _adm_declines0} "
+                  f"cache={_ec.current_usage / 1e9:.2f}/{_ec.budget_bytes / 1e9:.2f}GB")
         if self._moe_profile is not None:
             _mp = self._moe_profile
             print(f"[VAAYU-MOE] layer_totals: mask_sync={_mp['mask_sync']:.3f}s  disk_load={_mp['disk_load']:.3f}s  h2d={_mp['h2d']:.3f}s  construct={_mp['construct']:.3f}s  gemm={_mp['gemm']:.3f}s  route={_mp['route']:.3f}s  attach={_mp['attach']:.3f}s  detach={_mp['detach']:.3f}s  scatter={_mp['scatter']:.3f}s")
