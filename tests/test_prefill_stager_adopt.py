@@ -317,6 +317,26 @@ def test_release_adopts_with_room_and_releases_without(tmp_path, budget_slabs, m
     assert t.cache._reserved_total == 0
 
 
+def test_release_skips_a_pageable_staged_read(tmp_path):
+    """A pageable staged read has no slab (`_sidx is None`): the release loop must skip
+    it, never try_adopt it -- that would charge slab_bytes for an entry whose
+    `_slab_of` is None and drift usage when it is later evicted."""
+    t = _fused_exl3(tmp_path, budget_slabs=N_EXPERTS + SPARE, max_per_layer=0)
+    views, slabs = _arm_by_hand(t)
+    pageable = 3
+    t.arena.release(slabs[pageable])
+    slabs[pageable] = None
+    t.ref._prefill_staged_slabs = {0: dict(slabs)}
+    assert (0, pageable) not in t.cache._slab_of and pageable in t.ref._prefill_staged[0]
+
+    t.run()                                  # a single call is the layer's last
+
+    assert (0, pageable) not in _cache_keys(t.cache), "a slab-less read was adopted"
+    assert None not in t.cache._slab_of.values()
+    assert t.cache.current_usage == (N_EXPERTS - 1) * t.arena.slab_bytes
+    assert t.ref._stage_counts["adopted"] == N_EXPERTS - 1
+
+
 def test_forward_raise_on_last_call_never_adopts(tmp_path, monkeypatch):
     """Review Focus 4, the raise side: a forward that raises inside its last call skips
     the release site, adopts nothing, and leaves every slab registered in

@@ -304,18 +304,37 @@ def test_without_a_tier_a_visit_is_what_it_was(tmp_path, name):
     assert ram.hits > hits
 
 
+def _spy_staging(monkeypatch) -> list:
+    """Record every call of the routed prefill's staging read (the staging-slab borrow)."""
+    calls: list = []
+    real = mp._stage_prefill_expert
+
+    def spy(*a, **k):
+        calls.append(a[3] if len(a) > 3 else None)
+        return real(*a, **k)
+    monkeypatch.setattr(mp, "_stage_prefill_expert", spy)
+    return calls
+
+
 @pytest.mark.parametrize("name", BOTH)
 @pytest.mark.parametrize("prefill", [False, True])
-def test_a_load_failure_with_tier_hits_held_leaks_nothing(tmp_path, name, prefill, monkeypatch):
+@pytest.mark.parametrize("room", [True, False], ids=["room", "full_cache"])
+def test_a_load_failure_with_tier_hits_held_leaks_nothing(tmp_path, name, prefill, room,
+                                                          monkeypatch):
     """Spec: an exception mid-visit leaves no leaked pin and no leaked staging slab --
-    on the arena path, with entries held from the tier, in decode and in prefill."""
+    on the arena path, with entries held from the tier, in decode and in prefill.
+    A prefill with room in the RAM cache ADOPTS its reads (dispatch admission); a
+    prefill on a full cache (budget 0) is the case that still borrows a staging slab,
+    so `full_cache` is the one that exercises staging-with-tier, and asserts it ran."""
+    staged_calls = _spy_staging(monkeypatch)
     g = GEOMETRIES[name]
     model, idx, _ = build(tmp_path, g["n_layers"], top_k=g["top_k"],
                           num_experts=g["num_experts"], width=g["width"])
     general, staging = 2 * g["num_experts"], 2
     arena = SlabArena(n_slabs=general + staging, slab_bytes=compute_slab_bytes(idx), pin=False)
     assert arena.reserve_staging(staging) == staging
-    ram = ExpertRAMCache(budget_bytes=general * compute_slab_bytes(idx), arena=arena)
+    ram = ExpertRAMCache(budget_bytes=(general if room else 0) * compute_slab_bytes(idx),
+                         arena=arena)
     ref = Ref(model, routed_ok(idx))
     blocks, _ = patch(tmp_path, model, idx, ref, cache=ram)
     tier = ref._expert_vram_cache = ExpertVRAMCache(64 * _expert_bytes(g))
@@ -326,6 +345,7 @@ def test_a_load_failure_with_tier_hits_held_leaks_nothing(tmp_path, name, prefil
     assert len(set(_routed(blocks[0], g, many)) - resident) >= 2, "needs two loads to fail one"
     whole = _whole(ref, blocks[0], many)
     ref._moe_prefill_pass = prefill
+    staged_calls.clear()
     real_load = smp.load_expert_into_slab
     lock, calls = threading.Lock(), [0]
 
@@ -343,6 +363,10 @@ def test_a_load_failure_with_tier_hits_held_leaks_nothing(tmp_path, name, prefil
         # A raising visit does not wait for its other loads; let them land first.
         ref._moe_fallback_executor.shutdown(wait=True)
     del ref._moe_fallback_executor                     # the next visit builds a new pool
+    if prefill and not room:
+        assert staged_calls, "premise: the failing prefill visit never staged an expert"
+    elif prefill:
+        assert not staged_calls, "premise: a prefill with room should adopt, not stage"
     assert ram._pinned == {}, f"leaked pins {ram._pinned}"
     assert ram._orphan_slabs == {}
     assert arena.staging_free == arena.staging_slabs, "a staging slab leaked"
@@ -356,17 +380,23 @@ def test_a_load_failure_with_tier_hits_held_leaks_nothing(tmp_path, name, prefil
 
 @pytest.mark.parametrize("name", BOTH)
 @pytest.mark.parametrize("prefill", [False, True])
-def test_tier_hits_through_the_arena_leak_no_pin_and_no_slab(tmp_path, name, prefill):
+@pytest.mark.parametrize("room", [True, False], ids=["room", "full_cache"])
+def test_tier_hits_through_the_arena_leak_no_pin_and_no_slab(tmp_path, name, prefill, room,
+                                                             monkeypatch):
     """The path a real load runs: RAM-tier entries are views into pinned slabs, a decode
-    lookup pins its key, and a prefill miss borrows a staging slab. A tier hit uploads
-    nothing, so nothing arms a read event for it -- its pin must still be released."""
+    lookup pins its key, and a prefill miss on a FULL RAM cache (`full_cache`, budget 0)
+    borrows a staging slab -- with room (`room`) a prefill miss is adopted into the cache
+    instead and stages nothing. A tier hit uploads nothing, so nothing arms a read event
+    for it -- its pin must still be released."""
+    staged_calls = _spy_staging(monkeypatch)
     g = GEOMETRIES[name]
     model, idx, _ = build(tmp_path, g["n_layers"], top_k=g["top_k"],
                           num_experts=g["num_experts"], width=g["width"])
     general, staging = 2 * g["num_experts"], 2
     arena = SlabArena(n_slabs=general + staging, slab_bytes=compute_slab_bytes(idx), pin=False)
     assert arena.reserve_staging(staging) == staging
-    ram = ExpertRAMCache(budget_bytes=general * compute_slab_bytes(idx), arena=arena)
+    ram = ExpertRAMCache(budget_bytes=(general if room else 0) * compute_slab_bytes(idx),
+                         arena=arena)
     ref = Ref(model, routed_ok(idx))
     blocks, _ = patch(tmp_path, model, idx, ref, cache=ram)
     ref._expert_vram_cache = ExpertVRAMCache(64 * _expert_bytes(g))
@@ -377,7 +407,12 @@ def test_tier_hits_through_the_arena_leak_no_pin_and_no_slab(tmp_path, name, pre
     ref._moe_prefill_pass = prefill
     tier = ref._expert_vram_cache
     served = tier.hits + tier.prefill_hits
+    staged_calls.clear()
     assert torch.equal(_run(blocks[0], hidden), whole)
+    if prefill and not room:
+        assert staged_calls, "premise: the prefill visit never borrowed a staging slab"
+    elif prefill:
+        assert not staged_calls, "premise: a prefill with room should adopt, not stage"
     assert tier.hits + tier.prefill_hits > served, "the visit took nothing from the tier"
     assert ram._pinned == {}, f"leaked pins {ram._pinned}"
     assert ram._orphan_slabs == {}

@@ -79,6 +79,24 @@ def test_admission_never_evicts(geo, per_layer):
 
 
 @pytest.mark.parametrize("geo", GEOS, ids=GEO_IDS)
+def test_try_adopt_declines_on_per_layer_cap_alone(geo):
+    """The per-layer cap binds while the byte budget still has room: the decline is
+    the cap's, not the budget's (test_admission_never_evicts binds both at once)."""
+    c = _cache(geo, 2, budget_slabs=N_SLABS)
+    _fill_put_slab(c, [(0, 0), (0, 1)])
+    slab = geo["slab_bytes"]
+    assert c.current_usage + slab <= c.budget_bytes, "premise: the byte budget has room"
+    before = (dict(c._slab_of), c.current_usage, c.evictions, _order(c))
+    declines = c.prefill_declines
+    idx = c.arena.acquire()
+    assert c.try_adopt(0, 2, _views("x"), idx) is False   # layer 0 is at its cap
+    assert c.prefill_declines == declines + 1
+    assert (dict(c._slab_of), c.current_usage, c.evictions, _order(c)) == before
+    assert c.try_adopt(1, 0, _views("y"), idx) is True    # another layer still has room
+    assert c._slab_of[(1, 0)] == idx
+
+
+@pytest.mark.parametrize("geo", GEOS, ids=GEO_IDS)
 def test_budget_counts_outstanding_reservations(geo):
     c = _cache(geo, 0, budget_slabs=2)
     assert c.reserve_room(0, 0) is True
