@@ -1350,12 +1350,36 @@ def compute_stage_gate(seq_len: int, geometry: dict) -> bool:
 
 def compute_stage_depth(expert_budget_bytes: int, geometry: dict) -> int:
     """How many full layers of experts may be staged ahead during prefill.
-    Bounded by the expert-cache budget (which prefill leaves empty — Task 5
-    skips prefill puts, so staging borrows that RAM) and hard-capped at 2:
-    depth beyond 2 adds RAM risk without TTFT benefit once disk is saturated."""
+    Bounded by the expert-cache budget and hard-capped at 2: depth beyond 2
+    adds RAM risk without TTFT benefit once disk is saturated. Prefill may now
+    fill the cache's free room, so the stager's slabs come from the load-time
+    reserve (``stager_reserve_slabs``) and the loader pool, not from RAM that
+    prefill leaves empty."""
     layer_bytes = geometry["num_experts"] * geometry["expert_bytes"]
     by_budget = int(expert_budget_bytes // max(1, layer_bytes)) - 1
     return max(1, min(2, by_budget))
+
+
+def stager_reserve_slabs(*, stager_capable: bool, budget_bytes: int,
+                         slab_bytes: int, geometry: dict) -> int:
+    """Arena slabs withheld from the RAM expert cache's budget so the prefill
+    stager keeps finding free pinned slabs (spec 6.5).
+
+    The stager holds depth + 1 layers; each needs one slab per uncached expert,
+    and a full cache spread evenly holds floor(B / N) experts per layer:
+    R = (depth + 1) * max(0, E - B // N), with B = budget in slabs before the
+    reserve. Clamped so the cache never drops below one decode step's routed
+    working set (an LRU smaller than that hits 0%). 0 when the stager cannot
+    run. Model-agnostic: everything comes from `geometry`."""
+    if not stager_capable or slab_bytes <= 0:
+        return 0
+    b = int(budget_bytes) // int(slab_bytes)
+    n = max(1, int(geometry["num_moe_layers"]))
+    e = int(geometry["num_experts"])
+    depth = compute_stage_depth(budget_bytes, geometry)
+    r = (depth + 1) * max(0, e - b // n)
+    ws_slabs = -(-int(geometry["working_set_bytes"]) // int(slab_bytes))
+    return min(r, max(0, b - ws_slabs))
 
 
 def compute_chunk_past_lens(chunk_lens: list, past0: int) -> list:
@@ -3615,10 +3639,29 @@ class VaayuBaseModel(GenerationMixin):
                     print(f"[Vaayu-MoE] WARNING: prefill expert staging DISABLED — "
                           f"asked for {_staging_n} slabs, the arena had none free. "
                           f"Prefill uploads stay pageable and synchronous.")
+                _pre = min(_expert_budget, cache_budget_for_arena(
+                    self._expert_slab_arena.n_slabs,
+                    self._expert_slab_arena.slab_bytes,
+                    get_expert_pool_size() + _staged))
+                _reserve = stager_reserve_slabs(
+                    stager_capable=getattr(self, "_moe_stager_capable", False),
+                    budget_bytes=_pre,
+                    slab_bytes=self._expert_slab_arena.slab_bytes,
+                    geometry=self._moe_geometry)
+                if _reserve > 0:
+                    _g = self._moe_geometry
+                    _sb = self._expert_slab_arena.slab_bytes
+                    print(f"[Vaayu-MoE] Prefill stager reserve: {_reserve} x "
+                          f"{_sb / 1e6:.1f}MB slabs ({_reserve * _sb / 1e9:.2f}GB) "
+                          f"withheld from the expert RAM cache so the stager stays "
+                          f"on pinned slabs (depth {compute_stage_depth(_pre, _g)}, "
+                          f"{_g['num_experts']} experts/layer, "
+                          f"{(_pre // _sb) // max(1, _g['num_moe_layers'])} "
+                          f"resident/layer at full budget)")
                 _arena_bytes = cache_budget_for_arena(
                     self._expert_slab_arena.n_slabs,
                     self._expert_slab_arena.slab_bytes,
-                    get_expert_pool_size() + _staged)
+                    get_expert_pool_size() + _staged + _reserve)
                 if _arena_bytes < _expert_budget:
                     # The trim fires whenever the arena's CACHE share is smaller
                     # than the requested budget — which includes the unclamped
@@ -3637,7 +3680,8 @@ class VaayuBaseModel(GenerationMixin):
                           f"{self._expert_slab_arena.n_slabs}-slab arena has nothing "
                           f"beyond the {get_expert_pool_size()} in-flight staging slabs "
                           f"the loader must keep free and the {_staged} reserved for "
-                          f"prefill staging, so the cache gets 0 bytes. Every "
+                          f"prefill staging and the {_reserve} withheld as the "
+                          f"stager reserve, so the cache gets 0 bytes. Every "
                           f"expert streams from disk on every token; expect very slow "
                           f"decode (a real hardware limit on this box, not a bug).")
             self._expert_cache = ExpertRAMCache(
