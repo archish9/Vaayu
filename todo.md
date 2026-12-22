@@ -36,7 +36,19 @@ source on both sides. `subagents/build.py` and `loop/engine.py` line numbers in 
 | **D7** | verify the raised ceiling on a real Rudra run — **MEASURE ONLY, no engine code** | `2026-11-25-D7-verify-ceiling-design.md`, SUPERSEDED for the protocol by `2026-12-20-D7-window-servable-design.md` | **row CLOSED** — verdict in `[x] RUDRA-CTX-COMPACTION` below, full prior text in `todo-backlog.md`, "ARCHIVE — rows closed 2026-12-20" | **DONE 2026-12-20.** Stop rule discharged (`a7182d7` + Rudra `5c78452`), then RAN: **12 band-length requests across 4 arms on one boot, ZERO refusals**, 32,400 tokens served warm with two capacity-length pool entries resident; Rudra read 32,768 off the advert (`window_from_server: true`) and reached 24,850 tokens on the unitbox seed. The **−22 % wall-clock prediction is UNFALSIFIABLE** on this box and was not tested |
 | **D8** | elastic expert tier on MiniMax — INVESTIGATION, real chance of refutation | `2026-11-25-D8-elastic-tier-minimax-design.md` (+ step C: `2026-12-07-D8-C-ratchet-remeasure-design.md`) | **row CLOSED and removed** — verdict in `todo-backlog.md`, "ARCHIVE — the 15 closed rows removed from `todo.md` 2026-12-10" | none; **DONE 2026-12-07 — REFUTED**: 0 `capped its budget` events over 27 uncapped requests, tier at planned throughout, hit rate 29 %. D2's re-base had already closed the ratchet. Handoff §17 answers the deferred Q8-4 |
 
-**WHERE THE THREAD IS, 2026-12-21 (LATEST, third session of the day): `T6` IS CLOSED CLEAN, so
+**WHERE THE THREAD IS, 2026-12-22 (LATEST): `[ ] MFLASHKV-SSD-KV` WAS MEASURED, NOT BUILT — a best-case
+oracle on the real server (no product code, `config_local.py` untouched). KV-on-SSD is a WIN on dense
+Llama-3.3-70B (8.5 % strict / 15.0 % generous faster at a 32k context) and a NO on both MoE models
+(Qwen3.6-35B: nothing to free, reserve = floor at 4k/32k/128k; MiniMax: ceiling ~1.4 %, KV reads 3.0x
+slower). The win does NOT need the MFlashKV library (plain O_DIRECT reads on the shared NVMe produced it),
+which cannot run on this box anyway. Full numbers in the row below and
+`docs/2026-12-22-MFLASHKV-ORACLE-RESULTS.md`. **UPDATE, same day: the USER picked "max pins plus spill";
+design doc `docs/superpowers/specs/2026-12-22-dense-kv-spill-design.md` written (summary in the row's
+"DESIGN CHOSEN" paragraph). Builder check done; the user decided its three questions (default =
+bigger window at today's pins; drafter turns spill off; coexists with `PREFIX_COMPRESS`). Doc APPROVED;
+build plan written: `docs/superpowers/plans/2026-12-22-dense-kv-spill.md` (11 tasks, checkboxes in the row). NEXT: build it in a FRESH session, starting at T1.**
+
+**WHERE THE THREAD IS, 2026-12-21 (third session of the day): `T6` IS CLOSED CLEAN, so
 `[x] STREAMING-ADVERT` CLOSES ENTIRELY and `[ ] MFLASHKV-SSD-KV` IS UNBLOCKED — it is the next row, and
 the USER's stated condition for starting it ("close T6 completely without any bugs and only then work on
 mflashkv") is MET.** T6's verdict: **on dense Llama-3.2-1B the `stream` flag moves ZERO token ids** —
@@ -331,6 +343,82 @@ row's one-line `[x]` verdicts are what stop a later session re-doing a half that
 So: T6 first; if T6 finds an id divergence, that bug is fixed and closed before this row is opened. When
 T6 closes clean and the user asks what is next, **the answer is this row** — they will then state what
 they want done with MFlashKV, so do NOT pre-design it here.
+
+**MEASURED 2026-12-22 — SUPERSEDES the arithmetic below ("THE NUMBER THAT DECIDES IT") and the "it is a
+byte-for-byte wash" argument made in-session, which was WRONG for dense.** Best-case oracle on the REAL
+server (`docs/2026-12-22-mflashkv-oracle/`: `driver.py` boots `python -m vaayu.server` under
+`systemd-run --user --scope -p MemoryMax=28G`; `launcher.py` wraps `VaayuBaseModel.forward`). MFlashKV
+itself cannot run here (ONE NVMe controller, it hosts `/`), so the oracle reads the KV bytes the offload
+would cost with plain 4 MiB `O_DIRECT` reads (2 threads, another model's files, same drive) on every
+decode forward, on top of the pins a minimal reserve buys (`MAX_SEQ_LEN=4096` -> reserve = 3.50 GiB
+floor). Bytes per token = `reserve_arm - 3.50 GiB`. Generous arm = reads overlap the whole forward (+PCIe
+copy = "H"); strict arm = in-process, last n streamed layers gated by a forward pre-hook on their own
+chunk, 4-layer read-ahead, PCIe copy the compute stream waits on (`hook_waits` fired 60/40 per forward).
+Held equal: prefix pool OFF, prompt lookup OFF, greedy, flash_attention_2, bf16 KV; MoE prompts vary per
+request (repeated prompts fake a warm tier). Win bar fixed beforehand: >= 5 % faster than today.
+- **Llama-3.3-70B (dense): WIN.** today (32k plan, 5 layers pinned) **4.217 s/token** (4 requests, 2 boots,
+  drift < 0.5 %). Ceiling with ALL reservation freed and no reads (20 pinned) **2.994 (-29.0 %)**. 16k plan
+  (15 pinned, = the elastic gain for a 16k request) **3.407 (-19.2 %)**. KV-on-SSD at a 32k context
+  (7.48 GiB/token): generous+PCIe **3.584 (-15.0 %)**, strict **3.859 (-8.5 %, stall 0.75 s/token)**. At a
+  16k context (2.48 GiB/token): generous+PCIe 3.142, strict 3.371 (-1.1 % vs the 16k plan). At a 4k
+  context with 60 layers offloaded anyway (0.94 GiB/token, strict) 3.22 = +8 % over keeping that KV in
+  VRAM (2.98): spill only the KV that does not fit beside the maximal pins. Why the "wash"
+  argument failed: +2.66 GB of drive reads per token cost the max-pin arm only 1 % (3.000 -> 3.030) — the
+  dense weight stream leaves drive time idle.
+- **Qwen3.6-35B-A3B (fused-EXL3 MoE): NO, nothing to free.** reserve = **3.50 GiB floor** at 4k, 32k AND
+  128k (KV 0.08 / 0.62 / 2.50 GiB inside it); pinning budget 10.80 GiB and expert tier 9.46 GB identical;
+  warm decode 0.043-0.044 s/token in all three.
+- **MiniMax-M2.7 (module-list MoE): NO.** today 0.380 s/token (tier 3.05 GB); all reservation freed (tier
+  8.49 GB) 0.3745 (**-1.4 %, below the bar** — consistent with the SETTLED tier refutation); KV-on-SSD
+  generous+PCIe (5.06 GiB/token) **1.1465 = 3.0x SLOWER**.
+- **The MFlashKV LIBRARY is not what won:** plain CPU-issued reads from regular files on the shared drive
+  produced the Llama gain, so a native Vaayu SSD-KV tier (existing io_uring path, a regular file) needs no
+  kernel module, no root, no dedicated drive. **UNMEASURED and owed by any build:** TTFT/prefill (KV writes
+  + chunk-major re-reads), staging VRAM + pinned-host ring (ESTIMATED ~0.1 s/token, which would bring strict
+  32k near the bar), per-token append, prompt lookup ON, better-than-strict prefetch.
+- Ledger hygiene: no `[bug]` found. The box's `vaayu.service` was stopped for the run and left stopped.
+
+**DESIGN CHOSEN 2026-12-22 (the USER's pick: "go with max pins plus spill"; NOT built yet).** Doc:
+`docs/superpowers/specs/2026-12-22-dense-kv-spill-design.md` (gitignored — this paragraph is the durable
+copy). Shape: an ELIGIBLE DENSE model loads with maximal pins (the layout the 3.50 GiB floor gives), keeps
+today's `MAX_SEQ_LEN`, and spills KV to an anonymous `O_DIRECT` file on the NVMe ONLY when it stops fitting
+beside those pins — non-pinned layers only, last layer first, progressively as the context grows (S4H
+showed spilling KV that fits costs +8 %); each forward streams spilled layers back strict-style (layer
+order, <= 4 ahead, 2 reader threads = the measured setting). Rejected: the MFlashKV library (cannot run
+here, not what won), elastic+SSD (equal or slower at every context, two mechanisms), RAM spill (displaces
+RAM-cached weights onto the same drive; arithmetic), static spill (+8 %). Startup gate (logged
+`[Vaayu-Spill] ON/OFF: reason`): dense AND requested `max_seq_len` above what the floor holds AND >= 1
+streamed layer AND plain bf16 ring (not windowed/one-length/preallocated/recurrent) AND
+`ENABLE_KV_PERSIST`/`PREFIX_COMPRESS` off AND usable spill dir (not tmpfs, not rotational, O_DIRECT works,
+space). Knob `KV_SPILL="auto"|False` + `KV_SPILL_DIR`. Load rule: the reserve holds the PINNED layers' KV at
+`max_seq_len` + transients + staging (pinned KV never spills — decode graphs), so expect ~19 pinned on
+Llama-70B at 32k, not 20. **New fact measured for the doc (boot `L70-DEFAULT`, 2026-12-22T07:27Z): the
+shipped default `MAX_SEQ_LEN=None` already loads Llama-70B at `max_seq_len=8192`, reserve 3.50 GiB (KV
+2.50), 20+3 pinned, 34 RAM-cached = the P placement** — so a default-config user already has max-pin speed
+at an 8k window. **USER DECISIONS after the builder check (2026-12-22):** (Q1) with spill ON, `None`
+re-derives the LARGEST context at which today's default pin count (20) still fits beside staging
+(ESTIMATE ~29.8k on Llama-70B, capped at `s_max` 32,768) — same short-context speed, bigger window, the
+advertised `safe_prefix_chain.tokens` grows; (Q2) spill is OFF when a weighted `DRAFTER_MODEL_PATH` is set
+(stacking with the 5.57x drafter is a later item); (Q3) spill COEXISTS with `PREFIX_COMPRESS` (the user's
+own config sets 9): compress only resident layers, spilled layers stay in the file. Acceptance (server
+defaults + `MAX_SEQ_LEN=32768`, ABBA, spill OFF vs ON): decode >= 5 % faster at ~1k, not slower at
+16k/32k, cold TTFT and warm HIT turn <= 5 % slower, bitwise ids/logits under forced spill; PLUS a
+default-config arm (same pins, decode not slower, larger window served) and a `PREFIX_COMPRESS=9` HIT arm;
+spill GiB written reported. STOP and do not ship on any miss. Doc APPROVED by the user 2026-12-22.
+
+**BUILD PLAN (written 2026-12-22, `docs/superpowers/plans/2026-12-22-dense-kv-spill.md`; the build runs in a
+fresh session, branch `kv-spill`, subagent-driven; on-device steps need `vaayu.service` stopped by the user):**
+- [ ] T1 capped KV term in `vram_plan.py` (`VramShape.kv_vram_cap_bytes` / `spill_staging_bytes`, `_kv_bytes_at_capacity`) + compressed-restore pricing
+- [ ] T2 `vaayu/kv_spill/plan.py` — `SpillPlan`, `derive_default_context` (Q1 floor-bound window), `pin_fits`, `finalize_spill`
+- [ ] T3 `vaayu/kv_spill/gate.py` — `decide_kv_spill` (10 ordered refusals incl. MoE / drafter / KV_PERSIST) + `probe_spill_dir` (no tmpfs, no rotational, O_DIRECT round-trip, space)
+- [ ] T4 `vaayu/kv_spill/io.py` — anonymous O_DIRECT `SpillFile` (head-major regions) + `SpillIO` (2 readers, 4-ahead pinned ring, 2 VRAM landing buffers, async writes); SIGKILL leaves no bytes
+- [ ] T5 `vaayu/kv_spill/cache.py` — `SpillKVCache` (progressive last-first spill, chunk-step growth, crop across the written watermark, copy_prefix / park / detach); bitwise vs the plain ring
+- [ ] T6 engine load wiring (gate → plan → spill-aware pin loop → finalize → RAM budget minus host ring → `[Vaayu-Spill]` line; batched_generate refuses)
+- [ ] T7 runtime wiring (`_create_kv_cache`, forward begin/end hooks) + on-device forced-spill BITWISE on Llama-1B
+- [ ] T8 prefix pool / `PREFIX_COMPRESS` coexistence / disk-budget admission / abort + borrow
+- [ ] T9 server knobs `KV_SPILL="auto"` / `KV_SPILL_DIR` + docs + `requests.jsonl` `kv_spill` block (MAX_BATCH_SIZE>1 forces OFF)
+- [ ] T10 gates: full suite, dense gate x2, fused-EXL3, MoE plan lines identical to `main`, prefix-HIT bitwise, 70B forced-spill bitwise
+- [ ] T11 acceptance A/B on Llama-70B (32k config + default config + PREFIX_COMPRESS=9 arms) vs spec §7.4 bars; ship or STOP
 
 **THE INVESTIGATION IS ALREADY WRITTEN — read it FIRST and do not redo it:** `MFlashKV.md` at the repo
 root (273 lines, decision as of 2026-12-10, grandfathered under CLAUDE.md §7). It carries the transport
