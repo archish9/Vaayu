@@ -2759,10 +2759,52 @@ def _slab_staged(vaayu_ref) -> dict:
     return staged
 
 
+def _admit_prefill_expert(expert_cache, layer_idx: int, eidx: int, shard_file: str,
+                          metas) -> "dict | None":
+    """Read ONE prefill miss into a FREE arena slab and let the RAM cache adopt it
+    (spec 2026-12-22 §6.3). Returns the slab-backed views, which the cache now holds,
+    or None: no room, or no free slab -- the caller then takes today's
+    _stage_prefill_expert path, unchanged.
+
+    Never evicts. reserve_room counts outstanding reservations against the budget
+    and the per-layer cap, and arena.acquire() takes the FREE list only, so a
+    prefill can only fill room that is already empty. Before this, prefill cached
+    nothing and the next request's prefill read the same experts off NVMe again
+    (Qwen3.6-35B: 24.44 GB per request's first forward, even on a prefix HIT).
+
+    Only called for a key `_dispatch_expert_misses` pinned before submitting this
+    load, so the impossible duplicate (adopt_reserved False) can hang the slab on
+    that pin through orphan_slab, exactly as the decode path's declined put_slab does.
+    """
+    from .persist.safetensor_model_persister import load_expert_into_slab
+    if not expert_cache.reserve_room(layer_idx, eidx):
+        return None
+    arena = expert_cache.arena
+    slab_idx = arena.acquire()
+    if slab_idx is None:
+        expert_cache.cancel_reservation(layer_idx)
+        return None
+    try:
+        views = load_expert_into_slab(
+            shard_file, metas, arena.tensor(slab_idx),
+            # The decode miss path's exact read: O_DIRECT only from pinned memory,
+            # and no per-tensor repack (no production caller wants it).
+            allow_direct=arena.pin, tensor_align=False)
+    except Exception:
+        expert_cache.cancel_reservation(layer_idx)
+        arena.release(slab_idx)
+        raise
+    if not expert_cache.adopt_reserved(layer_idx, eidx, views, slab_idx):
+        expert_cache.orphan_slab(layer_idx, eidx, slab_idx)
+    return views
+
+
 def _stage_prefill_expert(expert_cache, vaayu_ref, layer_idx, eidx, shard_file, metas):
     """Read ONE prefill expert into a reserved staging slab, or return None.
 
-    Prefill does not cache, so before S1-L1 it read through load_expert_sparse, which
+    The path for a prefill miss the RAM cache has no room for (_admit_prefill_expert
+    declined, or the layer visit found the cache full): such a read is not cached.
+    Before S1-L1 it read through load_expert_sparse, which
     clones out of its pinned pool buffer into PAGEABLE RAM — and a pageable copy
     cannot honour non_blocking, so every expert's upload drained the stream (measured:
     202.8 us host vs 202.9 us device, i.e. fully serialising, against 113.6/159.8 from
@@ -2946,9 +2988,9 @@ def _dispatch_expert_misses(
     # is skipped there. pinned_keys tracks exactly which keys THIS call
     # pinned, so the caller's finally unpins each exactly once even if
     # compute raises partway through.
-    _do_pin = expert_cache.arena is not None and not getattr(
-        vaayu_ref, "_moe_prefill_pass", False)
-    if not _do_pin and expert_cache.arena is not None:
+    _prefill = getattr(vaayu_ref, "_moe_prefill_pass", False)
+    _do_pin = expert_cache.arena is not None and not _prefill
+    if _prefill and expert_cache.arena is not None:
         # Prefill. This layer is open for staging again, and any slab still
         # registered for ANOTHER layer is a leftover nothing else will return.
         vaayu_ref._prefill_staging_closed = None
@@ -2977,10 +3019,21 @@ def _dispatch_expert_misses(
         else:
             misses.append(eidx)
 
+    # Prefill admission (spec 2026-12-22 §6.3): with room in the cache, a prefill
+    # miss is read into a free slab and adopted (_admit_prefill_expert). One
+    # lock-free check per visit: nothing evicts during a prefill, so room only
+    # shrinks and a visit that finds the cache full stays on today's staging path
+    # for every miss -- no pins, no reservations. In decode `_prefill` is False,
+    # so has_room is never called and nothing below changes.
+    _admit = (expert_cache.arena is not None and _prefill
+              and expert_cache.has_room(layer_idx))
+
     # Pin misses BEFORE dispatching their loads: the key isn't cached yet, so
     # it can't be evicted until put_slab() inserts it — at which point the pin
-    # is already set and the evictor will skip it.
-    if _do_pin:
+    # is already set and the evictor will skip it. A prefill miss that may be
+    # adopted is pinned the same way: that pin is what lets an (impossible)
+    # duplicate adopt hand its slab to orphan_slab, released at the final unpin.
+    if _do_pin or _admit:
         for _e in misses:
             expert_cache.pin(layer_idx, _e)
             pinned_keys.add((layer_idx, _e))
@@ -2993,11 +3046,17 @@ def _dispatch_expert_misses(
                 _log.warning(
                     f"[Vaayu-MoE] warn: no offset for {layer_name} expert {eidx}")
                 return eidx, None
-            # Prefill: transient load, never cached (routes ~all experts
-            # once; caching would clone content decode replaces) -- but read into a
+            # Prefill: kept in the RAM cache when it has free room -- read straight
+            # into a free slab and adopted, zero copy, never evicting (spec
+            # 2026-12-22 §6.3). Otherwise a transient load, as before: read into a
             # reserved PINNED staging slab when one is armed, so the forward's
             # upload is async instead of a stream-draining pageable copy (S1-L1).
             if getattr(vaayu_ref, "_moe_prefill_pass", False):
+                if _admit:
+                    adopted = _admit_prefill_expert(
+                        expert_cache, layer_idx, eidx, shard_file, metas)
+                    if adopted is not None:
+                        return eidx, adopted
                 staged = _stage_prefill_expert(
                     expert_cache, vaayu_ref, layer_idx, eidx, shard_file, metas)
                 if staged is not None:

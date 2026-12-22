@@ -10,10 +10,15 @@ tensor OUT into pageable RAM (safetensor_model_persister.py:907) so the buffer c
 back to the pool. Priced at 67-89 us of host stall per expert load = 6.6-8.8 % of a
 prefill.
 
-The fix keeps prefill TRANSIENT (no RAM-cache insert, no pins — that is what
-test_fused_nonexl3_slab_arena.py's prefill test guards) but reads each expert into a
-staging slab RESERVED in the existing arena, so the upload is a real async copy out of
-page-locked memory, and returns the slab once the copies are issued.
+The fix keeps a staged read TRANSIENT (never inserted into the RAM cache) but reads
+each expert into a staging slab RESERVED in the existing arena, so the upload is a real
+async copy out of page-locked memory, and returns the slab once the copies are issued.
+
+Since spec 2026-12-22 a prefill miss is first offered to the RAM cache: with free room
+it is read into a free general slab and adopted (moe_patch._admit_prefill_expert, tested
+in test_prefill_admission_dispatch.py). Staging is the path for every read the cache has
+no room for, so `_build` defaults to a FULL cache (budget 0) — the condition under which
+these tests exercise staging at all.
 
 These tests use CPU arenas (pin=False) so they run anywhere; pinned-ness is a
 load-time decision covered by test_slab_arena_gate.py.
@@ -141,7 +146,11 @@ def _checkpoint(tmp_path):
     return idx
 
 
-def _build(tmp_path, idx, *, arena, staging=None, prefill=True, vram_budget=None):
+def _build(tmp_path, idx, *, arena, staging=None, prefill=True, vram_budget=None,
+           budget_slabs=0):
+    """budget_slabs sizes the RAM cache in slabs. 0 (the default) is a full cache: no
+    prefill read can be adopted, so every miss takes the staging path these tests are
+    about. A budget with room lets prefill adopt into the general slabs."""
     torch.manual_seed(0)
     model = MockFusedModel(num_layers=1, hidden=HIDDEN)
     vaayu_ref = MockVaayuRef()
@@ -154,7 +163,7 @@ def _build(tmp_path, idx, *, arena, staging=None, prefill=True, vram_budget=None
         n = NUM_EXPERTS + 2
         a = SlabArena(n_slabs=n, slab_bytes=slab_bytes, pin=False)
         a.reserve_staging(NUM_EXPERTS if staging is None else staging)
-        ram = ExpertRAMCache(budget_bytes=n * slab_bytes, arena=a)
+        ram = ExpertRAMCache(budget_bytes=budget_slabs * slab_bytes, arena=a)
     else:
         ram = ExpertRAMCache(budget_bytes=BIG_BUDGET)
     patch_moe_blocks(model=model, expert_cache=ram, offset_index=idx,
@@ -192,14 +201,31 @@ def test_prefill_uploads_come_from_a_staging_slab_not_a_pageable_clone(tmp_path,
     assert all(slabbed), f"{slabbed.count(False)} of {len(slabbed)} uploads were pageable"
 
 
-def test_prefill_stays_transient_with_staging(tmp_path):
-    """Staging must not turn prefill into a cache filler: prefill routes ~every
-    expert once, and caching would clone content decode replaces."""
+@pytest.mark.parametrize("room", [False, True], ids=["full_cache", "free_room"])
+def test_prefill_adopts_only_into_free_room_and_staged_reads_stay_transient(
+        tmp_path, monkeypatch, room):
+    """A staged read is never cached; with a full cache that is every prefill read,
+    and nothing is pinned. With free room, misses are adopted into free general slabs
+    (never evicting, zero copy) up to the slabs that are free, and the rest stage."""
     idx = _checkpoint(tmp_path)
-    model, _ref, ram = _build(tmp_path, idx, arena=True)
+    general = 2                       # n = NUM_EXPERTS + 2 slabs, NUM_EXPERTS staging
+    model, ref, ram = _build(tmp_path, idx, arena=True,
+                             budget_slabs=(NUM_EXPERTS + 2) if room else 0)
+    slabbed = _raw_sources(monkeypatch, ram)
     model.layers[0].mlp.forward(_x())
-    assert len(ram.cache) == 0
+    routed = ref._expert_history[0]
+    assert all(slabbed) and len(slabbed) == len(routed)
+    if room:
+        assert len(routed) > general, "premise: more misses than free general slabs"
+        assert len(ram.cache) == ram.prefill_admits == general
+        assert set(ram._slab_of.values()).isdisjoint(ram.arena._staging), \
+            "a staging slab was adopted into the cache"
+    else:
+        assert len(ram.cache) == 0
+        assert ram.prefill_admits == 0
     assert ram._pinned == {}
+    assert ram._reserved_total == 0
+    assert ram.arena.staging_free == ram.arena.staging_slabs
 
 
 def test_every_staging_slab_is_returned_after_the_forward(tmp_path):
@@ -275,7 +301,9 @@ def test_module_list_prefill_also_uploads_from_a_staging_slab(tmp_path, monkeypa
     slab_bytes = compute_slab_bytes(idx)
     a = SlabArena(n_slabs=8, slab_bytes=slab_bytes, pin=False)
     a.reserve_staging(2)
-    ram = ExpertRAMCache(budget_bytes=8 * slab_bytes, arena=a)
+    # A full cache (budget 0): with room, prefill would adopt its misses into the six
+    # free general slabs instead of staging them (spec 2026-12-22, see the header).
+    ram = ExpertRAMCache(budget_bytes=0, arena=a)
     vaayu_ref = MockVaayuRef()
     vaayu_ref._moe_prefill_pass = True
     patch_moe_blocks(model=model, expert_cache=ram, offset_index=idx,

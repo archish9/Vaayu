@@ -112,7 +112,12 @@ def test_a_declined_insert_returns_its_slab_when_the_visit_unpins(tmp_path):
     assert torch.equal(routed, _whole(ref, blocks[0], hidden))
 
 
-def test_prefill_through_the_arena_stages_every_expert_and_caches_nothing(tmp_path, monkeypatch):
+@pytest.mark.parametrize("room", [False, True], ids=["full_cache", "free_room"])
+def test_prefill_through_the_arena_adopts_into_free_room_and_stages_the_rest(
+        tmp_path, monkeypatch, room):
+    # Spec 2026-12-22: a prefill miss is adopted into a free general slab while the
+    # budget has room (never evicting); every other miss stages, and a staged read is
+    # never cached. Budget 0 is a full cache: every expert stages, as before.
     staged: list = []
     real_settle = mp._settle_miss_upload
 
@@ -123,24 +128,30 @@ def test_prefill_through_the_arena_stages_every_expert_and_caches_nothing(tmp_pa
     # BEFORE patch: the routed wrapper binds the helper when it is installed.
     monkeypatch.setattr(mp, "_settle_miss_upload", spy)
     general = 3
-    blocks, ref, cache = _setup(tmp_path, general=general, budget_slabs=general, staging=2)
+    blocks, ref, cache = _setup(tmp_path, general=general,
+                                budget_slabs=general if room else 0, staging=2)
     ref._moe_prefill_pass = True
     hidden = _hidden(3, 6)
     want = _routed_set(blocks[0], hidden)
     assert len(want) > cache.arena.staging_slabs, "more experts than staging slabs"
     routed = _run(blocks[0], hidden)
     assert ref._expert_history[0] == want
-    assert len(staged) == len(want) and all(staged), f"uploads not from staging: {staged}"
+    adopted = min(len(want), general) if room else 0
+    assert len(staged) == len(want), f"uploads: {staged}"
+    assert staged.count(True) == len(want) - adopted, f"uploads: {staged}"
     assert getattr(ref, "_prefill_staged", {}) == {}
-    assert len(cache.cache) == 0, "prefill must not fill the cache"
+    assert len(cache.cache) == cache.prefill_admits == adopted
     _assert_clean(cache, general)
     assert torch.equal(routed, _whole(ref, blocks[0], hidden))
 
 
-@pytest.mark.parametrize("prefill", [False, True], ids=["decode", "prefill"])
-def test_a_load_failure_mid_visit_leaks_no_pin_and_no_slab(tmp_path, monkeypatch, prefill):
+@pytest.mark.parametrize("prefill,room", [(False, True), (True, True), (True, False)],
+                         ids=["decode", "prefill_free_room", "prefill_full_cache"])
+def test_a_load_failure_mid_visit_leaks_no_pin_and_no_slab(tmp_path, monkeypatch,
+                                                           prefill, room):
     general = 4
-    blocks, ref, cache = _setup(tmp_path, general=general, budget_slabs=general)
+    blocks, ref, cache = _setup(tmp_path, general=general,
+                                budget_slabs=general if room else 0)
     ref._moe_prefill_pass = prefill
     hidden = _hidden(4, 3)
     assert len(_routed_set(blocks[0], hidden)) >= 2
@@ -165,4 +176,8 @@ def test_a_load_failure_mid_visit_leaks_no_pin_and_no_slab(tmp_path, monkeypatch
     assert getattr(ref, "_prefill_staged", {}) == {}
     _assert_clean(cache, general)
     if prefill:
-        assert len(cache.cache) == 0
+        # Only the first read succeeds. With free room that one was adopted (spec
+        # 2026-12-22) and every failed read gave its slab and reservation back; a
+        # full cache stages it and caches nothing, as before.
+        assert len(cache.cache) == cache.prefill_admits == (1 if room else 0)
+        assert cache._reserved_total == 0

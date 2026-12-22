@@ -37,10 +37,12 @@ def _checkpoint(tmp_path):
     return idx
 
 
-def _build(tmp_path, idx, *, arena, vram_budget=BIG_BUDGET, prefill=False):
+def _build(tmp_path, idx, *, arena, vram_budget=BIG_BUDGET, prefill=False,
+           budget_slabs=None):
     """A one-layer fused MoE on the checkpoint in tmp_path. Seeded so two builds
     route identically. arena=True backs the RAM cache with a CPU SlabArena sized
-    so every expert gets its own slab (eviction never interferes)."""
+    so every expert gets its own slab (eviction never interferes). budget_slabs
+    overrides the RAM budget in slabs (default: every slab of the arena)."""
     torch.manual_seed(0)
     model = MockFusedModel(num_layers=1, hidden=HIDDEN)
     vaayu_ref = MockVaayuRef()
@@ -51,7 +53,8 @@ def _build(tmp_path, idx, *, arena, vram_budget=BIG_BUDGET, prefill=False):
     if arena:
         slab_bytes = compute_slab_bytes(idx)
         n = NUM_EXPERTS + 2
-        ram = ExpertRAMCache(budget_bytes=n * slab_bytes,
+        ram = ExpertRAMCache(budget_bytes=(n if budget_slabs is None else budget_slabs)
+                             * slab_bytes,
                              arena=SlabArena(n_slabs=n, slab_bytes=slab_bytes, pin=False))
     else:
         ram = ExpertRAMCache(budget_bytes=BIG_BUDGET)
@@ -162,11 +165,24 @@ def test_gpu_resident_experts_are_passed_to_the_helper(tmp_path, monkeypatch):
     assert seen and resident and seen[0] == resident
 
 
-def test_prefill_reads_are_transient_even_with_an_arena(tmp_path):
-    """Prefill routes ~every expert once; the helper loads those transiently
-    (no RAM insert, no pins), exactly as the inline loader did."""
+@pytest.mark.parametrize("room", [False, True], ids=["full_cache", "free_room"])
+def test_prefill_reads_are_adopted_into_free_room_and_transient_when_full(tmp_path, room):
+    """Spec 2026-12-22: with free room, the helper reads each prefill miss into a free
+    slab and the cache adopts it (zero copy, never evicting). A full cache (budget 0)
+    gets today's transient load: no RAM insert -- this arena reserves no staging slab,
+    so that is the legacy clone. No pins are left behind either way."""
     idx = _checkpoint(tmp_path)
-    model, _ref, ram = _build(tmp_path, idx, arena=True, prefill=True)
+    model, ref, ram = _build(tmp_path, idx, arena=True, prefill=True,
+                             budget_slabs=None if room else 0)
     model.layers[0].mlp.forward(_x())
-    assert len(ram.cache) == 0
+    routed = ref._expert_history[0]
+    if room:
+        assert len(ram.cache) == ram.prefill_admits == len(routed)
+        for key, tensors in ram.cache.items():
+            t = next(iter(tensors.values()))
+            assert ram.arena.slab_index_of(t) == ram._slab_of[key], f"{key} was copied"
+    else:
+        assert len(ram.cache) == 0
+        assert ram.prefill_admits == 0
     assert ram._pinned == {}
+    assert ram._reserved_total == 0

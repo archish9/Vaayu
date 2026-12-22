@@ -51,12 +51,14 @@ def _checkpoint(tmp_path):
     return model, idx
 
 
-def _build(tmp_path, idx, model, *, arena, prefill=False, dtype=torch.float32):
+def _build(tmp_path, idx, model, *, arena, prefill=False, dtype=torch.float32,
+           budget_slabs=None):
     """Patch `model`'s one module-list MoE block against the checkpoint in
     tmp_path. arena=True backs the RAM cache with a CPU SlabArena sized so every
     expert gets its own slab (eviction never interferes). No VRAM cache, so
     every pass injects every routed expert and the decision is observable on
-    each one."""
+    each one. budget_slabs overrides the RAM budget in slabs (default: every slab
+    of the arena); 0 is a full cache, where prefill cannot adopt anything."""
     ref = MockVaayuRef()
     ref._expert_vram_cache = None
     ref._vram_cacheable_layers = None
@@ -64,7 +66,8 @@ def _build(tmp_path, idx, model, *, arena, prefill=False, dtype=torch.float32):
     if arena:
         slab_bytes = compute_slab_bytes(idx)
         n = NUM_EXPERTS + 2
-        ram = ExpertRAMCache(budget_bytes=n * slab_bytes,
+        ram = ExpertRAMCache(budget_bytes=(n if budget_slabs is None else budget_slabs)
+                             * slab_bytes,
                              arena=SlabArena(n_slabs=n, slab_bytes=slab_bytes, pin=False))
     else:
         ram = ExpertRAMCache(budget_bytes=BIG_BUDGET)
@@ -122,16 +125,27 @@ def test_slab_backed_experts_upload_async(tmp_path, monkeypatch):
     assert all(seen), f"{seen.count(False)} of {len(seen)} slab-backed experts copied synchronously"
 
 
-def test_prefill_clones_stay_synchronous(tmp_path, monkeypatch):
-    """Prefill takes the transient load_expert_sparse path — pageable clones."""
+@pytest.mark.parametrize("room", [False, True], ids=["full_cache", "free_room"])
+def test_prefill_clones_stay_synchronous_and_adopted_slabs_upload_async(
+        tmp_path, monkeypatch, room):
+    """A full cache: prefill takes the transient load_expert_sparse path (this arena
+    reserves no staging slab) — pageable clones, synchronous. Free room (spec
+    2026-12-22): every prefill miss is read into a free slab and adopted, so its
+    bytes are page-locked and upload async, like a decode hit."""
     model, idx = _checkpoint(tmp_path)
-    _ref, _ram = _build(tmp_path, idx, model, arena=True, prefill=True)
+    _ref, ram = _build(tmp_path, idx, model, arena=True, prefill=True,
+                       budget_slabs=None if room else 0)
     seen = _spy_inject(monkeypatch)
 
     model.layers[0].block_sparse_moe.forward(_x())
 
     assert seen, "no expert was injected"
-    assert not any(seen), "a pageable prefill clone was uploaded asynchronously"
+    if room:
+        assert ram.prefill_admits == len(seen)
+        assert all(seen), f"{seen.count(False)} adopted experts copied synchronously"
+    else:
+        assert ram.prefill_admits == 0
+        assert not any(seen), "a pageable prefill clone was uploaded asynchronously"
 
 
 def test_no_arena_means_synchronous(tmp_path, monkeypatch):
@@ -196,17 +210,26 @@ def test_every_async_upload_arms_the_arena_read_event(tmp_path, monkeypatch):
     assert len(armed) == len(set(armed)), f"a slab was armed twice: {armed}"
 
 
-def test_a_synchronous_upload_arms_nothing(tmp_path, monkeypatch):
+@pytest.mark.parametrize("room", [False, True], ids=["full_cache", "free_room"])
+def test_prefill_arms_read_events_only_for_slab_backed_uploads(tmp_path, monkeypatch, room):
     """A completed synchronous copy needs no lifetime guard, and arming one
-    would make acquire() sync on an event for a transfer already drained."""
+    would make acquire() sync on an event for a transfer already drained: a full
+    cache's prefill clones arm nothing. Prefill experts adopted into free room
+    (spec 2026-12-22) upload async from their slabs, so each arms exactly its slab."""
     model, idx = _checkpoint(tmp_path)
-    _ref, ram = _build(tmp_path, idx, model, arena=True, prefill=True)
+    _ref, ram = _build(tmp_path, idx, model, arena=True, prefill=True,
+                       budget_slabs=None if room else 0)
     armed = []
     monkeypatch.setattr(ram.arena, "record_read", lambda i: armed.append(i))
 
     model.layers[0].block_sparse_moe.forward(_x())
 
-    assert armed == [], f"read events armed for synchronous copies: {armed}"
+    if room:
+        adopted = set(ram._slab_of.values())
+        assert adopted, "premise: free room means prefill adopts"
+        assert sorted(armed) == sorted(adopted), f"armed {armed} for slabs {sorted(adopted)}"
+    else:
+        assert armed == [], f"read events armed for synchronous copies: {armed}"
 
 
 # -- it moves bytes, it does not change them --------------------------------

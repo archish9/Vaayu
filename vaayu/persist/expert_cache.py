@@ -223,9 +223,13 @@ class SlabArena:
         """Withhold up to `n` slabs for TRANSIENT prefill staging; returns how many
         were actually reserved (never more than the arena holds free).
 
-        Prefill does not insert into the RAM cache — it routes ~every expert once,
-        so caching would clone content decode replaces — which is why its reads
-        used to go through load_expert_sparse and land in PAGEABLE clones
+        Staging slabs stay TRANSIENT: a prefill read that lands in one is never
+        cached. Since spec 2026-12-22 a prefill read MAY be adopted by the RAM
+        cache, but only into room that is already free and only through a general
+        slab (`moe_patch._admit_prefill_expert`: reserve_room, then acquire()'s free
+        list, never evicting); staging is the path for every read the cache has no
+        room for. Without it those reads went through load_expert_sparse and landed
+        in PAGEABLE clones
         (safetensor_model_persister.py's clone-out, S1-L1: 67-89 us of host stall
         per expert, 6.6-8.8 % of a prefill, because a pageable copy cannot honour
         non_blocking). A reserved slab gives prefill page-locked bytes to upload
