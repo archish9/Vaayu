@@ -5436,12 +5436,14 @@ class VaayuBaseModel(GenerationMixin):
     # ── Prefill lookahead stager ──────────────────────────────────────────────
 
     def _prefill_stage_worker(self) -> None:
-        """Background thread (prefill only): reads EVERY expert of each MoE
-        layer, in layer order, at most stage_depth layers ahead of the compute
-        loop. During prefill routing touches ~all experts (P(unused) ≈ e^-27
-        for a long prompt), so layer L+1's disk needs are known without its
-        router — the consumer (sparse_forward) waits on the staged dict instead
-        of issuing its own reads: zero duplicate I/O, disk never idles.
+        """Background thread (prefill only): reads every expert of each MoE
+        layer that the RAM expert cache does not already hold, in layer order,
+        at most stage_depth layers ahead of the compute loop. During prefill
+        routing touches ~all experts (P(unused) ≈ e^-27 for a long prompt), so
+        layer L+1's disk needs are known without its router — the consumer
+        (sparse_forward) waits on the staged dict instead of issuing its own
+        reads, and serves the skipped cached experts from the RAM cache: zero
+        duplicate I/O, disk never idles.
 
         Publishing protocol: self._prefill_staged[layer_idx] is written COMPLETE,
         then self._prefill_stage_events[layer_idx].set(). On any failure the
@@ -5463,9 +5465,22 @@ class VaayuBaseModel(GenerationMixin):
                 if getattr(self, "_overlap_trace", False):
                     print(f"[VAAYU-OVERLAP] stage_start layer={_block.layer_idx} "
                           f"t={time.perf_counter():.6f} n_experts={len(_metas_by_e)}")
+                # Skip what the RAM cache already holds (spec 2026-12-22 §6.4): the
+                # consumer serves those through dispatch's RAM-hit branch, so reading
+                # them again is pure duplicate I/O. has() is non-mutating.
+                _counts = self._stage_counts
+                _to_read = {_e: _m for _e, _m in _metas_by_e.items()
+                            if self._expert_cache is None
+                            or not self._expert_cache.has(_block.layer_idx, _e)}
+                _resident = len(_metas_by_e) - len(_to_read)
+                _counts["skipped_cached"] += _resident
+                if _counts["resident_min"] is None or _resident < _counts["resident_min"]:
+                    _counts["resident_min"] = _resident
+                if _counts["resident_max"] is None or _resident > _counts["resident_max"]:
+                    _counts["resident_max"] = _resident
                 _futs = {
                     self._moe_executor.submit(stage_read_expert, _shard, _m, _arena): _e
-                    for _e, _m in _metas_by_e.items()
+                    for _e, _m in _to_read.items()
                 }
                 _aborted = False
                 for _f in as_completed(_futs):
@@ -5478,6 +5493,7 @@ class VaayuBaseModel(GenerationMixin):
                         _views, _sidx = _f.result()
                         _staged[_futs[_f]] = _views
                         _slabs[_futs[_f]] = _sidx
+                        _counts["staged" if _sidx is not None else "pageable"] += 1
                     except Exception as _stage_err:
                         print(f"[Vaayu-MoE] prefill stage read failed "
                               f"layer={_block.layer_idx} expert={_futs[_f]}: {_stage_err}")
@@ -7000,6 +7016,12 @@ class VaayuBaseModel(GenerationMixin):
                 self._prefill_stop = _threading.Event()
                 self._prefill_stager_active = True
                 self._staged_consume_count = {}
+                # Stager telemetry (spec 2026-12-22 §6.4/§6.8). The worker writes
+                # skipped_cached/staged/pageable/resident_*, the fused-EXL3 forward's
+                # staged-slab release writes adopted: different keys, GIL-safe.
+                self._stage_counts = {"skipped_cached": 0, "staged": 0, "pageable": 0,
+                                      "adopted": 0, "resident_min": None,
+                                      "resident_max": None}
                 _threading.Thread(
                     target=self._prefill_stage_worker,
                     daemon=True, name="vaayu-prefill-stager",

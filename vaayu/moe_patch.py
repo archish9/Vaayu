@@ -3592,9 +3592,21 @@ def _make_fused_sparse_forward_exl3(
                         _rel_ev = torch.cuda.Event()
                         _rel_ev.record()
                         _rel_ev.synchronize()
-                    for _sidx in _slabs.values():
-                        if _sidx is not None:
-                            _arena.release(_sidx)
+                    # Offer each staged slab to the RAM cache first (spec 2026-12-22
+                    # §6.4): try_adopt takes it only into FREE room and never evicts.
+                    # Adopted -> the cache owns the slab, so it is NOT released here;
+                    # declined -> released exactly as before. The stager's abort path
+                    # and the forward teardown never adopt.
+                    _counts = getattr(vaayu_ref, "_stage_counts", None)
+                    for _eidx, _sidx in _slabs.items():
+                        if _sidx is None:
+                            continue
+                        if (_eidx in _staged_layer and expert_cache.try_adopt(
+                                layer_idx, _eidx, _staged_layer[_eidx], _sidx)):
+                            if _counts is not None:
+                                _counts["adopted"] += 1
+                            continue
+                        _arena.release(_sidx)
 
         if _is_last_call and getattr(vaayu_ref, "_chunk_major_gpu", None) is not None:
             # Drop the retained GPU tensors + BC objects; the CUDA caching
