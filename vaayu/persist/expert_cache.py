@@ -392,6 +392,13 @@ class ExpertRAMCache:
         # (layer, expert) -> _LoadClaim for a read that is in flight right now.
         # Stops the stager and the decode path reading the same expert twice.
         self._loading: dict[tuple, "_LoadClaim"] = {}
+        # Non-evicting prefill admission (spec 2026-12-22 §6.2). Reservations
+        # count against budget and the per-layer cap so concurrent loader
+        # threads can never overshoot. Guarded by self.lock.
+        self._reserved_total = 0
+        self._reserved_by_layer: dict[int, int] = {}
+        self.prefill_admits = 0
+        self.prefill_declines = 0
 
     def claim_load(self, layer_idx: int, expert_idx: int, owner: str) -> "_LoadClaim | None":
         """Claim the right to load (layer_idx, expert_idx), or None if taken.
@@ -680,6 +687,132 @@ class ExpertRAMCache:
             self._slab_of[key] = slab_idx
             self._note_prefetch(layer_idx, expert_idx, prefetch)
             return True
+
+    # ── non-evicting prefill admission (spec 2026-12-22 §6.2) ───────────────
+    # NEVER-EVICTS CONTRACT: nothing below calls an eviction helper. A request
+    # that does not fit is declined and the caller keeps its slab. put_slab()
+    # (decode) is untouched and keeps its evicting behaviour.
+
+    def has_room(self, layer_idx: int) -> bool:
+        """Lock-free optimistic check (spec §6.2): False when there is no arena,
+        when one more slab would exceed budget_bytes, or (per-layer mode) when
+        the layer already holds max_per_layer experts. Ignores reservations, and
+        nothing evicts during a prefill so a stale read is only ever optimistic;
+        reserve_room() is the authoritative check. Never evicts."""
+        arena = self.arena
+        if arena is None:
+            return False
+        if self.current_usage + arena.slab_bytes > self.budget_bytes:
+            return False
+        if self.max_per_layer > 0 and \
+                len(self._layer_caches.get(layer_idx, ())) >= self.max_per_layer:
+            return False
+        return True
+
+    def reserve_room(self, layer_idx: int, expert_idx: int) -> bool:
+        """Reserve one slab of room for (layer_idx, expert_idx) under the lock.
+
+        True iff the key is absent, outstanding reservations plus this one still
+        fit the budget, and (per-layer mode) the layer's entries plus its
+        reservations stay under max_per_layer. A refusal bumps prefill_declines.
+        Never evicts (spec §6.2); pair every True with adopt_reserved() or
+        cancel_reservation()."""
+        key = (layer_idx, expert_idx)
+        with self.lock:
+            ok = self.arena is not None
+            if ok:
+                if self.max_per_layer > 0:
+                    lc = self._layer_caches.get(layer_idx, ())
+                    present = expert_idx in lc
+                    layer_n = len(lc) + self._reserved_by_layer.get(layer_idx, 0)
+                else:
+                    present = key in self.cache
+                    layer_n = 0
+                ok = (not present
+                      and self.current_usage + (self._reserved_total + 1)
+                      * self.arena.slab_bytes <= self.budget_bytes
+                      and not (self.max_per_layer > 0
+                               and layer_n >= self.max_per_layer))
+            if not ok:
+                self.prefill_declines += 1
+                return False
+            self._reserved_total += 1
+            self._reserved_by_layer[layer_idx] = \
+                self._reserved_by_layer.get(layer_idx, 0) + 1
+            return True
+
+    def _retire_reservation(self, layer_idx: int) -> None:
+        # Must be called while self.lock is held.
+        n = self._reserved_by_layer.get(layer_idx, 0)
+        if n <= 0:
+            return
+        self._reserved_total -= 1
+        if n == 1:
+            del self._reserved_by_layer[layer_idx]
+        else:
+            self._reserved_by_layer[layer_idx] = n - 1
+
+    def cancel_reservation(self, layer_idx: int) -> None:
+        """Retire one reservation for the layer (the read failed or found no
+        slab). Never evicts."""
+        with self.lock:
+            self._retire_reservation(layer_idx)
+
+    def _insert_adopted(self, layer_idx: int, expert_idx: int, views: dict,
+                        slab_idx: int) -> bool:
+        """put_slab()'s insertion with NO eviction loop. Must be called while
+        self.lock is held. False only for a duplicate key (caller keeps slab)."""
+        key = (layer_idx, expert_idx)
+        size = self.arena.slab_bytes
+        if self.max_per_layer > 0:
+            lc = self._layer_caches.setdefault(layer_idx, OrderedDict())
+            if expert_idx in lc:
+                return False
+            lc[expert_idx] = views
+            self._global_lru[key] = None
+        else:
+            if key in self.cache:
+                return False
+            self.cache[key] = views
+        self.current_usage += size
+        self._slab_of[key] = slab_idx
+        self.prefill_admits += 1
+        return True
+
+    def adopt_reserved(self, layer_idx: int, expert_idx: int, views: dict,
+                       slab_idx: int) -> bool:
+        """Retire one reservation for the layer and insert exactly as put_slab()
+        does (same structures and LRU position), with no eviction loop (spec
+        §6.2). False only for a duplicate key, in which case the caller still
+        owns the slab. Never evicts."""
+        with self.lock:
+            self._retire_reservation(layer_idx)
+            return self._insert_adopted(layer_idx, expert_idx, views, slab_idx)
+
+    def try_adopt(self, layer_idx: int, expert_idx: int, views: dict,
+                  slab_idx: int) -> bool:
+        """reserve_room + adopt_reserved as one locked step, for a slab that is
+        already read (spec §6.2). False means the caller still owns the slab.
+        Never evicts."""
+        key = (layer_idx, expert_idx)
+        with self.lock:
+            if self.arena is None:
+                self.prefill_declines += 1
+                return False
+            if self.max_per_layer > 0:
+                lc = self._layer_caches.get(layer_idx, ())
+                present = expert_idx in lc
+                layer_n = len(lc) + self._reserved_by_layer.get(layer_idx, 0)
+            else:
+                present = key in self.cache
+                layer_n = 0
+            if (present
+                    or self.current_usage + (self._reserved_total + 1)
+                    * self.arena.slab_bytes > self.budget_bytes
+                    or (self.max_per_layer > 0 and layer_n >= self.max_per_layer)):
+                self.prefill_declines += 1
+                return False
+            return self._insert_adopted(layer_idx, expert_idx, views, slab_idx)
 
     def _account_evict(self, layer_idx: int, expert_idx: int, evicted: dict) -> None:
         """Shared eviction bookkeeping: usage, counters, prefetch set, slab release.
