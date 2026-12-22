@@ -28,7 +28,7 @@ it to `todo.md`.
 
 ## ARCHIVE — rows closed 2026-12-22 (moved from `todo.md`)
 
-### `[x] QWEN36-PREFILL-REREAD` — full text as it stood when closed 2026-12-22 (built and accepted on branch `moe-prefill-ram-cache`; the merge is the USER's call)
+### `[x] QWEN36-PREFILL-REREAD` — full text as it stood when closed 2026-12-22 (built and accepted on branch `moe-prefill-ram-cache`; merged to `main` 2026-12-22 by fast-forward to `3e932a5`)
 
 ## [~] QWEN36-PREFILL-REREAD — Qwen3.6-35B (fused-EXL3) re-reads EVERY expert (24.44 GB) from NVMe on each prefill of >= 64 new tokens, whatever the RAM expert tier holds; and its multi-turn follow-ups never hit the prefix cache. **ROOT-CAUSED 2026-12-22, investigation only, no code changed.** Repro `docs/2026-12-22-qwen36-prefill-reread/` (boot `BASE`), detail `docs/2026-12-22-QWEN36-PREFILL-REREAD-RESULTS.md`.
 - **WORK ORDER #1 (USER 2026-12-22).** Scope is NOT Qwen-only: rule 1 lives in `_dispatch_expert_misses` (`moe_patch.py:2899`), shared by module-list (`:1880`, `:2071`), fused (`:2370`, `:2518`) and fused-EXL3 (`:3281`); the whole-layer forward (`:2187`) has its own path and needs its own check; the stager is fused-EXL3 only. The build must cover all of them, plus sub-64-token prompts (16 reserved staging slabs, not cache slabs). Open: whether ANY geometry gate is needed (free-space-only zero-copy admission may be safe everywhere — must be MEASURED on MiniMax), and the multi-chunk gap. Full brief: `docs/2026-12-22-NEXT-THREE-WORK-ORDER.md` item 1.
