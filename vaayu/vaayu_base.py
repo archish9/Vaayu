@@ -5506,9 +5506,6 @@ class VaayuBaseModel(GenerationMixin):
                 _arena = self._expert_cache.arena if self._expert_cache is not None else None
                 _staged: dict[int, dict] = {}
                 _slabs: dict[int, "int | None"] = {}
-                if getattr(self, "_overlap_trace", False):
-                    print(f"[VAAYU-OVERLAP] stage_start layer={_block.layer_idx} "
-                          f"t={time.perf_counter():.6f} n_experts={len(_metas_by_e)}")
                 # Skip what the RAM cache already holds (spec 2026-12-22 §6.4): the
                 # consumer serves those through dispatch's RAM-hit branch, so reading
                 # them again is pure duplicate I/O. has() is non-mutating.
@@ -5516,6 +5513,9 @@ class VaayuBaseModel(GenerationMixin):
                 _to_read = {_e: _m for _e, _m in _metas_by_e.items()
                             if self._expert_cache is None
                             or not self._expert_cache.has(_block.layer_idx, _e)}
+                if getattr(self, "_overlap_trace", False):
+                    print(f"[VAAYU-OVERLAP] stage_start layer={_block.layer_idx} "
+                          f"t={time.perf_counter():.6f} n_experts={len(_to_read)}")
                 _resident = len(_metas_by_e) - len(_to_read)
                 _counts["skipped_cached"] += _resident
                 if _counts["resident_min"] is None or _resident < _counts["resident_min"]:

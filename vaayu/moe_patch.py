@@ -3571,7 +3571,8 @@ def _make_fused_sparse_forward_exl3(
         if intermediate_size is None:
             _log.warning(f"[Vaayu-MoE-EXL3] layer {layer_idx}: cannot determine intermediate_size, returning zeros")
 
-        # Give staged slabs back to the arena once this layer's compute (and
+        # Offer staged slabs to the RAM cache, then release the declined ones to
+        # the arena, once this layer's compute (and
         # therefore all its H2D copies, which are ordered on the same stream)
         # has completed. synchronize() is required: the next user of the slab
         # writes it CPU-side via io_uring, which the CUDA stream can't see.

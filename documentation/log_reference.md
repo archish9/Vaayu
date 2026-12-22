@@ -25,20 +25,27 @@ into pinned slabs. `pageable`: experts it had to read into ordinary (pageable)
 memory because no pinned slab was free. `adopted`: staged experts the RAM cache
 kept, instead of discarding, once the layer had used them. `min`/`max`: the fewest
 and most experts of any one layer that the RAM cache already held when the stager
-reached that layer.
+reached that layer; both read `None` if the stager stopped before reaching any
+layer.
 `pageable` above 0 is correct but slower: a layer far below the even share of
 the cache can need more slabs than the reserve provides.
 
 **`[Vaayu-MoE] prefill RAM admission: admitted=n declined=m cache=U/BGB`**
-prints once per prompt read on a model with a RAM expert cache, next to that
-forward's `[VAAYU-IO] token summary`. `admitted`: experts the cache kept during
-this forward. `declined`: offers the cache refused under its lock, counting both
-a reservation for an expert about to be read that found no room and a staged
-expert offered to the cache that it did not take. Visits that saw a full cache and skipped the attempt without asking
-are not counted. `cache=U/B`: GB held and the GB budget after the forward. On a
-model whose experts far exceed RAM, once the cache is full nothing is offered,
-so the line reads `admitted=0 declined=0`. Nothing is ever evicted to admit an
-expert during a prompt read, and no prompt text appears in either line.
+prints once per prompt read on a model whose RAM expert cache is slab-arena
+backed (a pinned RAM expert cache), next to that forward's `[VAAYU-IO] token
+summary`. `admitted`: experts the cache kept during this forward. `declined`:
+offers the cache refused under its lock, counting both a reservation for an
+expert about to be read that found no room and a staged expert offered to the
+cache that it did not take. Visits that saw a full cache and skipped the attempt
+without asking are not counted. `cache=U/B`: GB held and the GB budget after the
+forward. On a model whose experts far exceed RAM and that has no prefill stager,
+once the cache is full nothing is offered, so the line reads
+`admitted=0 declined=0`; with the stager every staged expert is still offered
+when its layer is done, so a full cache reads `admitted=0 declined=<staged
+count>`. Nothing is ever evicted to admit an expert during a prompt read, and no
+prompt text appears in either line.
+
+### Per-request logs
 
 **`requests.jsonl`** is the per-request companion to `server.log`: one JSON
 object, appended when the request ends — whether it completed, was refused
