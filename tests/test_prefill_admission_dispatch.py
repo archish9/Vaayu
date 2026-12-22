@@ -36,10 +36,48 @@ from vaayu.persist.expert_cache import ExpertRAMCache, ExpertVRAMCache, SlabAren
 from vaayu.persist.expert_offset_index import ExpertOffsetIndex
 from vaayu.persist.safetensor_model_persister import compute_slab_bytes
 
-N_EXPERTS = 8                 # every fixture below builds 8 experts per layer
+N_EXPERTS = 8                 # the default fixtures build ONE layer of 8 experts, top-2
 GENERAL = N_EXPERTS + 2       # general slabs: every routed expert of one visit fits
 STAGING = 2
 BIG_BUDGET = 64 * 1024 * 1024
+
+# Contrasting geometries (CLAUDE.md §5), on the axes the dispatch rule and the cache see:
+# MoE layers, experts per layer, top-k. Byte sizes are scaled down (tiny experts); they
+# do not reach the rule. Only the module-list and routed fused-3D builders take these:
+# the fused and fused-EXL3 mocks route through MockFusedRouter, whose top-2 and 8 experts
+# are fixed (tests/test_moe_patch.py).
+GEOMETRIES = {
+    "qwen3next_like": dict(n_layers=48, num_experts=512, top_k=10),
+    "minimax_like": dict(n_layers=62, num_experts=256, top_k=8),
+    "qwen36_like": dict(n_layers=40, num_experts=256, top_k=8),
+}
+# The module-list mock builds one nn.Module per expert: 1.3-2.5 s per build at these
+# layer counts (measured), against 0.10-0.23 s for the routed fake. So that builder runs
+# 1/8 of each layer count (6 / 8 / 5 layers) -- fewer layers, never fewer experts or a
+# smaller top-k. The routed builder runs the full layer counts.
+MODULE_LIST_LAYER_DIVISOR = 8
+MAX_TOKENS = 6                # the most tokens any builder's default input carries
+
+
+def _shape(kind, geometry):
+    """The (n_layers, num_experts, top_k) a builder actually runs, or None for the
+    default one-layer fixture."""
+    if geometry is None:
+        return None
+    shape = dict(GEOMETRIES[geometry])
+    if kind == "module_list":
+        shape["n_layers"] = max(1, round(shape["n_layers"] / MODULE_LIST_LAYER_DIVISOR))
+    return shape
+
+
+def _general(shape):
+    """General slabs so every routed expert of one pass over every layer has its own,
+    plus the two spare the default fixture carries. Derived from the shape, never a
+    model literal."""
+    if shape is None:
+        return GENERAL
+    per_layer = min(shape["num_experts"], MAX_TOKENS * shape["top_k"])
+    return shape["n_layers"] * per_layer + (GENERAL - N_EXPERTS)
 
 
 def _cache_for(idx, *, general_slabs, budget_slabs, staging, max_per_layer):
@@ -53,12 +91,23 @@ def _cache_for(idx, *, general_slabs, budget_slabs, staging, max_per_layer):
                           arena=arena)
 
 
+def _joined(outs):
+    """One layer: its output, unchanged. Several: every layer's output, flattened and
+    joined, so one torch.equal covers them all."""
+    return outs[0] if len(outs) == 1 else torch.cat([o.reshape(-1) for o in outs])
+
+
 # ── the four forward builders: (tmp_path, *, general_slabs, budget_slabs, staging,
 #    max_per_layer) -> (run(x=None) -> Tensor, cache, vaayu_ref) ───────────────────
+# module_list and routed_fused3d also take `shape` (see _shape): several layers, each
+# run on the same input by one call of `run`.
 
-def _module_list(tmp_path, *, general_slabs, budget_slabs, staging, max_per_layer):
+def _module_list(tmp_path, *, general_slabs, budget_slabs, staging, max_per_layer,
+                 shape=None):
+    n_layers, n_experts, top_k = ((1, N_EXPERTS, 2) if shape is None else
+                                  (shape["n_layers"], shape["num_experts"], shape["top_k"]))
     torch.manual_seed(0)
-    model = MockModel(num_layers=1, num_experts=N_EXPERTS)
+    model = MockModel(num_layers=n_layers, num_experts=n_experts)
     _make_checkpoint(tmp_path, model)
     idx = ExpertOffsetIndex(str(tmp_path))
     idx.build()
@@ -67,12 +116,13 @@ def _module_list(tmp_path, *, general_slabs, budget_slabs, staging, max_per_laye
     ref = MockVaayuRef()
     ref._moe_prefill_pass = True
     patch_moe_blocks(model=model, expert_cache=cache, offset_index=idx,
-                     checkpoint_path=str(tmp_path), top_k=2, device="cpu",
+                     checkpoint_path=str(tmp_path), top_k=top_k, device="cpu",
                      dtype=torch.float32, vaayu_ref=ref, loader_strategy=None)
     x = torch.randn(1, 4, 8, generator=torch.Generator().manual_seed(1))
 
     def run(inp=None):
-        return model.layers[0].block_sparse_moe.forward(x if inp is None else inp)[0]
+        return _joined([layer.block_sparse_moe.forward(x if inp is None else inp)[0]
+                        for layer in model.layers])
     return run, cache, ref
 
 
@@ -152,8 +202,13 @@ def _fused_exl3_below_gate(tmp_path, *, general_slabs, budget_slabs, staging, ma
     return run, cache, ref
 
 
-def _routed_fused3d(tmp_path, *, general_slabs, budget_slabs, staging, max_per_layer):
-    model, idx, _ = build_routed(tmp_path, n_layers=1)
+def _routed_fused3d(tmp_path, *, general_slabs, budget_slabs, staging, max_per_layer,
+                    shape=None):
+    if shape is None:
+        model, idx, _ = build_routed(tmp_path, n_layers=1)
+    else:
+        model, idx, _ = build_routed(tmp_path, n_layers=shape["n_layers"],
+                                     top_k=shape["top_k"], num_experts=shape["num_experts"])
     ref = Ref(model, routed_ok(idx))
     ref._moe_prefill_pass = True
     # A persistent multi-worker pool, as the CUDA engine creates and MockVaayuRef
@@ -163,11 +218,11 @@ def _routed_fused3d(tmp_path, *, general_slabs, budget_slabs, staging, max_per_l
     cache = _cache_for(idx, general_slabs=general_slabs, budget_slabs=budget_slabs,
                        staging=staging, max_per_layer=max_per_layer)
     blocks, _ = patch_routed(tmp_path, model, idx, ref, cache=cache)
-    assert blocks[0].delivery == "routed"
-    hidden = routed_t._hidden(3, 6)
+    assert all(b.delivery == "routed" for b in blocks)
+    hidden = routed_t._hidden(3, MAX_TOKENS)
 
     def run(inp=None):
-        return routed_t._run(blocks[0], hidden if inp is None else inp)
+        return _joined([routed_t._run(b, hidden if inp is None else inp) for b in blocks])
     run.whole = lambda: routed_t._whole(ref, blocks[0], hidden)
     return run, cache, ref
 
@@ -194,6 +249,38 @@ _UPLOAD = {
 def _room(kind, tmp_path, max_per_layer=0):
     return BUILD[kind](tmp_path, general_slabs=GENERAL, budget_slabs=GENERAL,
                        staging=STAGING, max_per_layer=max_per_layer)
+
+
+def _build_shaped(kind, tmp_path, shape, *, budget_slabs, max_per_layer):
+    """A builder at `shape` (None: its default one-layer fixture) with `_general(shape)`
+    general slabs. Returns (run, cache, ref, general)."""
+    general = _general(shape)
+    kw = {} if shape is None else {"shape": shape}
+    run, cache, ref = BUILD[kind](tmp_path, general_slabs=general,
+                                  budget_slabs=general if budget_slabs is None else budget_slabs,
+                                  staging=STAGING, max_per_layer=max_per_layer, **kw)
+    if shape is not None:
+        assert len(cache.arena._free) == general
+    return run, cache, ref, general
+
+
+# The geometry axis: every builder at its default fixture, plus the two builders that
+# take a geometry at each of GEOMETRIES (CLAUDE.md §5: >= 2 contrasting geometries).
+SHAPED = ([pytest.param(kind, None, id=kind) for kind in KINDS]
+          + [pytest.param(kind, geo, id=f"{kind}-{geo}")
+             for kind in ("module_list", "routed_fused3d") for geo in GEOMETRIES])
+
+
+def _routed_keys(ref, shape):
+    """Every (layer, expert) the last pass routed. Premise checks that the geometry
+    really reached the forward: every layer ran, and each routed at least top_k
+    distinct experts (a top-k router cannot route fewer)."""
+    keys = {(l, e) for l, es in ref._expert_history.items() for e in es}
+    assert keys, "nothing was routed"
+    if shape is not None:
+        assert len(ref._expert_history) == shape["n_layers"]
+        assert min(len(set(es)) for es in ref._expert_history.values()) >= shape["top_k"]
+    return keys
 
 
 def _spy_uploads(monkeypatch, kind):
@@ -252,21 +339,28 @@ def _settle(ref):
 
 # ── tests ─────────────────────────────────────────────────────────────────────
 
-@pytest.mark.parametrize("max_per_layer", [0, N_EXPERTS], ids=["global_lru", "per_layer"])
-@pytest.mark.parametrize("kind", KINDS)
-def test_room_adopts_misses_zero_copy_then_hits(tmp_path, monkeypatch, kind, max_per_layer):
-    run, cache, ref = _room(kind, tmp_path, max_per_layer)
+def _cap(shape):
+    """A per-layer cap that never binds: every expert of the layer."""
+    return N_EXPERTS if shape is None else shape["num_experts"]
+
+
+@pytest.mark.parametrize("mode", ["global_lru", "per_layer"])
+@pytest.mark.parametrize("kind,geometry", SHAPED)
+def test_room_adopts_misses_zero_copy_then_hits(tmp_path, monkeypatch, kind, geometry, mode):
+    shape = _shape(kind, geometry)
+    run, cache, ref, general = _build_shaped(
+        kind, tmp_path, shape, budget_slabs=None,
+        max_per_layer=_cap(shape) if mode == "per_layer" else 0)
     arena = cache.arena
     out1 = run()
 
-    routed = list(ref._expert_history[0])
-    assert routed, "nothing was routed"
-    for e in routed:
-        assert cache.has(0, e), f"expert {e} was read in prefill but not adopted"
-        slab = cache._slab_of.get((0, e))
-        assert slab is not None, f"expert {e} is cached but not slab-backed"
+    routed = _routed_keys(ref, shape)
+    for (l, e) in routed:
+        assert cache.has(l, e), f"expert {(l, e)} was read in prefill but not adopted"
+        slab = cache._slab_of.get((l, e))
+        assert slab is not None, f"expert {(l, e)} is cached but not slab-backed"
         # Zero copy: the cached views ARE the slab the read landed in.
-        assert all(arena.slab_index_of(v) == slab for v in _entry(cache, 0, e).values())
+        assert all(arena.slab_index_of(v) == slab for v in _entry(cache, l, e).values())
     assert len(cache._slab_of) == cache.prefill_admits == len(routed)
     assert cache._pinned == {}, f"leaked pins {cache._pinned}"
     assert cache._reserved_total == 0
@@ -276,28 +370,28 @@ def test_room_adopts_misses_zero_copy_then_hits(tmp_path, monkeypatch, kind, max
     out2 = run()
     assert reads == [], f"the second prefill re-read {len(reads)} experts off disk"
     assert torch.equal(out1, out2)
-    assert cache._pinned == {}
-    if kind == "routed_fused3d":
-        routed_t._assert_clean(cache, GENERAL)
+    routed_t._assert_clean(cache, general)
 
 
 @pytest.mark.parametrize("case", ["global_lru_budget_0", "per_layer_budget_0",
                                   "per_layer_cap_reached"])
-@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("kind,geometry", SHAPED)
 def test_full_cache_takes_todays_staging_path_and_pins_nothing(tmp_path, monkeypatch,
-                                                               kind, case):
+                                                               kind, geometry, case):
+    shape = _shape(kind, geometry)
     seen = _spy_uploads(monkeypatch, kind)
     if case == "per_layer_cap_reached":
-        budget, max_per_layer = GENERAL, 1
+        budget, max_per_layer = None, 1            # None: room for every general slab
     else:
         budget = 0
-        max_per_layer = 0 if case.startswith("global") else N_EXPERTS
-    run, cache, ref = BUILD[kind](tmp_path, general_slabs=GENERAL, budget_slabs=budget,
-                                  staging=STAGING, max_per_layer=max_per_layer)
+        max_per_layer = 0 if case.startswith("global") else _cap(shape)
+    run, cache, ref, _general_n = _build_shaped(kind, tmp_path, shape, budget_slabs=budget,
+                                                max_per_layer=max_per_layer)
     if case == "per_layer_cap_reached":
-        run()       # a first prefill adopts until the layer holds its cap
-        assert len(cache._layer_caches.get(0, ())) == max_per_layer, \
-            "premise: the layer must already be at its per-layer cap"
+        run()       # a first prefill adopts until every layer holds its cap
+        assert cache._layer_caches and all(
+            len(cache._layer_caches.get(l, ())) == max_per_layer
+            for l in ref._expert_history), "premise: every layer must be at its per-layer cap"
     cached_before = dict(cache._slab_of)
     usage_before, admits_before = cache.current_usage, cache.prefill_admits
 
@@ -311,8 +405,8 @@ def test_full_cache_takes_todays_staging_path_and_pins_nothing(tmp_path, monkeyp
 
     assert pins == [], f"a full-cache prefill took {len(pins)} pins"
     assert reserves == [], "a full-cache prefill asked for a reservation"
-    routed = set(ref._expert_history[0])
-    hits = routed & {e for (_l, e) in cached_before}
+    routed = _routed_keys(ref, shape)
+    hits = routed & set(cached_before)
     srcs = _sources(cache, seen)
     assert len(srcs) == len(routed)
     assert srcs.count("staging") == len(routed) - len(hits), f"uploads: {srcs}"
@@ -324,15 +418,17 @@ def test_full_cache_takes_todays_staging_path_and_pins_nothing(tmp_path, monkeyp
     assert cache.arena.staging_free == cache.arena.staging_slabs
 
 
-@pytest.mark.parametrize("kind", KINDS)
-def test_no_free_slab_falls_back_to_staging_and_cancels(tmp_path, monkeypatch, kind):
+@pytest.mark.parametrize("kind,geometry", SHAPED)
+def test_no_free_slab_falls_back_to_staging_and_cancels(tmp_path, monkeypatch, kind, geometry):
+    shape = _shape(kind, geometry)
     seen = _spy_uploads(monkeypatch, kind)
-    run, cache, ref = _room(kind, tmp_path)
+    run, cache, ref, general = _build_shaped(kind, tmp_path, shape, budget_slabs=None,
+                                             max_per_layer=0)
     arena = cache.arena
     held = []
     while (i := arena.acquire()) is not None:
         held.append(i)
-    assert len(held) == GENERAL
+    assert len(held) == general
     reserves = []
     real_reserve = cache.reserve_room
     monkeypatch.setattr(cache, "reserve_room",
@@ -341,6 +437,7 @@ def test_no_free_slab_falls_back_to_staging_and_cancels(tmp_path, monkeypatch, k
     run()
 
     assert reserves, "premise: the budget has room, so admission must be attempted"
+    _routed_keys(ref, shape)
     srcs = _sources(cache, seen)
     assert srcs and set(srcs) == {"staging"}, f"uploads: {srcs}"
     assert cache._reserved_total == 0, "a reservation that found no slab was not cancelled"
