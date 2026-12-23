@@ -832,3 +832,177 @@ def test_spill_cache_accepts_the_split_the_loader_builds(spill_io):
     from vaayu.kv_spill.cache import SpillKVCache
     SpillKVCache(io=spill_io, pinned_layers=range(4), spill_order=tuple(range(15, 3, -1)),
                  kv_vram_cap_bytes=1 << 30, grow_step=CHUNK, tail_keep=DRAFT + 1)
+
+
+# --- Task 7: the runtime wiring (_create_kv_cache, forward's begin/end) ------------
+
+_CAP = 123_456_789          # a KV cap no planner would produce, so its source shows
+
+
+def _cache_owner(geo, *, spill, **over):
+    """What `_create_kv_cache` reads, on a bare stand-in. Spill ON pins the first
+    half of the layers (as a derived split, not a model number)."""
+    n = GEOMETRIES[geo]["num_hidden_layers"]
+    m = object.__new__(VaayuBaseModel)
+    m.kv_cache_mode = "auto"
+    m.loader_strategy = None
+    m.config = None
+    m._kv_windows = {}
+    m.prefill_chunk_size = CHUNK
+    m.draft_tokens = DRAFT
+    m._vram_plan = VramPlan(max_seq_len=4096, reserve_bytes=4 * _GIB, pinning_budget=_GIB,
+                            s_max=60000, reason="t7")
+    m._kv_spill_plan = None
+    if spill:
+        plan = _plan(geo, max_seq_len=4096)
+        m._kv_spill_plan = plan
+        m._kv_spill_io = SimpleNamespace(plan=plan)     # SpillKVCache reads io.plan only
+        m._kv_spill_pinned = frozenset(range(n // 2))
+        m._kv_spill_order = tuple(range(n - 1, n // 2 - 1, -1))
+        m._kv_spill_tail_keep = DRAFT + 1
+        m._vram_shape = SimpleNamespace(kv_vram_cap_bytes=_CAP)
+    for k, v in over.items():
+        setattr(m, k, v)
+    return m
+
+
+@pytest.mark.parametrize("geo", GEOS)
+def test_create_kv_cache_builds_the_spill_cache_from_the_load(geo):
+    from vaayu.kv_spill.cache import SpillKVCache
+    from vaayu.vaayu_base import planned_cap_ceiling
+    m = _cache_owner(geo, spill=True)
+    cache = VaayuBaseModel._create_kv_cache(m)
+    assert type(cache) is SpillKVCache
+    assert cache._io is m._kv_spill_io
+    assert cache._pinned == m._kv_spill_pinned
+    assert cache._spill_order == m._kv_spill_order
+    assert cache._cap == _CAP
+    assert cache._grow_step == m.prefill_chunk_size
+    assert cache._tail_keep == DRAFT + 1
+    assert cache._force == frozenset() and not cache._pending
+    assert cache._cap_ceiling == planned_cap_ceiling(m) == 4096 + DRAFT + 1
+    assert cache.quantize is False
+
+
+@pytest.mark.parametrize("geo", GEOS)
+def test_create_kv_cache_hands_the_test_only_force_to_the_cache(geo):
+    m = _cache_owner(geo, spill=True)
+    m._kv_spill_force = [m._kv_spill_order[0], m._kv_spill_order[-1]]
+    cache = VaayuBaseModel._create_kv_cache(m)
+    want = frozenset((m._kv_spill_order[0], m._kv_spill_order[-1]))
+    assert cache._force == want and cache._pending == set(want)
+
+
+@pytest.mark.parametrize("geo", GEOS)
+def test_create_kv_cache_without_a_spill_plan_is_the_plain_ring(geo):
+    # A stray force with no plan changes nothing: the load's own probes (prefix
+    # cache, spill gate) run before the plan is set and must get exactly this.
+    m = _cache_owner(geo, spill=False, _kv_spill_force=(1,))
+    cache = VaayuBaseModel._create_kv_cache(m)
+    assert type(cache) is FP8DynamicCache and cache.quantize is False
+    assert cache._cap_ceiling == 4096 + DRAFT + 1
+
+
+def test_init_has_no_force_parameter():
+    # Test-only: an __init__ parameter would be a knob the server reachability
+    # audit (tests/test_engine_param_reachability.py) must account for.
+    assert "kv_spill_force" not in inspect.signature(VaayuBaseModel.__init__).parameters
+
+
+def _spill_spy_cls():
+    from vaayu.kv_spill.cache import SpillKVCache
+
+    class _SpillSpy(SpillKVCache):
+        """A SpillKVCache in type only: records forward's hooks into `events`."""
+
+        def __init__(self, events, length):          # never the real one: no SpillIO
+            self.events, self.length = events, length
+
+        def get_seq_length(self, layer_idx=0):
+            return self.length
+
+        def begin_forward(self, n_new):
+            self.events.append(("spill.begin", n_new))
+
+        def end_forward(self):
+            self.events.append(("spill.end",))
+    return _SpillSpy
+
+
+class _GraphsSpy:
+    """A decode-graph runner that records its hooks beside the spill cache's."""
+
+    def __init__(self, events):
+        self.events = events
+
+    def begin_forward(self, **kw):
+        self.events.append(("dg.begin",))
+        return True
+
+    def run(self, name, layer, seq, kwargs):
+        return layer(seq, **kwargs)
+
+    def end_forward(self):
+        self.events.append(("dg.end",))
+
+
+def _recording_model(events, n_dec=3, fail_at=None):
+    from tests.test_s33_host_edits import make
+
+    def dec(i):
+        def layer(seq, **kw):
+            events.append(("layer", i))
+            if i == fail_at:
+                raise RuntimeError(f"layer {i} died")
+            return (seq + 1.0,)
+        return layer
+    m = make(n_dec=n_dec, graphs=_GraphsSpy(events))
+    for i in range(n_dec):
+        m.layers[1 + i] = dec(i)              # layers = [embed, dec0.., norm, lm_head]
+    return m
+
+
+@pytest.mark.parametrize("new", [1, 7], ids=["decode token", "prefill"])
+def test_forward_begins_and_ends_the_spill_forward_once(new):
+    import vaayu.vaayu_base as vb
+    events = []
+    m = _recording_model(events)
+    spy = _spill_spy_cls()(events, length=5)
+    vb.VaayuBaseModel.forward(m, input_ids=torch.zeros(1, new, dtype=torch.long),
+                              past_key_values=spy, use_cache=True)
+    assert events == [("spill.begin", new), ("dg.begin",),
+                      ("layer", 0), ("layer", 1), ("layer", 2),
+                      ("dg.end",), ("spill.end",)]
+
+
+def test_forward_ends_the_spill_forward_when_a_layer_raises():
+    import vaayu.vaayu_base as vb
+    events = []
+    m = _recording_model(events, fail_at=1)
+    spy = _spill_spy_cls()(events, length=5)
+    with pytest.raises(RuntimeError, match="layer 1 died"):
+        vb.VaayuBaseModel.forward(m, input_ids=torch.zeros(1, 1, dtype=torch.long),
+                                  past_key_values=spy, use_cache=True)
+    assert events == [("spill.begin", 1), ("dg.begin",), ("layer", 0), ("layer", 1),
+                      ("dg.end",), ("spill.end",)]
+
+
+def test_a_chunked_prefill_begins_once_per_chunk_with_its_own_length():
+    import vaayu.vaayu_base as vb
+    events = []
+    m = _recording_model(events, n_dec=2)
+    m.prefill_chunk_size = 4
+    spy = _spill_spy_cls()(events, length=0)
+    vb.VaayuBaseModel.forward(m, input_ids=torch.zeros(1, 7, dtype=torch.long),
+                              past_key_values=spy, use_cache=True)
+    spill = [e for e in events if e[0].startswith("spill")]
+    assert spill == [("spill.begin", 4), ("spill.end",), ("spill.begin", 3), ("spill.end",)]
+
+
+def test_forward_on_the_plain_ring_calls_no_spill_hook():
+    import vaayu.vaayu_base as vb
+    events = []
+    m = _recording_model(events)
+    vb.VaayuBaseModel.forward(m, input_ids=torch.zeros(1, 1, dtype=torch.long),
+                              past_key_values=FP8DynamicCache(quantize=False), use_cache=True)
+    assert not [e for e in events if e[0].startswith("spill")]

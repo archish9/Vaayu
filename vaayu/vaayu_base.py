@@ -5319,6 +5319,20 @@ class VaayuBaseModel(GenerationMixin):
             if windows:
                 cache = WindowedKVCache(quantize=False, config=cfg,
                                         windows=windows, chunk=chunk)
+            elif getattr(self, "_kv_spill_plan", None) is not None:
+                # Dense KV spill ON (vaayu/kv_spill): the non-pinned layers' KV moves
+                # to the spill file once it stops fitting the planned cap. The prefix
+                # and spill-gate probes run before the plan is set (the plain ring);
+                # the speculator's recurrent-state probe runs after and gets this
+                # class, which opens no file until a layer spills.
+                # `_kv_spill_force` is test-only: those layers spill from token 0.
+                from .kv_spill.cache import SpillKVCache
+                cache = SpillKVCache(
+                    io=self._kv_spill_io, pinned_layers=self._kv_spill_pinned,
+                    spill_order=self._kv_spill_order,
+                    kv_vram_cap_bytes=self._vram_shape.kv_vram_cap_bytes,
+                    grow_step=self.prefill_chunk_size, tail_keep=self._kv_spill_tail_keep,
+                    config=cfg, force_spill=tuple(getattr(self, "_kv_spill_force", ())))
             else:
                 cache = FP8DynamicCache(quantize=False, config=cfg)
             cache._cap_ceiling = ceiling
@@ -7461,6 +7475,15 @@ class VaayuBaseModel(GenerationMixin):
             # be handed this very dict: never mutate a layer's kwargs in place.
             _kw_base = {}
 
+            # Dense KV spill: once per forward, with its number of new positions -- spill
+            # what no longer fits the cap, then start reading the spilled layers. The
+            # `finally` below ends it, whether the forward finishes or dies. A raise in
+            # begin_forward leaves no read in flight (reads are its last step).
+            from .kv_spill.cache import SpillKVCache
+            _spill = past_key_values if isinstance(past_key_values, SpillKVCache) else None
+            if _spill is not None:
+                _spill.begin_forward(int(_seq_total))
+
             # S12: on an eligible forward (one token, N=1) each resident decoder layer
             # replays as CUDA graphs; every other forward is stock.
             _dg = getattr(self, "_decode_graphs", None)
@@ -7822,6 +7845,8 @@ class VaayuBaseModel(GenerationMixin):
                 # instead of staying pinned in the runner until the next eligible one.
                 if _dg is not None:
                     _dg.end_forward()
+                if _spill is not None:
+                    _spill.end_forward()
 
         self.telemetry.end_token()
         self._token_count += 1
