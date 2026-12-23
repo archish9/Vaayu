@@ -280,6 +280,14 @@ class VramShape:
     # chunk)` positions. Charged once per stream beside the per-token term. 0 for
     # every model without windowed layers, so none of their predictions move.
     kv_constant_bytes: int = 0
+    # KV spill: the most KV bytes that stay resident in VRAM (all N streams
+    # together); what a context needs beyond it lives in the spill file. 0 = no
+    # spill, the whole KV is resident. DERIVED by the spill planner, never a
+    # literal.
+    kv_vram_cap_bytes: int = 0
+    # VRAM the spill I/O stages through, charged beside the capped KV. Read only
+    # when kv_vram_cap_bytes > 0.
+    spill_staging_bytes: int = 0
 
 
 def _prefill_chunks(shape: VramShape, S: int, *, start_done: int = 0,
@@ -340,6 +348,17 @@ def _score_term_bytes(shape: VramShape, q_positions: int, keys: int) -> float:
             + shape.N * int(keys) * shape.score_bytes_per_key)
 
 
+def _kv_bytes_at_capacity(shape: VramShape, cap_positions: int) -> int:
+    """Resident KV bytes at an ALLOCATED capacity of cap_positions: every
+    position of every stream, or -- on a spill-planned shape -- at most
+    kv_vram_cap_bytes of it plus the spill staging buffers."""
+    full = (shape.kv_per_token * cap_positions * shape.N
+            + shape.kv_constant_bytes * shape.N)
+    if shape.kv_vram_cap_bytes > 0:
+        return min(full, shape.kv_vram_cap_bytes) + shape.spill_staging_bytes
+    return full
+
+
 def _kv_term_bytes(shape: VramShape, S: int) -> int:
     """Bytes the KV cache actually holds at context length S, charged against
     the ALLOCATED capacity (kv_capacity_tokens), not S directly. Measured
@@ -349,7 +368,7 @@ def _kv_term_bytes(shape: VramShape, S: int) -> int:
     allocator."""
     cap = kv_capacity_tokens(int(S), chunk=shape.chunk, growth=shape.kv_growth_factor,
                              buckets=shape.kv_capacity_buckets)
-    return shape.kv_per_token * cap * shape.N + shape.kv_constant_bytes * shape.N
+    return _kv_bytes_at_capacity(shape, cap)
 
 
 def _peak_intercept_bytes(shape: VramShape, S: int) -> float:
@@ -460,13 +479,11 @@ def predict_peak_vram(shape: VramShape, S: int, *, start_done: int = 0,
         tokens_last, _, cap_final = chunks[-1]
         raw = (_peak_transient_bytes(shape, tokens_last)
                + max(_score_term_bytes(shape, q, k) for q, k, _ in chunks)
-               + shape.kv_per_token * cap_final * shape.N
-               + shape.kv_constant_bytes * shape.N)
+               + _kv_bytes_at_capacity(shape, cap_final))
     else:
         raw = max(_peak_transient_bytes(shape, tokens)
                   + _score_term_bytes(shape, tokens, needed)
-                  + shape.kv_per_token * cap * shape.N
-                  + shape.kv_constant_bytes * shape.N
+                  + _kv_bytes_at_capacity(shape, cap)
                   for tokens, needed, cap in chunks)
     return int(round(raw * shape.alloc_factor))
 

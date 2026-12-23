@@ -6457,7 +6457,14 @@ class VaayuBaseModel(GenerationMixin):
                     transient = (-(-entry_bytes * _bytes_per_elem_peak
                                    // (_bf16_bytes_per_elem * 2 * int(n_kv_layers)))
                                  + -(-entry_bytes // _entry_fraction_divisor))
-                rebuild_need = entry_bytes + transient
+                # KV spill: only the capped share of the entry stays resident.
+                # The transient above is NOT capped: it is one layer's K or V
+                # tensor, the same size whether or not other layers spilled, so
+                # pricing it off the capped figure would under-price (OOM).
+                resident = entry_bytes
+                if shape.kv_vram_cap_bytes > 0:
+                    resident = min(entry_bytes, int(shape.kv_vram_cap_bytes))
+                rebuild_need = resident + transient
             need = max(prefill_need, rebuild_need)
             margin = int(getattr(self, "_expert_tier_margin_bytes", 0))
             try:
