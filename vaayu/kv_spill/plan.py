@@ -136,13 +136,22 @@ class SpillPlan:
     def disk_bytes_per_position(self, n_pinned: int) -> int:
         return (self.n_kv_layers - n_pinned) * self.kv_layer_bytes_per_token
 
-    def pooled_entry_bytes(self, n_pinned: int) -> int:
-        """Host RAM of ONE full-length prefix-pool entry when every non-pinned
-        layer has spilled: the pinned layers' KV over the whole window, plus
-        each spilled layer's tail (its other positions stay in the spill file)."""
-        n_spilled = max(0, self.n_kv_layers - n_pinned)
-        return ((min(n_pinned, self.n_kv_layers) * self.max_seq_len
-                 + n_spilled * self.tail_positions) * self.kv_layer_bytes_per_token)
+    def pooled_entry_bound(self, n_pinned: int, n_tokens: int) -> int:
+        """UPPER BOUND on the host RAM of one prefix-pool entry of `n_tokens`
+        positions. Unspilled, every layer holds them: n_tokens x kvL per layer.
+        Once anything has spilled, the resident rings hold at most the KV cap
+        (SpillKVCache.begin_forward fills them up to it before it spills a
+        layer, and a pooled ring is compacted to its length, never above its
+        capacity) and each non-pinned layer that may have spilled adds one tail
+        (the rest of its positions stay in the spill file). Whichever is
+        smaller. Natural spills only: a layer forced to spill below its tail's
+        length (test-only) can cost more than n_tokens x kvL."""
+        kvL, n_kv = self.kv_layer_bytes_per_token, self.n_kv_layers
+        unspilled = max(0, int(n_tokens)) * kvL * n_kv
+        if n_pinned >= n_kv:
+            return unspilled
+        spilled = self.kv_vram_cap(n_pinned) + (n_kv - n_pinned) * self.tail_positions * kvL
+        return min(unspilled, spilled)
 
 
 def plan_kv_spill(*, shape: VramShape, max_seq_len: int, draft_tokens: int,

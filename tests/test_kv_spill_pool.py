@@ -21,6 +21,7 @@ a Llama-70B-like (8 KV heads x 128) and a Llama-1B-like (8 x 64) row on an
 8-layer stand-in whose layers 0..3 are pinned and 4..7 spill.
 """
 import dataclasses
+import math
 import os
 import re
 import types
@@ -52,8 +53,9 @@ class _Env:
         self.dir = str(tmp_path)
         self.ios, self.caches = [], []
 
-    def io(self, geo=GEO, budget=1 << 34, max_seq_len=2048):
-        io = P_io.SpillIO(device="cpu", plan=_plan(geo, max_seq_len), directory=self.dir,
+    def io(self, geo=GEO, budget=1 << 34, max_seq_len=2048, plan=None):
+        plan = _plan(geo, max_seq_len) if plan is None else plan
+        io = P_io.SpillIO(device="cpu", plan=plan, directory=self.dir,
                           disk_budget_bytes=budget)
         self.ios.append(io)
         return io
@@ -744,18 +746,138 @@ def test_prefix_restore_prices_tails_but_not_the_landing_buffers(env, gpu, monke
         "the tails are not in the rebuild's peak")
 
 
-# --- the pool-floor WARNING sizes a spill entry off its RAM -------------------------
+# --- R37: one entry bound for the pool floor WARNING and the re-budget cut ---------
+
+def _roomy_plan(geo, room_layers=2, max_seq_len=2048):
+    """`_plan` with a reserve floor that leaves the KV cap room for
+    `room_layers` more full-window layers than the pinned ones plus the growth
+    transient: at the full window some non-pinned layers stay RESIDENT while
+    the rest spill -- the case a pinned-only entry figure under-states."""
+    p = _plan(geo, max_seq_len)
+    n_pin, s = len(PINNED), p.shape
+    transient = predict_peak_vram(dataclasses.replace(s, kv_per_token=0, kv_constant_bytes=0),
+                                  max_seq_len) / s.alloc_factor
+    target = p.kv_vram_cap(n_pin) + room_layers * p.cap_positions * p.kv_layer_bytes_per_token
+    floor = math.ceil((target + transient + p.staging_bytes(n_pin)) * s.alloc_factor)
+    out = dataclasses.replace(p, floor_bytes=floor)
+    assert out.kv_vram_cap(n_pin) >= target, "premise: the floor widened the cap"
+    return out
+
 
 @pytest.mark.parametrize("geo", GEOS)
-def test_the_pool_floor_entry_on_a_spill_load_is_its_ram_bytes(geo):
+def test_the_entry_bound_covers_a_full_window_entry_with_resident_non_pinned_layers(env, geo):
+    plan = _roomy_plan(geo)
+    io = env.io(geo, plan=plan)
+    n_pin, n = len(PINNED), plan.max_seq_len
+    sp = SpillKVCache(io=io, pinned_layers=PINNED, spill_order=ORDER,
+                      kv_vram_cap_bytes=plan.kv_vram_cap(n_pin), grow_step=CHUNK,
+                      tail_keep=TAIL_KEEP)
+    sp._cap_ceiling = plan.cap_positions
+    env.caches.append(sp)
+    _feed(sp, None, n, geo, tag=41)                    # natural spills only
+    resident_np = set(ORDER) - set(sp.spilled_layers)
+    assert sp.spilled_layers and resident_np, (
+        "premise: the cap binds AND leaves non-pinned layers resident", sp.spilled_layers)
+    sp.to_cpu()                                        # what the pool charges
+    ram, kvL = sp.resident_bytes(), plan.kv_layer_bytes_per_token
+    pinned_only = (n_pin * n + (plan.n_kv_layers - n_pin) * plan.tail_positions) * kvL
+    print(f"[r37] {geo}: resident non-pinned {sorted(resident_np)}, entry RAM {ram}, "
+          f"bound {plan.pooled_entry_bound(n_pin, n)}, pinned-only figure {pinned_only}")
+    assert ram > pinned_only, "premise: the pinned-only figure under-states this entry"
+    assert plan.pooled_entry_bound(n_pin, n) >= ram
+    assert plan.pooled_entry_bound(n_pin, n) <= plan.n_kv_layers * n * kvL
+
+
+@pytest.mark.parametrize("geo", GEOS)
+def test_the_entry_bound_is_unspilled_kv_below_the_cap_and_capped_above_it(geo):
+    plan = _plan(geo, 2048)
+    n_pin, kvL, n_kv = len(PINNED), plan.kv_layer_bytes_per_token, plan.n_kv_layers
+    capped = plan.kv_vram_cap(n_pin) + (n_kv - n_pin) * plan.tail_positions * kvL
+    assert plan.pooled_entry_bound(n_pin, 100) == 100 * n_kv * kvL
+    assert plan.pooled_entry_bound(n_pin, plan.max_seq_len) == capped
+    assert plan.pooled_entry_bound(n_kv, 100) == 100 * n_kv * kvL    # all pinned: no spill
+
+
+@pytest.mark.parametrize("geo", GEOS)
+def test_the_pool_floor_entry_on_a_spill_load_is_the_entry_bound(geo):
     plan = _plan(geo, 2048)
     m = types.SimpleNamespace(_kv_spill_plan=plan, _kv_spill_pinned=PINNED,
                               max_seq_len=plan.max_seq_len,
                               pooled_kv_bytes_per_token=lambda: 2 ** 40)
     kvL, n_pin = plan.kv_layer_bytes_per_token, len(PINNED)
-    want = (n_pin * plan.max_seq_len + (plan.n_kv_layers - n_pin) * plan.tail_positions) * kvL
-    assert VB.prefix_pool_entry_bytes(m) == want == plan.pooled_entry_bytes(n_pin)
+    want = plan.kv_vram_cap(n_pin) + (plan.n_kv_layers - n_pin) * plan.tail_positions * kvL
+    assert VB.prefix_pool_entry_bytes(m) == want == plan.pooled_entry_bound(n_pin, plan.max_seq_len)
     assert want < plan.n_kv_layers * plan.max_seq_len * kvL
+
+
+def _rebudget_stand_in(pool, plan):
+    """test_rebudget_prefix_pool's stand-in: a pool and an analytic KV rate (all
+    layers, as pooled_kv_bytes_per_token() reports it), plus the spill plan."""
+    m = VB.VaayuBaseModel.__new__(VB.VaayuBaseModel)
+    m._prefix_cache = pool
+    m.pooled_kv_bytes_per_token = lambda: plan.n_kv_layers * plan.kv_layer_bytes_per_token
+    m._kv_spill_plan, m._kv_spill_pinned = plan, PINNED
+    return m
+
+
+def _two_spilled_sessions(env, geo):
+    io = env.io(geo)
+    pool = PrefixCacheStore(budget_bytes=1 << 40)
+    pool.store("own", IDS, env.cache(io, tag=1, geo=geo))
+    pool.store("second", IDS, env.cache(io, tag=2, geo=geo))
+    assert pool._pool["own"].spilled and pool._pool["second"].spilled
+    assert pool.measured_bytes_per_token() is None, "premise: the cut's rate is the analytic one"
+    return io, pool
+
+
+@pytest.mark.parametrize("geo", GEOS)
+def test_a_spill_aware_cut_keeps_a_second_sessions_spilled_entry(env, tmp_path, monkeypatch,
+                                                                  capsys, geo):
+    from tests.test_rebudget_prefix_pool import RESERVE, _tree, _use
+    io, pool = _two_spilled_sessions(env, geo)
+    m = _rebudget_stand_in(pool, io.plan)
+    T = io.plan.max_seq_len
+    today = int(T * m._pool_bytes_per_token())
+    bound = io.plan.pooled_entry_bound(len(PINNED), T)
+    second = pool._pool["second"].nbytes
+    assert today > bound, "premise: today's cut over-states the entry"
+    pool_cur = pool.resident_bytes()
+    # Room for exactly the bound: steady = bound + pool_cur.
+    _use(monkeypatch, _tree(tmp_path / "cg", "cap", basis=RESERVE + bound))
+    assert pool_cur - (today - bound) < pool_cur, "premise: today's cut would evict"
+    new = m._rebudget_prefix_pool(incoming_tokens=T, protect=("own",))
+    assert new == bound + pool_cur
+    assert set(pool._pool) == {"own", "second"}, (
+        "the cut evicted the second session's spilled entry: it was priced at the "
+        "all-layer rate, not the spill entry bound")
+    assert pool.resident_bytes() == pool_cur and pool.cap_evictions == 0
+    assert pool._pool["second"].nbytes == second
+    assert f"cut {bound / 1e9:.2f} GB for {T} incoming tokens" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("geo", GEOS)
+def test_with_spill_off_the_cut_and_its_line_are_todays(env, tmp_path, monkeypatch, capsys,
+                                                        geo):
+    """No `_kv_spill_plan` (spill OFF, MoE): incoming tokens x the pool's rate,
+    exactly as before R37 -- the same scenario evicts the second session."""
+    from tests.test_rebudget_prefix_pool import RESERVE, _tree, _use
+    io, pool = _two_spilled_sessions(env, geo)
+    m = _rebudget_stand_in(pool, io.plan)
+    m._kv_spill_plan = None
+    T = io.plan.max_seq_len
+    today = int(T * m._pool_bytes_per_token())
+    bound = io.plan.pooled_entry_bound(len(PINNED), T)
+    second, pool_cur = pool._pool["second"].nbytes, pool.resident_bytes()
+    _use(monkeypatch, _tree(tmp_path / "cg", "cap", basis=RESERVE + bound))
+    new = m._rebudget_prefix_pool(incoming_tokens=T, protect=("own",))
+    assert new == bound + pool_cur
+    assert list(pool._pool) == ["own"] and pool.cap_evictions == 1
+    line = [ln for ln in capsys.readouterr().out.splitlines() if "pool re-budget" in ln]
+    assert line == [
+        f"[Vaayu-Prefix] pool re-budget: {(1 << 40) / 1e9:.2f} -> {new / 1e9:.2f} GB "
+        f"(basis {(RESERVE + bound) / 1e9:.2f} GB, cgroup cap binding: yes, cut "
+        f"{today / 1e9:.2f} GB for {T} incoming tokens), evicted {second / 1e9:.2f} GB, "
+        f"pool now {(pool_cur - second) / 1e9:.2f} GB"], line
 
 
 @pytest.mark.parametrize("is_moe", [False, True])

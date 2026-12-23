@@ -1748,13 +1748,15 @@ def assert_spill_disk_fits(model, n_tokens: int) -> None:
 
 def prefix_pool_entry_bytes(model) -> int:
     """Host RAM of ONE full-length prefix-pool entry, for the load-time pool
-    floor WARNING. KV spill on: the pinned layers' KV over the window plus the
-    spilled layers' tails (`SpillPlan.pooled_entry_bytes`; the rest stays in the
-    spill file). Otherwise the pooled bytes per token over the window, as
-    before. May raise; the caller treats a failure as "unknown"."""
+    floor WARNING. KV spill on: `SpillPlan.pooled_entry_bound` at max_seq_len
+    (the resident rings at most the KV cap, plus the spilled layers' tails; the
+    rest stays in the spill file) -- the same bound `_rebudget_prefix_pool`
+    cuts by. Otherwise the pooled bytes per token over the window, as before.
+    May raise; the caller treats a failure as "unknown"."""
     plan = getattr(model, "_kv_spill_plan", None)
     if plan is not None:
-        return int(plan.pooled_entry_bytes(len(model._kv_spill_pinned)))
+        return int(plan.pooled_entry_bound(len(model._kv_spill_pinned),
+                                           int(model.max_seq_len or 0)))
     return int(model.pooled_kv_bytes_per_token()) * int(model.max_seq_len or 0)
 
 
@@ -7181,6 +7183,14 @@ class VaayuBaseModel(GenerationMixin):
         steady = compute_prefix_cache_budget(basis + pool_cur)
         _rate = self._pool_bytes_per_token()
         _cut = int(max(0, int(incoming_tokens)) * _rate) if _rate else 0
+        _spill_plan = getattr(self, "_kv_spill_plan", None)
+        if _spill_plan is not None:
+            # KV spill: the incoming entry's RAM stops growing once its layers
+            # spill (resident rings at most the KV cap, plus tails), so a
+            # per-token rate over-states a long one. The same bound the floor
+            # WARNING uses (prefix_pool_entry_bytes).
+            _cut = min(_cut, int(_spill_plan.pooled_entry_bound(
+                len(self._kv_spill_pinned), max(0, int(incoming_tokens)))))
         _binding = cgroup_cap_bytes() is not None and basis < _host_avail
         _target = max(0, steady - _cut) if _binding else steady
         _old = int(pool.budget_bytes)
