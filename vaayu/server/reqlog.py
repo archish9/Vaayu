@@ -192,8 +192,8 @@ def kv_spill_block(before: dict | None, after: dict | None) -> dict | None:
     The bytes and the two waits are monotonic, so they are `after` minus
     `before`: `stall_s` is the time forwards waited for a spill read,
     `write_wait_s` the time the host was blocked on a full write area.
-    `spilled_layers` is a gauge, `after`'s value: every forward sets it, so on a
-    request that ran no forward it still describes the previous one.
+    `spilled_layers` is a gauge, `after`'s value: every forward sets it, and the
+    engine zeroes it when a request opens, so a request that ran none reads 0.
     """
     if before is None or after is None:
         return None

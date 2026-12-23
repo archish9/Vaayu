@@ -45,6 +45,39 @@ when its layer is done, so a full cache reads `admitted=0 declined=<staged
 count>`. Nothing is ever evicted to admit an expert during a prompt read, and no
 prompt text appears in either line.
 
+### KV spill lines
+
+The KV spill lines in `server.log` start with `[Vaayu-Spill]`. A load on a CUDA device
+prints one line saying whether spill runs (a CPU load prints none; `env.json`'s
+`kv_spill` still records why):
+
+- **`ON: dir=…, pinned=N/M transformer layers, max_seq_len=S, reserve=… (KV cap …,
+  staging …), host ring …, disk budget …`**
+- **`OFF: <why>`**, one of: `KV_SPILL is False`; `MoE model …`; `not a CUDA load`;
+  `KV cache is not the plain bf16 ring (…)`; `attention is not uniform across layers`;
+  `KV layout not derivable from config`; `PREFILL_CHUNK_SIZE=0 …`; `ENABLE_KV_PERSIST is
+  on`; `a weighted drafter is configured`; `the KV reserve is already at the floor …`;
+  `spill dir unusable: …`; `every transformer layer is pinned …`; `spill would not
+  enlarge the default window …`; `spill would not pin more layers than today …`;
+  `spill I/O setup failed (…)`; `MAX_BATCH_SIZE > 1 (spill is N=1 only)`.
+
+With `MAX_BATCH_SIZE > 1` there are two `OFF` lines: the server's, naming the batch
+width, then the engine's `KV_SPILL is False`, because the server hands it `False`. The
+first is the cause; `env.json`'s `kv_spill` records that one.
+
+`WARNING` lines:
+
+- `setting up the spill I/O in <dir> failed (…)`: the load falls back to spill off.
+- `a decode flush of the N spilled layers (…) is larger than the …-position write
+  area`: a decode token can wait for the disk writer.
+- `this request's resident KV needs … against a …-byte cap`: every unpinned layer is
+  already spilled, so the request runs over the VRAM cap. Once per KV cache.
+- `a write to this cache's KV spill file failed (…)`: a cached prefix's spill file was
+  dropped unread, so no output used the bad write. Check the spill disk.
+
+`spill disk budget: evicted pooled entries' spill files (… bytes) …` says cached
+prefixes were dropped to make disk room for a request.
+
 ### Per-request logs
 
 **`requests.jsonl`** is the per-request companion to `server.log`: one JSON
@@ -87,7 +120,7 @@ files differ on a cancelled request, this is why.
 An `error`/`refused` row also carries an `error` object (`type`, `message`,
 `traceback`). A `refused` row has the **same keys** as every other row — the
 fields that are unknowable before generation starts (`prompt_tokens`, `cap`,
-`prefix_hit`, `prefix_match_tokens`, `ttft_s`, `decode_tok_s`, `decode`, and
+`prefix_hit`, `prefix_match_tokens`, `kv_spill`, `ttft_s`, `decode_tok_s`, `decode`, and
 `wire`, because a route-level refusal is answered before any stream exists) are
 `null` rather than absent, so a script can index any field on any row without
 checking which kind of row it is. `id` and `client` are **not** null on a
@@ -95,6 +128,17 @@ refusal that came through the server: both are derived in the route, before the
 refusal is decided, which is what lets a reporter's quoted request id join to
 the row that rejected it. `cancel_reason` is null too, unless the refusal was a
 queued request whose client had already gone (`abandoned_queued`).
+
+**`kv_spill`** is this request's KV spill traffic. It is `null` when spill is off, and
+on a `refused` row.
+
+| key | what it is |
+|---|---|
+| `read_gb` | decimal GB read from the spill file during this request |
+| `write_gb` | decimal GB written to it during this request |
+| `stall_s` | seconds forwards waited for a spill read, this request |
+| `write_wait_s` | seconds the engine was blocked on a full write area, this request |
+| `spilled_layers` | **not a difference**: how many layers' KV was on disk at the request's last forward; `0` if it ran no forward |
 
 Every row also carries `batch`: `null` for a request run on its own, or
 `{"n": <int>, "members": [<session_key>, ...]}` when the dispatcher

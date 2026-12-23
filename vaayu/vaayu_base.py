@@ -5305,12 +5305,20 @@ class VaayuBaseModel(GenerationMixin):
         self.kv_spill_status.update(on=False, reason=reason)
         print(f"[Vaayu-Spill] OFF: {reason}")
 
-    def kv_spill_counters(self) -> "dict | None":
+    def kv_spill_counters(self, *, new_request: bool = False) -> "dict | None":
         """The spill I/O counters (vaayu/kv_spill/io.py SpillCounters) as a dict, or
-        None when spill is OFF."""
+        None when spill is OFF.
+
+        new_request=True first zeroes the `spilled_layers` gauge. Only a forward
+        sets it, so a request that runs none (refused at admission, a raise in
+        prepare) reads 0 rather than the previous request's count."""
         import dataclasses
         io = getattr(self, "_kv_spill_io", None)
-        return None if io is None else dataclasses.asdict(io.counters)
+        if io is None:
+            return None
+        if new_request:
+            io.counters.spilled_layers = 0
+        return dataclasses.asdict(io.counters)
 
     def _refuse_unsupported_prefix_cache(self):
         """Clear `enable_prefix_cache`, with one WARNING, if this model's cache cannot back it.

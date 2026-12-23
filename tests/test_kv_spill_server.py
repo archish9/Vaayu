@@ -10,11 +10,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from vaayu.batch import compute_and_store_batching_hint
+from vaayu.kv_spill.io import SpillCounters
 from vaayu.kv_spill.plan import SpillPlan
 from vaayu.server import envinfo, reqlog
 from vaayu.server.app import (ServerConfig, _refusal_row, create_app,
                               safe_prefix_chain_payload)
 from vaayu.server.engine import EngineHandle
+from vaayu.vaayu_base import VaayuBaseModel
 
 from .test_batching_hint import _fake_dense_model
 from .test_envinfo import _config, _model
@@ -35,7 +37,7 @@ def test_serverconfig_defaults():
 
 # ── the knobs reach the loader ───────────────────────────────────────────────
 
-def _capture_from_pretrained_kwargs(monkeypatch, cfg) -> dict:
+def _capture_from_pretrained_kwargs(monkeypatch, cfg, status=None) -> dict:
     seen = {}
 
     class FakeAutoModel:
@@ -43,6 +45,7 @@ def _capture_from_pretrained_kwargs(monkeypatch, cfg) -> dict:
         def from_pretrained(path, **kwargs):
             seen.update(kwargs)
             return type("M", (), {
+                "kv_spill_status": status,
                 "max_seq_len": 8192, "tokenizer": type("T", (), {"chat_template": None})(),
                 "speculator": None, "_vram_plan": object(), "running_device": "cpu",
             })()
@@ -75,6 +78,29 @@ def test_the_knobs_pass_through_and_the_off_line_stays_quiet(
     assert seen["kv_spill"] is kv_spill
     assert seen["kv_spill_dir"] == "/mnt/ssd/spill"
     assert _OFF_LINE not in capsys.readouterr().out
+
+
+def _engine_off_status():
+    """What the engine records when the server hands it kv_spill=False."""
+    return {"requested": False, "on": False, "reason": "KV_SPILL is False",
+            "pinned": None, "max_seq_len": None, "dir": None}
+
+
+@pytest.mark.parametrize("kv_spill", ["auto", True])
+def test_env_status_names_the_batch_width_that_turned_spill_off(monkeypatch, kv_spill):
+    status = _engine_off_status()
+    _capture_from_pretrained_kwargs(monkeypatch, ServerConfig(
+        model_path="x", max_batch_size=2, kv_spill=kv_spill), status)
+    assert status == dict(_engine_off_status(), requested=kv_spill,
+                          reason="MAX_BATCH_SIZE > 1 (spill is N=1 only)")
+
+
+@pytest.mark.parametrize("kv_spill,width", [(False, 2), (False, 1), ("auto", 1)])
+def test_the_engines_status_is_left_alone_otherwise(monkeypatch, kv_spill, width):
+    status = _engine_off_status()
+    _capture_from_pretrained_kwargs(monkeypatch, ServerConfig(
+        model_path="x", max_batch_size=width, kv_spill=kv_spill), status)
+    assert status == _engine_off_status()
 
 
 def test_main_maps_the_config_constants_onto_serverconfig(monkeypatch):
@@ -122,36 +148,43 @@ def _earlier():
 
 
 def _spill_one_request(c):
-    c["read_bytes"] += 2 * 10 ** 9
-    c["write_bytes"] += 10 ** 9
-    c["stall_s"] += 0.5
-    c["write_wait_s"] += 0.25
-    c["spilled_layers"] = 60
+    c.read_bytes += 2 * 10 ** 9
+    c.write_bytes += 10 ** 9
+    c.stall_s += 0.5
+    c.write_wait_s += 0.25
+    c.spilled_layers = 60
+
+
+def _spill_io():
+    return SimpleNamespace(counters=SpillCounters(**_earlier()))
 
 
 class SpillM(M):
+    kv_spill_counters = VaayuBaseModel.kv_spill_counters
+
     def __init__(self):
         super().__init__()
-        self.counters = _earlier()
-
-    def kv_spill_counters(self):
-        return dict(self.counters)
+        self._kv_spill_io = _spill_io()
+        self.refuse = None          # raised before any forward, like admission
 
     def generate(self, **kw):
-        _spill_one_request(self.counters)
-        return super().generate(**kw)
+        if self.refuse is None:
+            _spill_one_request(self._kv_spill_io.counters)
+            return super().generate(**kw)
+        if kw.get("streamer") is not None:
+            kw["streamer"].end()
+        raise self.refuse
 
 
 class SpillBatchModel(BatchModel):
+    kv_spill_counters = VaayuBaseModel.kv_spill_counters
+
     def __init__(self, script):
         super().__init__(script)
-        self.counters = _earlier()
-
-    def kv_spill_counters(self):
-        return dict(self.counters)
+        self._kv_spill_io = _spill_io()
 
     def batched_generate(self, requests, reclaim=False, should_stop=None):
-        _spill_one_request(self.counters)
+        _spill_one_request(self._kv_spill_io.counters)
         yield from super().batched_generate(requests, reclaim, should_stop)
 
 
@@ -183,9 +216,37 @@ def test_the_batch_row_carries_kv_spill(tmp_path):
     assert [r["kv_spill"] for r in rows(tmp_path)] == [_ONE_REQUEST]
 
 
+_NOTHING = {"read_gb": 0.0, "write_gb": 0.0, "stall_s": 0.0, "write_wait_s": 0.0,
+            "spilled_layers": 0}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("where", ["prepare", "generate"])
+def test_a_request_with_no_forward_reports_no_spilled_layers(tmp_path, stream, where):
+    m = SpillM()
+    e = EngineHandle(m, log_dir=tmp_path)
+
+    async def run():
+        if not stream:
+            return await e.generate(_req())
+        async for _ in e.stream(_req()):
+            pass
+
+    asyncio.run(run())
+    if where == "generate":
+        m.refuse = RuntimeError("refused at admission")
+    else:
+        def boom(req):
+            raise RuntimeError("template")
+        e.prepare = boom
+    with pytest.raises(RuntimeError):
+        asyncio.run(run())
+    assert [r["kv_spill"] for r in rows(tmp_path)] == [_ONE_REQUEST, _NOTHING]
+
+
 @pytest.mark.parametrize("counters", [
-    lambda: None,                                   # spill OFF
-    lambda: (_ for _ in ()).throw(RuntimeError()),  # a counter read that fails
+    lambda **kw: None,                                   # spill OFF
+    lambda **kw: (_ for _ in ()).throw(RuntimeError()),  # a counter read that fails
 ])
 def test_no_counters_is_a_null_field_and_never_a_failed_request(tmp_path, counters):
     m = M()

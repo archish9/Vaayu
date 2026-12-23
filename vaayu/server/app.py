@@ -903,8 +903,11 @@ def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
                           "recovery is a re-download. Set DELETE_ORIGINAL = False "
                           "in vaayu/server/config.py to keep them.")
                 print(f"[Vaayu-Server] loading {config.model_path} ...")
-                if config.max_batch_size > 1 and config.kv_spill is not False:
-                    print("[Vaayu-Spill] OFF: MAX_BATCH_SIZE > 1 (spill is N=1 only)")
+                width_off = ("MAX_BATCH_SIZE > 1 (spill is N=1 only)"
+                             if config.max_batch_size > 1 and config.kv_spill is not False
+                             else None)
+                if width_off:
+                    print(f"[Vaayu-Spill] OFF: {width_off}")
                 t0 = time.time()
                 model = AutoModel.from_pretrained(
                     config.model_path,
@@ -934,6 +937,11 @@ def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
                     decode_top_k=config.decode_top_k,
                     decode_top_k_budget=config.decode_top_k_budget,
                 )
+                # The engine was handed False, so its status (env.json) would say
+                # "KV_SPILL is False"; name what the config asked and why not.
+                status = getattr(model, "kv_spill_status", None)
+                if width_off and status is not None:
+                    status.update(requested=config.kv_spill, reason=width_off)
                 print(f"[Vaayu-Server] loaded in {time.time() - t0:.1f}s; "
                       f"derived max_seq_len={model.max_seq_len}")
                 app.state.engine = EngineHandle(

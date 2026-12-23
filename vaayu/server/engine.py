@@ -707,11 +707,12 @@ class EngineHandle:
         pc = getattr(self.model, "_prefix_cache", None)
         return getattr(pc, "matched_tokens", 0) if pc is not None else 0
 
-    def _spill_counters(self) -> "dict | None":
+    def _spill_counters(self, *, new_request: bool = False) -> "dict | None":
         """`model.kv_spill_counters()`, None with spill off. Never raises: it is
-        read on the request path, outside the row's own try."""
+        read on the request path, outside the row's own try. `new_request` is
+        for the sample that opens a request."""
         try:
-            return self.model.kv_spill_counters()
+            return self.model.kv_spill_counters(new_request=new_request)
         except Exception:                        # noqa: BLE001 -- logging only
             return None
 
@@ -907,7 +908,7 @@ class EngineHandle:
             except Exception:                   # noqa: BLE001 -- logging only
                 pass
         matched_before = self._prefix_matched()
-        spill_before = self._spill_counters()
+        spill_before = self._spill_counters(new_request=True)
         snap_before = reqlog.snapshot(self.model)
         row = {"tokens": 0, "finish": "error", "error": None}
         # Same defaults, and for the same reason, as stream()'s below: prepare()
@@ -1095,7 +1096,7 @@ class EngineHandle:
             except Exception:                   # noqa: BLE001 -- logging only
                 pass
         matched_before = self._prefix_matched()
-        spill_before = self._spill_counters()
+        spill_before = self._spill_counters(new_request=True)
         snap_before = reqlog.snapshot(self.model)
         row = {"tokens": 0, "finish": "error", "error": None, "ttft_s": None}
         # Defaults for the `finally` below, in case `prepare()` itself raises
@@ -1364,7 +1365,7 @@ class EngineHandle:
         started = time.time()
         hits_before = self._prefix_hits()
         matched_before = self._prefix_matched()
-        spill_before = self._spill_counters()
+        spill_before = self._spill_counters(new_request=True)
         snap_before = reqlog.snapshot(self.model)
         n = len(jobs)
         members = [getattr(j, "session_key", None) for j in jobs]
