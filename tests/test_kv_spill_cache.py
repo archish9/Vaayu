@@ -10,6 +10,7 @@ Geometries are synthetic (CLAUDE.md §5): a Llama-70B-like row (8 KV heads x 128
 flush granularity 16) and a Llama-1B-like row (8 x 64, granularity 32), on an
 8-layer stand-in whose layers 0..3 are pinned.
 """
+import dataclasses
 import random
 
 import pytest
@@ -296,6 +297,49 @@ def test_a_forward_aborted_inside_a_layer_crops_back_exactly(make_spill, monkeyp
     _forward(sp, ref, 1, geo, tag=4)
 
 
+@pytest.mark.parametrize("then", ["continue", "crop_to_min"])
+def test_a_crop_that_fails_part_way_leaves_every_layer_exact(make_spill, monkeypatch, then):
+    """crop(280) reloads layer 5, then layer 6's reload fails. Every layer must
+    hold exactly the ring's K/V at the length it reports -- the cache is ragged,
+    as after an aborted forward -- and the pool's ragged crop to the minimum
+    recovers bitwise. (Review repro: layer 5 was left submitted 272 / used 300,
+    and the next forward returned wrong K/V with no exception.)"""
+    geo = "llama-70b-like"
+    sp = make_spill(geo, force_spill=(5, 6, 7))
+    ref = _ref_like(sp)
+    _forward(sp, ref, 300, geo, tag=1)
+    real = sp._io.read_sync
+
+    def flaky(f, i, start, n):
+        if i == 6:
+            raise P_io.SpillIOError("injected read failure")
+        return real(f, i, start, n)
+
+    monkeypatch.setattr(sp._io, "read_sync", flaky)
+    with pytest.raises(OSError):
+        sp.crop(280)
+    monkeypatch.undo()
+    lengths = sp.kv_layer_lengths()
+    if then == "continue":
+        # Each layer, one position on, against the ring cut to its own length.
+        refs = {n: ref.copy_prefix(n) for n in set(lengths)}
+        sp.begin_forward(1)
+        try:
+            for L in range(N_LAYERS):
+                k, v = _kv(geo, 1, 2, L)
+                _check(refs[lengths[L]].update(k, v, L),
+                       sp.update(k.clone(), v.clone(), L), ("ragged", L))
+        finally:
+            sp.end_forward()
+    else:
+        m = min(lengths)
+        ref.crop(m)
+        sp.crop(m)
+        _forward(sp, ref, CHUNK, geo, tag=3)
+        _forward(sp, ref, 1, geo, tag=4)
+    assert lengths == [300] * 5 + [280] + [300] * 2
+
+
 # --- the controller ----------------------------------------------------------
 
 def test_controller_spills_last_nonpinned_first_and_never_pinned(make_spill):
@@ -341,6 +385,33 @@ def test_controller_out_of_spillable_layers_warns_once_and_carries_on(make_spill
     out = capsys.readouterr().out
     assert out.count("WARNING") == 1
     assert f"{4 * 512 * kvl - 1} bytes over" in out       # the first forward's shortfall
+
+
+@pytest.mark.parametrize("geo", GEOS)
+def test_a_full_window_at_the_planned_cap_never_warns(make_spill, capsys, geo):
+    """R17: the cap from a real plan -- floor 0, so at its clamp, the tightest
+    it gets: the pins plus one ring-growth transient -- carries a request
+    through the whole window (prefill, decode to max_seq_len, a verify burst
+    to the ceiling) with no R7 WARNING and no pinned layer spilled."""
+    S, kvl = 1024, _kvl(geo)
+    d = GEOS[geo][1]
+    shape = dataclasses.replace(shape_for("llama-1b", kv_capacity_buckets=False),
+                                kv_per_token=N_LAYERS * kvl)
+    plan = P.plan_kv_spill(shape=shape, max_seq_len=S, draft_tokens=DRAFT,
+                           n_kv_layers=N_LAYERS, kv_layer_bytes_per_token=kvl,
+                           pool_bytes=0, floor_bytes=0, chunk=CHUNK,
+                           row_bytes=(d * 2, d * 2), tail_keep=TAIL_KEEP)
+    cap = plan.kv_vram_cap(len(PINNED))
+    sp = make_spill(geo, max_seq_len=S, kv_vram_cap_bytes=cap)
+    assert sp._cap_ceiling == plan.cap_positions
+    _feed(sp, None, 600, geo, tag=1)
+    while sp.get_seq_length() < S:
+        _forward(sp, None, 1, geo, tag=sp.get_seq_length())
+    _forward(sp, None, DRAFT + 1, geo, tag=2)                 # to the ceiling
+    assert sp.get_seq_length() == plan.cap_positions
+    assert "WARNING" not in capsys.readouterr().out
+    assert sp.spilled_layers == ORDER and not set(sp.spilled_layers) & PINNED
+    assert cap == (len(PINNED) + 1) * plan.cap_positions * kvl   # it was the clamp
 
 
 def test_resident_rings_grow_by_grow_step_clamped_to_the_ceiling(make_spill):
@@ -441,8 +512,10 @@ def test_detach_and_reattach_round_trip(make_spill):
     assert set(state.submitted) == set(state.used) == set(state.tails) == {5, 6, 7}
     assert all(t.device.type == "cpu" for kv in state.tails.values() for t in kv)
     assert state.used == {i: 301 for i in (5, 6, 7)}
+    f = state.file
     again = SpillKVCache.from_spill_state(state)
     try:
+        assert state.file is None                         # the cache owns it now
         again._cap_ceiling = sp._cap_ceiling
         assert again.spilled_layers == (7, 6, 5)
         for i in range(N_LAYERS):                         # what decompress_cache does
@@ -456,8 +529,46 @@ def test_detach_and_reattach_round_trip(make_spill):
         assert again.spill_disk_bytes() > 0
     finally:
         again.release_spill()
-    assert state.file.allocated_bytes == 0                # one file, closed once
-    state.close()                                         # idempotent
+    assert f.allocated_bytes == 0                         # closed by its owner
+    state.close()                                         # owns nothing: a no-op
+
+
+def test_from_spill_state_takes_ownership_of_the_file(make_spill):
+    """Two caches built from one state would write into the same file regions."""
+    geo = "llama-1b-like"
+    sp = make_spill(geo, force_spill=(6, 7))
+    _feed(sp, None, 300, geo, tag=1)
+    state = sp.detach_spill_state()
+    f = state.file
+    again = SpillKVCache.from_spill_state(state)
+    try:
+        assert state.file is None and again._file is f
+        with pytest.raises(ValueError, match="no spill file"):
+            SpillKVCache.from_spill_state(state)          # a second cache on the same file
+        state.close()                                     # owns nothing now
+        assert f.allocated_bytes > 0
+    finally:
+        again.release_spill()
+    assert f.allocated_bytes == 0
+
+
+def test_from_spill_state_refuses_a_state_without_its_file(make_spill):
+    geo = "llama-1b-like"
+    sp = make_spill(geo, force_spill=(7,))
+    _feed(sp, None, 300, geo, tag=1)
+    state = sp.detach_spill_state()
+    try:
+        with pytest.raises(ValueError, match="no spill file"):
+            SpillKVCache.from_spill_state(dataclasses.replace(state, file=None))
+    finally:
+        state.close()
+    plain = make_spill(geo)                               # nothing spilled: needs no file
+    _feed(plain, None, 10, geo, tag=2)
+    empty = plain.detach_spill_state()
+    assert empty.file is None
+    c = SpillKVCache.from_spill_state(empty)
+    assert c.spilled_layers == ()
+    c.release_spill()
 
 
 def test_a_detached_state_closes_its_file(make_spill):

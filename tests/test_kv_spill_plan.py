@@ -72,10 +72,31 @@ def test_no_resident_kv_at_zero_pins_is_not_read_as_uncapped(geo):
 
 
 @pytest.mark.parametrize("geo", GEOS)
-def test_kv_cap_covers_the_pinned_layers_at_full_window(geo):
-    p = _plan(geo, 32768)
-    for k in (0, 5, 19, 20):
-        assert p.kv_vram_cap(k) >= k * p.cap_positions * p.kv_layer_bytes_per_token
+@pytest.mark.parametrize("S", [32768, 131072])
+def test_kv_cap_covers_the_pinned_layers_at_full_window(geo, S):
+    """The pinned layers at full window plus ONE ring-growth transient (R17):
+    one more resident ring of a full window, the most a growing ring's old
+    buffer can hold beside its new one."""
+    p = _plan(geo, S)
+    n = p.n_kv_layers
+    ring = p.cap_positions * p.kv_layer_bytes_per_token
+    for k in (0, 5, n // 4, n - 1):            # every one a real pin count (< n)
+        assert p.kv_vram_cap(k) >= (k + 1) * ring
+
+
+def test_reserve_prices_one_ring_growth_transient():
+    """Hand-derived from the shape's fields, at a window where the reserve is
+    above the floor (llama-70b, 131072, 20 pins; alloc 1.0, score-free):
+      T       = chunk * vocab * 4            = 512 * 128256 * 4 = 262668288
+      ring    = (S + draft 5 + 1) * kvL      = 131078 * 4096    = 536895488
+      KV      = (20 pins + 1 transient) * ring                 = 11274805248
+      staging = 2 * region 131088 * kvL + 60 * tail 38 * kvL   = 1083211776
+      reserve = T + KV + staging                               = 12620685312
+    (12083789824 before R17: the KV term held 20 rings.) The cap is the KV term."""
+    p = _plan("llama-70b", 131072)
+    assert p.reserve_for(20) == 12620685312
+    assert p.kv_vram_cap(20) == 11274805248
+    assert p.capped_shape(20).kv_vram_cap_bytes == 11274805248
 
 
 @pytest.mark.parametrize("geo", GEOS)
@@ -102,7 +123,9 @@ def test_kv_cap_leaves_none_of_the_reserve_unused(geo, alloc):
     alloc_factor, so < 1.07 after it) and predict_peak_vram rounds (<= 0.5)."""
     S = 131072     # long enough that the whole KV exceeds the cap on both geometries
     p = _plan(geo, S, shape=shape_for(geo, kv_capacity_buckets=False, alloc_factor=alloc))
-    for k in (0, p.n_kv_layers // 4, p.n_kv_layers - 1):
+    # Not n - 1: there the pinned layers plus one ring-growth transient (R17)
+    # are the whole window's KV, so the cap cannot bind.
+    for k in (0, p.n_kv_layers // 4, p.n_kv_layers - 2):
         c = p.capped_shape(k)
         assert p.shape.kv_per_token * S > c.kv_vram_cap_bytes     # the cap binds
         assert abs(predict_peak_vram(c, S) - p.reserve_for(k)) <= 2
@@ -115,17 +138,19 @@ def test_kv_cap_leaves_none_of_the_reserve_unused(geo, alloc):
 #   G = 4096 / gcd(head_dim * 2, 4096);  tail = tail_keep 6 + 2 * G
 #   region = (window + draft 5 + 1) rounded up to G
 #   staging = 2 * region * kvL + (layers - pins) * tail * kvL
-#   kv_vram_cap = floor - T - staging
+#   kv_vram_cap = floor - T - staging   (above its clamp, pins+1 rings, here)
 # llama-70b, window 32768, 20 pins: kvL 4096, G 16, tail 38, region 32784
 #   staging = 2*32784*4096 + 60*38*4096 = 277905408;  cap = 3217522688
+#   (clamp: 21 * 32774 * 4096 = 2819088384 below it)
 # llama-1b, window 32768, 4 pins: kvL 2048, G 32, tail 70, region 32800
 #   staging = 2*32800*2048 + 12*70*2048 = 136069120;  cap = 3359358976
-# Derived window S (a multiple of 512, so region = S + G):
-#   T + pins*(S+6)*kvL + 2*(S+G)*kvL + (layers-pins)*tail*kvL <= floor
-#   S <= ((floor - T)/kvL - 6*pins - 2*G - (layers-pins)*tail) / (pins + 2)
-# llama-70b: (853376 - 120 - 32 - 2280) / 22 = 38679.3  -> 38400
-# llama-1b:  (1706752 - 24 - 64 - 840) / 6  = 284304    -> 284160
-ANCHORS = {"llama-70b": (3217522688, 38400), "llama-1b": (3359358976, 284160)}
+# Derived window S (a multiple of 512, so region = S + G). The KV term holds
+# the pins plus ONE ring-growth transient of a full window (R17):
+#   T + (pins+1)*(S+6)*kvL + 2*(S+G)*kvL + (layers-pins)*tail*kvL <= floor
+#   S <= ((floor - T)/kvL - 6*(pins+1) - 2*G - (layers-pins)*tail) / (pins + 3)
+# llama-70b: (853376 - 126 - 32 - 2280) / 23 = 36997.3  -> 36864  (38400 before R17)
+# llama-1b:  (1706752 - 30 - 64 - 840) / 7  = 243688.3  -> 243200 (284160 before R17)
+ANCHORS = {"llama-70b": (3217522688, 36864), "llama-1b": (3359358976, 243200)}
 
 
 @pytest.mark.parametrize("geo", GEOS)

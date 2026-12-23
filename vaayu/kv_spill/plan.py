@@ -66,12 +66,31 @@ class SpillPlan:
     def _pinned_kv_bytes(self, n_pinned: int) -> int:
         return n_pinned * self.cap_positions * self.kv_layer_bytes_per_token
 
+    def _growth_transient_bytes(self, n_pinned: int) -> int:
+        """ONE resident ring's growth transient: while a ring grows, its old
+        buffer lives beside the new one, and the old one can hold up to a full
+        window of one layer. Priced INSIDE the KV cap, not in staging (staging
+        is subtracted from the cap). Spec §6.2: the reserve holds pinned KV +
+        transients + staging; §6.3: the spill decision counts capacity
+        including the growth transient (SpillKVCache's controller does). It is
+        charged on top of the logits transient rather than assumed to hide
+        under it: on some geometry kvL x cap_positions need not be the smaller
+        of the two. 0 when every layer is pinned (spill is OFF then)."""
+        if n_pinned >= self.n_kv_layers:
+            return 0
+        return self.cap_positions * self.kv_layer_bytes_per_token
+
+    def _resident_kv_floor(self, n_pinned: int) -> int:
+        """The least resident KV the cap must allow: the pinned layers at full
+        window plus one ring-growth transient."""
+        return self._pinned_kv_bytes(n_pinned) + self._growth_transient_bytes(n_pinned)
+
     def reserve_for(self, n_pinned: int) -> int:
         """VRAM to keep free of weights when `n_pinned` layers' KV is resident."""
         # max(1, ...): a cap of 0 means UNCAPPED to VramShape; one byte means
         # "no resident KV".
         capped = replace(self.shape,
-                         kv_vram_cap_bytes=max(1, self._pinned_kv_bytes(n_pinned)),
+                         kv_vram_cap_bytes=max(1, self._resident_kv_floor(n_pinned)),
                          spill_staging_bytes=self.staging_bytes(n_pinned))
         return max(self.floor_bytes,
                    predict_peak_vram(capped, self.max_seq_len,
@@ -82,7 +101,8 @@ class SpillPlan:
 
     def kv_vram_cap(self, n_pinned: int) -> int:
         """Resident KV bytes the reserve has room for: at least the pinned
-        layers at full window, plus whatever the floor leaves over."""
+        layers at full window plus one ring-growth transient, plus whatever
+        the floor leaves over."""
         s = self.shape
         transient = predict_peak_vram(
             replace(s, kv_per_token=0, kv_constant_bytes=0),
@@ -90,12 +110,13 @@ class SpillPlan:
         cap = int(self.reserve_for(n_pinned) / s.alloc_factor - transient
                   - self.staging_bytes(n_pinned))
         if n_pinned < self.n_kv_layers:
-            # The closed form can land below the pinned bytes: by rounding, or
-            # when a short last chunk has a smaller logits transient than the
-            # max. Clamping up is safe because reserve_for already priced every
-            # prefill chunk with resident KV min(full_i, pinned bytes). At least
-            # 1, since 0 means uncapped.
-            cap = max(cap, 1, self._pinned_kv_bytes(n_pinned))
+            # The closed form can land below the pinned bytes plus transient:
+            # by rounding, or when a short last chunk has a smaller logits
+            # transient than the max. Clamping up is safe because reserve_for
+            # already priced every prefill chunk with resident KV
+            # min(full_i, pinned bytes + transient). At least 1, since 0 means
+            # uncapped.
+            cap = max(cap, 1, self._resident_kv_floor(n_pinned))
         return cap
 
     def capped_shape(self, n_pinned: int) -> VramShape:

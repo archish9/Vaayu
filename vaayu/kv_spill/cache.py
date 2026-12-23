@@ -52,7 +52,9 @@ class SpillState:
     tails: dict
 
     def close(self) -> None:
-        """Close the spill file (idempotent); the kernel frees its blocks."""
+        """Close the spill file if this state still owns it (idempotent); the
+        kernel frees its blocks. A file taken over by from_spill_state is the
+        cache's to release."""
         if self.file is not None:
             self.file.close()
 
@@ -327,7 +329,12 @@ class SpillKVCache(FP8DynamicCache):
         """Length-only on resident layers and on a spilled layer's tail. Below
         a spilled layer's written watermark: drain its writes, move the
         watermark down to the block holding max_length, and reload the
-        partial block into the tail. Never returns a position >= max_length."""
+        partial block into the tail. Never returns a position >= max_length.
+
+        Each layer's state moves as one step once its reload has succeeded,
+        so a crop that raises part-way leaves every layer exact at the length
+        it reports (some cropped, some not: ragged, as after an aborted
+        forward, which the pool crops to the minimum)."""
         n = int(max_length)
         for i in sorted(self._spilled):
             sub = self._submitted[i]
@@ -342,6 +349,7 @@ class SpillKVCache(FP8DynamicCache):
                 tk[..., :n - new_sub, :].copy_(rk)
                 tv[..., :n - new_sub, :].copy_(rv)
             self._submitted[i] = new_sub
+            self._seq_len[i] = min(self._seq_len[i], n)
         super().crop(max_length)
 
     def crop_front(self, keep_len: int) -> None:
@@ -444,16 +452,23 @@ class SpillKVCache(FP8DynamicCache):
 
     @classmethod
     def from_spill_state(cls, state: SpillState, config=None) -> "SpillKVCache":
-        """A cache owning `state`'s file, its spilled layers set up (tails on
-        the I/O device) and its resident layers empty, ready for the caller
-        to `update` them back in. Do not close `state` while the cache lives."""
+        """A cache that TAKES OVER `state`'s file (`state.file` becomes None,
+        so a second cache cannot write into the same regions and
+        `state.close()` no longer closes it), its spilled layers set up (tails
+        on the I/O device) and its resident layers empty, ready for the caller
+        to `update` them back in. A state with spilled layers and no file
+        (already taken) is refused."""
+        if state.submitted and state.file is None:
+            raise ValueError(f"KV spill: this state has spilled layers "
+                             f"{sorted(state.submitted)} but no spill file (another cache "
+                             f"already took it over)")
         out = cls(io=state.io, pinned_layers=state.pinned_layers,
                   spill_order=state.spill_order, kv_vram_cap_bytes=state.kv_vram_cap_bytes,
                   grow_step=state.grow_step, tail_keep=state.tail_keep, config=config)
         if not state.submitted:
             return out
         lay, dev = state.layout, state.io.device
-        out._file, out._layout = state.file, lay
+        out._file, out._layout, state.file = state.file, lay, None
         for i in sorted(state.submitted):
             k0 = torch.zeros((1, lay.heads_k, 0, lay.dim_k), dtype=lay.dtype, device=dev)
             v0 = torch.zeros((1, lay.heads_v, 0, lay.dim_v), dtype=lay.dtype, device=dev)
