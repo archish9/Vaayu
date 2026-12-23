@@ -6,6 +6,8 @@ row (8 KV heads x 128), a Llama-1B-like row (8 x 64) and one whose K and V rows
 differ, so the region layout and the flush granularity are not one model's.
 """
 import errno
+import gc
+import inspect
 import os
 import queue
 import shutil
@@ -14,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 
 import pytest
 import torch
@@ -318,10 +321,8 @@ def test_host_ring_and_landing_bytes_match_the_plan(make_io, geo):
     io, plan = make_io(geo)
     kvL = plan.kv_layer_bytes_per_token
     assert plan.region_positions != plan.cap_positions       # the rounding is exercised
-    # The planner charges exactly host_ring_bytes() against RAM; at most one
-    # alignment pad per buffer on top.
-    slack = (P.READ_WINDOW + P.WRITE_SLOTS) * (P.IO_ALIGN - 1)
-    assert plan.host_ring_bytes() <= io.host_bytes <= plan.host_ring_bytes() + slack
+    # The planner charges exactly host_ring_bytes() against RAM.
+    assert io.host_bytes == plan.host_ring_bytes()
     assert io.landing_bytes == P.N_LANDING * plan.region_positions * kvL
     assert io.write_slot_positions % plan.granularity == 0
     assert io.write_slot_positions * kvL <= (plan.chunk + plan.granularity) * kvL
@@ -480,6 +481,51 @@ def test_end_forward_waits_for_a_read_in_flight(make_io, monkeypatch):
     assert active[0] == 0
 
 
+def test_slot_claims_follow_position_order(make_io, monkeypatch):
+    """A reader woken late from its slot wait must not lose the slot to a
+    reader holding a later position. Review repro: reader 0 slow to re-take the
+    lock after a slot-wait wakeup let reader 1 claim pos p's slot ahead of
+    pos p - READ_WINDOW, and acquire then waited for ever."""
+    src, first = inspect.getsourcelines(P_io.SpillIO._reader)
+    job_wait = next(first + i + 1 for i, line in enumerate(src) if "while not self._jobs" in line)
+
+    class SlowWake(threading.Condition):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            restore = self._acquire_restore
+
+            def slow(state):
+                fr = sys._getframe(2)               # slow -> Condition.wait -> its caller
+                if (threading.current_thread().name.endswith("read-0")
+                        and fr.f_code.co_name == "_reader" and fr.f_lineno != job_wait):
+                    time.sleep(0.01)                # an OS scheduling delay
+                return restore(state)
+            self._acquire_restore = slow
+
+    monkeypatch.setattr(P_io.threading, "Condition", SlowWake)
+    geo = "llama-1b-like"
+    io, plan = make_io(geo)                         # its locks are SlowWake now
+    f = io.new_file()
+    G, layers = plan.granularity, list(range(6 * P.READ_WINDOW))
+    refs = {L: _ref_kv(geo, plan.region_positions, L) for L in layers}
+    for L in layers:
+        _write_span(io, f, L, refs[L], 0, G)
+    io.drain_writes(f)
+    done, failure = threading.Event(), []
+
+    def forward():
+        try:
+            _forward(io, f, [(L, G) for L in layers], refs, between=lambda: time.sleep(0.002))
+        except BaseException as e:                  # surfaced below
+            failure.append(e)
+        done.set()
+
+    threading.Thread(target=forward, daemon=True).start()
+    assert done.wait(30), (f"forward stuck: next_acquire {io._next_acquire}, "
+                           f"slot_pos {io._slot_pos}, slot_state {io._slot_state}")
+    assert not failure, failure
+
+
 def test_acquire_out_of_order_is_refused(make_io):
     geo = "llama-1b-like"
     io, plan = make_io(geo)
@@ -519,6 +565,109 @@ def test_a_failed_write_surfaces_and_is_never_read_as_data(make_io, monkeypatch)
     g = io.new_file()                                        # a new file is unaffected
     _write_span(io, g, 0, ref, 0, n)
     _forward(io, g, [(0, n)], {0: ref})
+
+
+def test_a_stored_failure_keeps_no_caller_frame_alive(make_io, monkeypatch):
+    """The server freezes gc after load: an error stored on a long-lived object
+    must not collect the frames (and KV) of every caller it was raised into."""
+    geo = "llama-1b-like"
+    io, plan = make_io(geo)
+    f = io.new_file()
+    G = plan.granularity
+
+    def full(*a, **kw):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(P_io.os, "pwritev", full)
+    ref = _ref_kv(geo, plan.region_positions, 0)
+    _write_span(io, f, 0, ref, 0, G)
+    io.begin_reads(f, [(0, G)])
+
+    def caller(call):
+        kv = torch.zeros(1024)                      # stands for a request's KV
+        alive = weakref.ref(kv)
+        with pytest.raises(OSError) as e:
+            call()
+        assert e.value.errno == errno.ENOSPC
+        return alive
+
+    for call in (lambda: io.drain_writes(f, 0),                          # stored on the file
+                 lambda: io.submit_write(f, 0, 0, ref[0][:, :, :G], ref[1][:, :, :G]),
+                 lambda: io.acquire(0)):                                 # stored by a reader
+        alive = caller(call)
+        gc.collect()
+        assert alive() is None
+    io.end_forward()
+
+
+@pytest.mark.parametrize("geo,layers,device", [("llama-70b-like", 80, "cpu"),
+                                               ("llama-1b-like", 16, "cpu"),
+                                               ("llama-70b-like", 80, "cuda")])
+def test_a_decode_flush_never_waits_for_the_writer(make_io, monkeypatch, geo, layers, device):
+    """At decode every spilled layer's tail fills a block on the same token.
+    That whole flush fits the write area, so the caller never waits for the
+    drive (spec §6.5: no host sync on the decode path)."""
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA")
+    io, plan = make_io(geo, device=device, chunk=512)
+    f = io.new_file()
+    G, kvL = plan.granularity, plan.kv_layer_bytes_per_token
+    assert layers * G * kvL <= P.WRITE_SLOTS * (plan.chunk + G) * kvL   # 5 MiB / 1 MiB
+    hk, dk, hv, dv = GEOS[geo]
+    blocks = {L: (_rand_runs(hk, G, dk, 2 * L).unsqueeze(0).to(device),
+                  _rand_runs(hv, G, dv, 2 * L + 1).unsqueeze(0).to(device)) for L in range(layers)}
+    drive = threading.Event()
+    real = P_io.os.pwritev
+
+    def held(*a, **kw):                             # the first write sits behind the drive
+        if not drive.wait(2.0):
+            drive.set()
+        return real(*a, **kw)
+
+    monkeypatch.setattr(P_io.os, "pwritev", held)
+    start = 5 * G
+    t0 = time.perf_counter()
+    for L in range(layers):
+        io.submit_write(f, L, start, *blocks[L])
+    took = time.perf_counter() - t0
+    drive.set()
+    io.drain_writes(f)
+    assert took < 0.25, f"the flush waited {took:.3f} s for the writer (held 2 s)"
+    assert io.counters.write_wait_s == 0.0
+    for L in range(layers):
+        k, v = io.read_sync(f, L, start, G)
+        assert _same(k, blocks[L][0]) and _same(v, blocks[L][1]), L
+
+
+def test_write_area_is_reused_only_after_its_pwrite(make_io, monkeypatch):
+    """Three write areas' worth of writes while the writer is held: the caller
+    must wait for space (counted), and no write's bytes are reused before
+    they reach the file."""
+    geo = "llama-1b-like"
+    io, plan = make_io(geo)
+    f = io.new_file()
+    G, kvL = plan.granularity, plan.kv_layer_bytes_per_token
+    per_area = P.WRITE_SLOTS * (plan.chunk + G) * kvL // (G * kvL)
+    hk, dk, hv, dv = GEOS[geo]
+    spans = [(L, j * G) for L in range(6) for j in range(-(-3 * per_area // 6))]
+    blocks = {sp: (_rand_runs(hk, G, dk, 2 * i).unsqueeze(0),
+                   _rand_runs(hv, G, dv, 2 * i + 1).unsqueeze(0)) for i, sp in enumerate(spans)}
+    drive = threading.Event()
+    real = P_io.os.pwritev
+
+    def held(*a, **kw):
+        drive.wait(5.0)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(P_io.os, "pwritev", held)
+    threading.Timer(0.3, drive.set).start()
+    for (L, start), (k, v) in blocks.items():
+        io.submit_write(f, L, start, k, v)
+    io.drain_writes(f)
+    assert io.counters.write_wait_s >= 0.2              # it waited for the held writer
+    for (L, start), (k, v) in blocks.items():
+        k2, v2 = io.read_sync(f, L, start, G)
+        assert _same(k2, k) and _same(v2, v), (L, start)
 
 
 def test_counters_count_file_bytes_and_acquire_stalls(make_io, monkeypatch):

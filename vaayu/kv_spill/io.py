@@ -24,9 +24,14 @@ yet to record.
   slot's done-event. This happens in `acquire`, or earlier inside the previous
   `release`/`acquire` when the slot is already filled. `acquire` makes the
   current stream wait on the ready-event.
-* `submit_write` copies device views into a write slot on the current stream,
-  records the slot's event, then queues the job. The writer thread synchronizes
-  that event, then pwritev.
+* Readers claim slot s in position order (pos, pos + READ_WINDOW, ...): a
+  per-slot turn, so a reader woken late cannot lose its slot to a later one.
+* `submit_write` carves the write's bytes out of the write area (an oldest-first
+  ring; a decode flush of every spilled layer fits without waiting), copies
+  the device views there on the current stream, records an event, then queues
+  the job. The writer thread synchronizes that event, pwritev, frees the bytes.
+* A stored failure is re-raised as a fresh SpillIOError from it, never as the
+  stored instance, so no caller's frames attach to a long-lived object.
 """
 from __future__ import annotations
 
@@ -186,6 +191,18 @@ def _head_buffers(t: torch.Tensor, heads: int, n: int, dim: int, elem_bytes: int
     return [arr[h] for h in range(heads)]
 
 
+class SpillIOError(OSError):
+    """A spill read or write failed (now or earlier). Raised fresh each time,
+    from the stored original: re-raising the stored instance would chain every
+    caller's frames (and the KV they hold) onto it, and the server freezes gc."""
+
+
+def _fresh(stored: BaseException) -> SpillIOError:
+    code = getattr(stored, "errno", None)
+    msg = f"KV spill I/O failed: {stored!r}"
+    return SpillIOError(code, msg) if code else SpillIOError(msg)
+
+
 def _transfer(op, fd: int, buf, offset: int) -> None:
     """`op` (os.preadv or os.pwritev) over all of `buf`; OSError if it stops short."""
     mv = memoryview(buf).cast("B")
@@ -202,6 +219,7 @@ class SpillCounters:
     read_bytes: int = 0
     write_bytes: int = 0
     stall_s: float = 0.0
+    write_wait_s: float = 0.0       # host time blocked waiting for write-area space
     spilled_layers: int = 0
 
 
@@ -238,7 +256,7 @@ class SpillFile:
         if self._closed:
             raise ValueError("KV spill file is closed")
         if self._failed is not None:
-            raise self._failed
+            raise _fresh(self._failed) from self._failed
         base = self._regions.get(layer_idx)
         if base is None:
             if not create:
@@ -333,7 +351,7 @@ class SpillFile:
         with self._cv:
             self._pending[layer_idx] -= 1
             if error is not None and self._failed is None:
-                self._failed = error
+                self._failed = error.with_traceback(None)   # no thread frames kept
             self._cv.notify_all()
 
     def wait_writes(self, layer_idx: int | None = None) -> None:
@@ -344,7 +362,7 @@ class SpillFile:
                    else any(self._pending.values())):
                 self._cv.wait()
             if self._failed is not None:
-                raise self._failed
+                raise _fresh(self._failed) from self._failed
 
     def close(self) -> None:
         """Wait for queued writes and calls in progress, then close (idempotent).
@@ -360,7 +378,8 @@ class SpillFile:
 
 class SpillIO:
     """The per-model spill engine: a pinned host ring of READ_WINDOW layer
-    regions, WRITE_SLOTS write slots, N_LANDING landing buffers on `device`,
+    regions, a write area of WRITE_SLOTS x (chunk + granularity) positions
+    (allocated by bytes, per write), N_LANDING landing buffers on `device`,
     READER_THREADS readers and one writer. All of it is allocated here, at load,
     from the plan's figures. Call close() at unload: the threads hold it alive."""
 
@@ -373,9 +392,10 @@ class SpillIO:
         self._cuda = self.device.type == "cuda"
         kvL, g = plan.kv_layer_bytes_per_token, plan.granularity
         region = plan.region_positions * kvL
-        self.write_slot_positions = (plan.chunk + g) // g * g
-        self._arena = _HostArena([region] * READ_WINDOW + [(plan.chunk + g) * kvL] * WRITE_SLOTS,
-                                 pin=self._cuda)
+        self.write_slot_positions = (plan.chunk + g) // g * g    # the largest single write
+        self._warea_bytes = WRITE_SLOTS * (plan.chunk + g) * kvL
+        self._arena = _HostArena([region] * READ_WINDOW + [self._warea_bytes], pin=self._cuda)
+        self._warea = self._arena.buffers[READ_WINDOW]
         self.host_bytes = self._arena.nbytes
         self._landing = [torch.empty(region, dtype=torch.uint8, device=self.device)
                          for _ in range(N_LANDING)]
@@ -385,7 +405,6 @@ class SpillIO:
         if self._cuda:
             self._h2d = torch.cuda.Stream(device=self.device)
             self._slot_done = [torch.cuda.Event(blocking=True) for _ in range(READ_WINDOW)]
-            self._write_ev = [torch.cuda.Event(blocking=True) for _ in range(WRITE_SLOTS)]
             self._ready = [torch.cuda.Event() for _ in range(N_LANDING)]
             self._free = [torch.cuda.Event() for _ in range(N_LANDING)]
         self._free_recorded = [False] * N_LANDING
@@ -397,9 +416,11 @@ class SpillIO:
         self._inflight = 0                     # readers holding a job of some epoch
         self._slot_state = ["free"] * READ_WINDOW   # free | filling | filled | h2d
         self._slot_pos = [-1] * READ_WINDOW
+        self._slot_turn = list(range(READ_WINDOW))   # the position that may claim it next
         self._read_errors: dict[int, BaseException] = {}
-        self._wjobs: collections.deque = collections.deque()  # (file, layer, start, n, slot)
-        self._wfree = collections.deque(range(WRITE_SLOTS))
+        self._wjobs: collections.deque = collections.deque()  # (file, layer, start, n, bytes, ev)
+        self._wlive: collections.deque = collections.deque()  # (offset, size), oldest first
+        self._ev_pool: list = []                               # write events not in use
         self._stop = False
         # The caller's per-forward state.
         self._reads: list[tuple[int, int]] = []
@@ -474,6 +495,7 @@ class SpillIO:
         with self._cv:
             self._epoch += 1
             self._live = self._epoch
+            self._slot_turn = list(range(READ_WINDOW))
             self._jobs.extend((self._epoch, p, layer, n, file)
                               for p, (layer, n) in enumerate(reads))
             self._cv.notify_all()
@@ -488,7 +510,8 @@ class SpillIO:
                 epoch, pos, layer, n, f = self._jobs.popleft()
                 s = pos % READ_WINDOW
                 self._inflight += 1
-                while self._live == epoch and self._slot_state[s] not in ("free", "h2d"):
+                while self._live == epoch and not (
+                        self._slot_turn[s] == pos and self._slot_state[s] in ("free", "h2d")):
                     self._cv.wait()
                 if self._live != epoch:
                     self._inflight -= 1
@@ -496,6 +519,7 @@ class SpillIO:
                     continue
                 synced = self._slot_state[s] == "free"
                 self._slot_state[s] = "filling"
+                self._slot_turn[s] = pos + READ_WINDOW
             error = None
             try:
                 if not synced:
@@ -510,7 +534,7 @@ class SpillIO:
             with self._cv:
                 self._inflight -= 1
                 if self._live == epoch and error is not None:
-                    self._read_errors[pos] = error
+                    self._read_errors[pos] = error.with_traceback(None)
                 if not synced:
                     self._slot_state[s] = "h2d"
                 elif self._live == epoch:
@@ -581,7 +605,7 @@ class SpillIO:
                 error = self._read_errors.get(p)
             self.counters.stall_s += time.perf_counter() - t0
             if error is not None:
-                raise error
+                raise _fresh(error) from error
             self._copy_in(p)
         b = p % N_LANDING
         self._held[p] = b
@@ -637,28 +661,56 @@ class SpillIO:
         file._check_span(start, n)
         if n == 0:
             return
+        need = n * lay.bytes_per_position
         file._submitted(layer_idx)
+        waited = 0.0
         with self._cv:
-            while not self._wfree:
-                self._cv.wait()
-            w = self._wfree.popleft()
+            off = self._walloc(need)
+            if off is None:                       # only a write bigger than what is free
+                t0 = time.perf_counter()
+                while (off := self._walloc(need)) is None:
+                    self._cv.wait()
+                waited = time.perf_counter() - t0
+            area = (off, need)
+            self._wlive.append(area)
+            ev = None
+            if self._cuda:
+                ev = self._ev_pool.pop() if self._ev_pool else torch.cuda.Event(blocking=True)
+        self.counters.write_wait_s += waited
         try:
-            k_host, v_host = _packed_views(self._arena.buffers[READ_WINDOW + w], lay, n)
+            k_host, v_host = _packed_views(self._warea[off:off + need], lay, n)
             for h in range(lay.heads_k):
                 k_host[h].copy_(k_dev[0, h], non_blocking=self._cuda)
             for h in range(lay.heads_v):
                 v_host[h].copy_(v_dev[0, h], non_blocking=self._cuda)
-            if self._cuda:
-                self._write_ev[w].record(torch.cuda.current_stream(self.device))
+            if ev is not None:
+                ev.record(torch.cuda.current_stream(self.device))
         except BaseException:
             file._write_done(layer_idx, None)
             with self._cv:
-                self._wfree.append(w)
+                self._wlive.remove(area)
+                if ev is not None:
+                    self._ev_pool.append(ev)
                 self._cv.notify_all()
             raise
         with self._cv:
-            self._wjobs.append((file, layer_idx, start, n, w))
+            self._wjobs.append((file, layer_idx, start, n, area, ev))
             self._cv.notify_all()
+
+    def _walloc(self, need: int) -> int | None:
+        """Offset of `need` free bytes in the write area, or None. Writes free
+        oldest first, so the live bytes are one run, possibly wrapped. Every
+        size is a multiple of IO_ALIGN, so every offset is aligned. Holds _cv."""
+        if not self._wlive:
+            return 0 if need <= self._warea_bytes else None
+        tail = self._wlive[0][0]
+        last_off, last_size = self._wlive[-1]
+        head = last_off + last_size
+        if last_off >= tail:                          # live bytes: [tail, head)
+            if self._warea_bytes - head >= need:
+                return head
+            return 0 if tail >= need else None
+        return head if tail - head >= need else None  # live: [tail, end) + [0, head)
 
     def _writer(self) -> None:
         while True:
@@ -667,18 +719,21 @@ class SpillIO:
                     self._cv.wait()
                 if not self._wjobs:
                     return                        # stopped, and every write is done
-                f, layer, start, n, w = self._wjobs.popleft()
+                f, layer, start, n, area, ev = self._wjobs.popleft()
             error = None
             try:
-                if self._cuda:
-                    self._write_ev[w].synchronize()          # the D2H has landed
-                k, v = _packed_views(self._arena.buffers[READ_WINDOW + w], self._layout, n)
+                if ev is not None:
+                    ev.synchronize()                         # the D2H has landed
+                off, need = area
+                k, v = _packed_views(self._warea[off:off + need], self._layout, n)
                 f.write_runs(layer, start, n, k, v)
             except BaseException as e:
                 error = e
             f._write_done(layer, error)
             with self._cv:
-                self._wfree.append(w)
+                self._wlive.remove(area)
+                if ev is not None:
+                    self._ev_pool.append(ev)
                 self._cv.notify_all()
 
     def drain_writes(self, file: SpillFile, layer_idx: int | None = None) -> None:
@@ -708,7 +763,7 @@ class SpillIO:
             return
         self.end_forward()
         with self._cv:
-            while self._wjobs or len(self._wfree) < WRITE_SLOTS:
+            while self._wjobs or self._wlive:
                 self._cv.wait()
             self._stop = True
             self._cv.notify_all()
