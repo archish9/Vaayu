@@ -102,6 +102,22 @@ See [the server reference](server.md#safe_prefix_chain-how-long-a-context-can-be
 On models where the memory reserved for long requests is large, Vaayu lends the unused part
 to the expert cache while shorter requests run. This is automatic.
 
+## 3d. `KV_SPILL`
+
+`KV_SPILL`, **default `"auto"`**. It helps a **dense model bigger than VRAM**, one whose layers
+stream from disk: the KV cache of the unpinned layers moves to the SSD, so more layers stay in
+VRAM, or the context grows. The speeds below are from a test rig that imitated the feature (an
+"oracle"), not from the shipped feature
+(`docs/2026-12-22-MFLASHKV-ORACLE-RESULTS.md`, Llama-3.3-70B at `MAX_SEQ_LEN = 32768`): 4.217
+seconds per token without spill; at best 2.994 (−29.0 %, all KV memory given to layers and no
+read cost); 3.859 (−8.5 %) while reading back a full 32k context. MoE models lost or gained
+nothing there, so spill is **always off for MoE**. `KV_SPILL_DIR` (default
+`~/.cache/vaayu/kv-spill`) **must be on an SSD, not tmpfs**. To turn it off, set
+`KV_SPILL = False`. It is also forced off when `MAX_BATCH_SIZE > 1`, with a weighted
+`DRAFTER_MODEL_PATH`, with `ENABLE_KV_PERSIST`, and with `PREFILL_CHUNK_SIZE = 0`. The log has
+one `[Vaayu-Spill]` line saying `ON` or `OFF` and why, `env.json` records the same under
+`kv_spill`, and each `requests.jsonl` row carries the request's spill reads, writes and waits.
+
 ## 4. `kv_cache_mode`
 
 `KV_CACHE_MODE`, **default `"auto"`. Leave it.** `"auto"` and `"bf16"` are the same.

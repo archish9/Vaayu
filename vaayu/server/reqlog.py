@@ -185,6 +185,27 @@ def decode_block(before: dict, after: dict, tokens: int) -> dict:
     }
 
 
+def kv_spill_block(before: dict | None, after: dict | None) -> dict | None:
+    """The `kv_spill` object of one row, from two `model.kv_spill_counters()`
+    readings; None when either side is None (spill off, or unreadable).
+
+    The bytes and the two waits are monotonic, so they are `after` minus
+    `before`: `stall_s` is the time forwards waited for a spill read,
+    `write_wait_s` the time the host was blocked on a full write area.
+    `spilled_layers` is a gauge, `after`'s value: every forward sets it, so on a
+    request that ran no forward it still describes the previous one.
+    """
+    if before is None or after is None:
+        return None
+    return {
+        "read_gb": round((after["read_bytes"] - before["read_bytes"]) / 1e9, 3),
+        "write_gb": round((after["write_bytes"] - before["write_bytes"]) / 1e9, 3),
+        "stall_s": round(after["stall_s"] - before["stall_s"], 3),
+        "write_wait_s": round(after["write_wait_s"] - before["write_wait_s"], 3),
+        "spilled_layers": after["spilled_layers"],
+    }
+
+
 def error_block(exc) -> dict | None:
     """`{type, message, traceback}` for a failed request, or None."""
     if exc is None:

@@ -209,6 +209,8 @@ Every setting is a constant in [`config.py`](../vaayu/server/config.py). Overrid
 | `KV_PERSIST_SYNC` | `False` | flush each entry to disk at once (safer on power loss, slower) |
 | `MAX_SEQ_LEN` | `None` | context size. `None` picks the largest that fits ([tuning](TUNING.md#3c-max_seq_len)) |
 | `PREFILL_CHUNK_SIZE` | `512` | prompt tokens processed per step |
+| `KV_SPILL` | `"auto"` | dense models on CUDA only: keep part of the KV cache on the SSD so more layers stay in VRAM or the context grows. `False` turns it off ([tuning](TUNING.md#3d-kv_spill)) |
+| `KV_SPILL_DIR` | `None` | where the spill file goes; `None` means `~/.cache/vaayu/kv-spill`. Must be on an SSD, not tmpfs |
 | `KV_CACHE_MODE` | `"auto"` | leave as is. `"fp16"` turns the prefix cache off |
 | `ATTN_IMPLEMENTATION` | `None` | `None` prefers `flash_attention_2`, then `sdpa`, then `eager` |
 | `DRAFTER_MODEL_PATH` | `None` | small draft model for speculative decoding |

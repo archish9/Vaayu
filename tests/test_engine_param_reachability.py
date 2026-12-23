@@ -49,6 +49,8 @@ SERVER_EXPOSED = {
     "pin_engine_threads",
     "decode_top_k",
     "decode_top_k_budget",
+    "kv_spill",
+    "kv_spill_dir",
 }
 
 # Declined on purpose. The reason is the deliverable -- §8 requires the decision
@@ -69,12 +71,6 @@ SERVER_DELIBERATELY_NOT_EXPOSED = {
                          "it with a warning; the no-cudagraph mode measured 24-35 % slower "
                          "on Qwen3-Next (row 36)",
     "prefetching": "loader plumbing with no measured operator reason to turn off",
-    # NOT a decline: banked until the dense KV spill plan's Task 9 adds the
-    # ServerConfig knobs (KV_SPILL / KV_SPILL_DIR) and moves both to SERVER_EXPOSED.
-    "kv_spill": "not yet reachable: engine side only (KV spill Task 6); Task 9 adds the "
-                "ServerConfig knob and moves it to SERVER_EXPOSED",
-    "kv_spill_dir": "not yet reachable: engine side only (KV spill Task 6); Task 9 adds the "
-                    "ServerConfig knob and moves it to SERVER_EXPOSED",
 }
 
 

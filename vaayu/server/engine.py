@@ -604,7 +604,7 @@ class EngineHandle:
                            tokens: int = 0, finish: str = "error",
                            ttft_s=None, hits_before: int = 0,
                            matched_before: int = 0, error=None,
-                           batch=None, meter=None) -> None:
+                           batch=None, meter=None, spill_before=None) -> None:
         """One `requests.jsonl` row. Called from a `finally`, so it runs on the
         success path, the raise path, and the client-disconnect path alike --
         which is the point: audit item 9 was that a failed request left a REQ
@@ -666,6 +666,8 @@ class EngineHandle:
                 # How much of the prompt the hit covered: `prefix_hit` alone reads
                 # True for a 1-token match (S19 ii). Batch-wide under N>1, like it.
                 "prefix_match_tokens": prefix_match_tokens,
+                "kv_spill": reqlog.kv_spill_block(spill_before,
+                                                  self._spill_counters()),
                 "ttft_s": ttft_s,
                 "wall_s": wall,
                 "tokens": tokens,
@@ -704,6 +706,14 @@ class EngineHandle:
         """Prompt tokens the prefix cache has matched, summed over every hit."""
         pc = getattr(self.model, "_prefix_cache", None)
         return getattr(pc, "matched_tokens", 0) if pc is not None else 0
+
+    def _spill_counters(self) -> "dict | None":
+        """`model.kv_spill_counters()`, None with spill off. Never raises: it is
+        read on the request path, outside the row's own try."""
+        try:
+            return self.model.kv_spill_counters()
+        except Exception:                        # noqa: BLE001 -- logging only
+            return None
 
     def resolve_thinking(self, req) -> bool:
         """The request's choice if it made one, else the server's."""
@@ -897,6 +907,7 @@ class EngineHandle:
             except Exception:                   # noqa: BLE001 -- logging only
                 pass
         matched_before = self._prefix_matched()
+        spill_before = self._spill_counters()
         snap_before = reqlog.snapshot(self.model)
         row = {"tokens": 0, "finish": "error", "error": None}
         # Same defaults, and for the same reason, as stream()'s below: prepare()
@@ -1043,7 +1054,7 @@ class EngineHandle:
                 prompt_tokens=len(prompt_ids), cap=cap, snap_before=snap_before,
                 tokens=row["tokens"], finish=row["finish"],
                 hits_before=hits_before, matched_before=matched_before,
-                error=row["error"], meter=meter,
+                spill_before=spill_before, error=row["error"], meter=meter,
                 # Set = a token existed (the stopping criteria ran after it).
                 # None = the request never reached one: a raise or a refusal.
                 ttft_s=(clock.t - started) if clock.t is not None else None)
@@ -1084,6 +1095,7 @@ class EngineHandle:
             except Exception:                   # noqa: BLE001 -- logging only
                 pass
         matched_before = self._prefix_matched()
+        spill_before = self._spill_counters()
         snap_before = reqlog.snapshot(self.model)
         row = {"tokens": 0, "finish": "error", "error": None, "ttft_s": None}
         # Defaults for the `finally` below, in case `prepare()` itself raises
@@ -1309,7 +1321,7 @@ class EngineHandle:
                 prompt_tokens=len(prompt_ids), cap=cap, snap_before=snap_before,
                 tokens=row["tokens"], finish=row["finish"], ttft_s=row["ttft_s"],
                 hits_before=hits_before, matched_before=matched_before,
-                error=row["error"], meter=meter)
+                spill_before=spill_before, error=row["error"], meter=meter)
 
     async def run_batch(self, jobs):
         """Drive ONE batched_generate over `jobs`, fanning tokens to each queue.
@@ -1352,6 +1364,7 @@ class EngineHandle:
         started = time.time()
         hits_before = self._prefix_hits()
         matched_before = self._prefix_matched()
+        spill_before = self._spill_counters()
         snap_before = reqlog.snapshot(self.model)
         n = len(jobs)
         members = [getattr(j, "session_key", None) for j in jobs]
@@ -1589,6 +1602,7 @@ class EngineHandle:
                         snap_before=snap_before, tokens=row["tokens"],
                         finish=row["finish"], ttft_s=ttft[i],
                         hits_before=hits_before, matched_before=matched_before, error=row["error"],
+                        spill_before=spill_before,
                         # `getattr`, like `members` above: this expression sits
                         # OUTSIDE _write_request_row's own try, on the
                         # generation path's exit, so it must not be the thing

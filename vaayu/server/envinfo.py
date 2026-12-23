@@ -612,6 +612,10 @@ def collect(model, config, warnings=()) -> dict:
         data["model"] = _model_section(c, model)
         data["budgets"] = _budgets_section(c, model)
         data["speculative"] = _speculative_section(c, model)
+        # Was KV spill on, and if not why. The dir and reason can name paths;
+        # the scrub below redacts them.
+        data["kv_spill"] = c.safe("model.kv_spill_status",
+                                  lambda: dict(model.kv_spill_status))
     data["collect_errors"] = c.errors
     # Scrub LAST, over the whole tree: collect_errors and warnings are prose
     # that can embed a path (an exception's message, an engine warning

@@ -36,6 +36,8 @@ def main() -> int:
         kv_persist_sync=config.KV_PERSIST_SYNC,
         auto_prefix_match=config.AUTO_PREFIX_MATCH,
         max_seq_len=config.MAX_SEQ_LEN,
+        kv_spill=config.KV_SPILL,
+        kv_spill_dir=config.KV_SPILL_DIR,
         enable_expert_usage=config.ENABLE_EXPERT_USAGE,
         attn_implementation=config.ATTN_IMPLEMENTATION,
         prefix_sessions=config.PREFIX_SESSIONS,

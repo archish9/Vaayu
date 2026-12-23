@@ -335,6 +335,29 @@ AUTO_PREFIX_MATCH = True
 # layer now streams from disk on every token. Neither degrades quietly.
 MAX_SEQ_LEN = None
 
+# Dense KV spill: the KV of the transformer layers that are not pinned lives on
+# the NVMe and streams back each forward, so more layers stay pinned, or the
+# context grows. "auto" lets the startup gate decide: dense, CUDA, a chunked
+# prefill, no weighted drafter, no ENABLE_KV_PERSIST, something to free, and a
+# usable spill directory. MoE is always off (measured no gain), and so is
+# MAX_BATCH_SIZE > 1 (spill is N=1 only). True is the same as "auto"; False
+# turns it off.
+#
+# Cost of getting it wrong. All speeds are ORACLE measurements of a test rig,
+# not of this feature (docs/2026-12-22-MFLASHKV-ORACLE-RESULTS.md), on
+# Llama-3.3-70B at MAX_SEQ_LEN=32768: without spill 4.217 s/token; the ceiling
+# with all KV reservation freed (the oracle's max-pins arm, zero read cost --
+# what spill can approach at short context) 2.994 (-29.0 %); strict
+# layer-gated spill of a full 32k context 3.859 (-8.5 %). With MAX_SEQ_LEN
+# unset, False keeps an 8,192-token window where spill re-derives a larger one;
+# that it does so at the same speed is NOT measured -- acceptance must show it.
+KV_SPILL = "auto"
+
+# Where the spill file goes. None is ~/.cache/vaayu/kv-spill (under
+# $XDG_CACHE_HOME if set). Must be on an SSD, not tmpfs: the gate refuses a RAM
+# filesystem or a rotational disk and leaves spill off, saying why.
+KV_SPILL_DIR = None
+
 # Tokens per prefill chunk. 512 is measured best; smaller costs TTFT
 # (+24.7% MoE, +213% dense at 128) and buys nothing.
 PREFILL_CHUNK_SIZE = 512

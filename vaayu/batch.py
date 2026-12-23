@@ -542,6 +542,11 @@ def compute_and_store_batching_hint(model) -> dict:
     (CLAUDE.md §5 -- warn, do not degrade silently; D3 -- a diagnostic must not
     itself be the crash). Returns the static part of the wire payload.
     """
+    # KV spill serves one stream at a time, so no width-2 dry-run on a spill load.
+    if getattr(model, "_kv_spill_plan", None) is not None:
+        model._batching_helps = False
+        model._batching_reason = "KV spill is on, and spill is N=1 only"
+        return {"helps": False, "reason": model._batching_reason}
     try:
         is_moe = bool(getattr(model, "is_moe", False))
         geo = getattr(model, "_moe_geometry", None)

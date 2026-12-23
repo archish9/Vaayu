@@ -78,6 +78,11 @@ class ServerConfig:
     # floor -- the shipped path. A SHORTER value hands VRAM back to the expert
     # cache; above S_max the load refuses outright rather than degrading.
     max_seq_len: int | None = None
+    # Dense KV spill (see config.py's KV_SPILL). "auto" here although vaayu_base
+    # defaults it False; forced off when max_batch_size > 1.
+    kv_spill: bool | str = "auto"
+    # None is ~/.cache/vaayu/kv-spill. Must be on an SSD, not tmpfs.
+    kv_spill_dir: str | None = None
     # SCHED_IDLE spinners that hold the CPU package out of deep idle while a
     # generation runs: "auto" (every detected E-core), an int, or False. Off
     # costs ~21 % of Qwen3-235B's decode (row 27); on costs one E-core's power
@@ -568,7 +573,8 @@ def _refusal_row(engine, req, exc_type, message, *, stream: bool,
             "max_tokens": getattr(req, "max_tokens", None),
             "temperature": getattr(req, "temperature", None),
             "tools": len(getattr(req, "tools", None) or []),
-            "prefix_hit": None, "prefix_match_tokens": None, "ttft_s": None, "wall_s": 0.0,
+            "prefix_hit": None, "prefix_match_tokens": None, "kv_spill": None,
+            "ttft_s": None, "wall_s": 0.0,
             "tokens": 0, "finish": finish,
             "decode_tok_s": None,
             "decode": None,
@@ -740,7 +746,11 @@ def safe_prefix_chain_payload(model, max_seq_len: int) -> dict:
     costs whatever fixed-size state its cache carries -- so the uncompressed
     branch charges `fixed_bytes_per_entry` from the pool on top. If the packing ratio cannot be
     computed it falls back to 1.0 (uncompressed, the conservative worst case),
-    reported as ratio_source "analytic_unpacked". Total (never raises), like
+    reported as ratio_source "analytic_unpacked".
+
+    With KV spill on, spilled layers live on disk, so a chain is priced by
+    `SpillPlan.pooled_entry_bound` (uncompressed, also under PREFIX_COMPRESS)
+    instead of bytes/token. Total (never raises), like
     `batching_hint_payload`: /health must never be the thing that fails.
     """
     window = int(max_seq_len)
@@ -777,6 +787,25 @@ def safe_prefix_chain_payload(model, max_seq_len: int) -> dict:
         if not per_token_full > 0:
             return _out("pooled_kv_cost_unknown")
         d["pooled_kv_bytes_per_token"] = per_token_full
+        plan = getattr(model, "_kv_spill_plan", None)
+        if plan is not None:
+            n_pinned = len(model._kv_spill_pinned)
+            d["packing_ratio"] = 1.0
+            d["ratio_source"] = "analytic" if bits is None else "analytic_unpacked"
+            conc["prefix_sessions"] = sessions
+            share = budget // sessions
+            # The bound is min(n x all layers' rate, constant): if the whole
+            # window does not fit the share, only the linear term can.
+            if plan.pooled_entry_bound(n_pinned, window) <= share:
+                pool_tokens = window
+            else:
+                pool_tokens = int(share // (plan.kv_layer_bytes_per_token
+                                            * plan.n_kv_layers))
+            if pool_tokens < 1:
+                return _out("prefix_pool_below_one_session")
+            chain_bytes = plan.pooled_entry_bound(n_pinned, window)
+            return _out("derived", tokens_per_session=pool_tokens,
+                        chains=int(budget // chain_bytes) if chain_bytes > 0 else None)
         ratio, source = 1.0, "analytic"
         if bits is not None:
             try:
@@ -874,6 +903,8 @@ def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
                           "recovery is a re-download. Set DELETE_ORIGINAL = False "
                           "in vaayu/server/config.py to keep them.")
                 print(f"[Vaayu-Server] loading {config.model_path} ...")
+                if config.max_batch_size > 1 and config.kv_spill is not False:
+                    print("[Vaayu-Spill] OFF: MAX_BATCH_SIZE > 1 (spill is N=1 only)")
                 t0 = time.time()
                 model = AutoModel.from_pretrained(
                     config.model_path,
@@ -892,6 +923,8 @@ def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
                     kv_persist_sync=config.kv_persist_sync,
                     auto_prefix_match=config.auto_prefix_match,
                     max_seq_len=config.max_seq_len,
+                    kv_spill=(False if config.max_batch_size > 1 else config.kv_spill),
+                    kv_spill_dir=config.kv_spill_dir,
                     enable_expert_usage=config.enable_expert_usage,
                     attn_implementation=config.attn_implementation,
                     ram_cache_budget=config.ram_cache_budget,

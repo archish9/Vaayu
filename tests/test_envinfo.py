@@ -80,6 +80,9 @@ def _model(*, is_moe, style=None, forward=None, delivery=None, strategy=_Strateg
     # a fake that omits it would be testing a shape that cannot occur.
     m.speculative_status = {"requested": None, "draft_tokens": 5,
                             "active": False, "refused_because": None}
+    m.kv_spill_status = {"requested": False, "on": False,
+                         "reason": "KV_SPILL is False", "pinned": None,
+                         "max_seq_len": None, "dir": None}
     return m
 
 

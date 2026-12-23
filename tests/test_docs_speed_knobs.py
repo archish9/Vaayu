@@ -12,7 +12,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.mark.parametrize("knob", [
-    "DECODE_TOP_K", "DECODE_TOP_K_BUDGET", "KEEP_AWAKE", "PIN_ENGINE_THREADS"])
+    "DECODE_TOP_K", "DECODE_TOP_K_BUDGET", "KEEP_AWAKE", "PIN_ENGINE_THREADS",
+    "KV_SPILL"])
 def test_speed_knob_has_a_row_in_server_md(knob):
     text = (ROOT / "documentation" / "server.md").read_text()
     assert f"\n| `{knob}` |" in text, f"no server.md §3 row for {knob}"
