@@ -20,6 +20,7 @@ REASON_NOT_CUDA = "not a CUDA load"
 REASON_NOT_BF16_RING = "KV cache is not the plain bf16 ring ({detail})"
 REASON_NOT_UNIFORM = "attention is not uniform across layers"
 REASON_NO_LAYOUT = "KV layout not derivable from config"
+REASON_UNCHUNKED = "PREFILL_CHUNK_SIZE=0 (unchunked prefill)"
 REASON_KV_PERSIST = "ENABLE_KV_PERSIST is on"
 REASON_DRAFTER = "a weighted drafter is configured"
 REASON_AT_FLOOR = "the KV reserve is already at the floor (nothing to free)"
@@ -140,6 +141,7 @@ class SpillGateInputs:
     cache_detail: str
     uniform_attention: bool
     layout_derivable: bool
+    prefill_chunk_size: int
     enable_kv_persist: bool
     drafter_model_path: str | None
     requested_max_seq_len: int | None
@@ -168,6 +170,10 @@ def _refusal(inp: SpillGateInputs) -> str | None:
         return REASON_NOT_UNIFORM
     if not inp.layout_derivable:
         return REASON_NO_LAYOUT
+    # The ring's grow_step, the plan's chunk transient, the write area and the
+    # tail all assume a chunked prefill (grow_step 0 divides by zero).
+    if inp.prefill_chunk_size <= 0:
+        return REASON_UNCHUNKED
     if inp.enable_kv_persist:
         return REASON_KV_PERSIST
     if inp.drafter_model_path:

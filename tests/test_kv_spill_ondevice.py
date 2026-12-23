@@ -14,7 +14,9 @@ spill ON. The prefix pool stays OFF (parking / restoring a spill cache is Task
 8's). `model._kv_spill_force` (test-only, no __init__ parameter) makes the
 named non-pinned layers spill from their first update. "Forced" below is every
 layer that is not pinned, read off the load (`_kv_spill_order`), never a layer
-count.
+count; every other size (crop point, natural-spill cap, ring-growth prompt) is
+derived from the load's chunk, flush granularity and plan, so the file runs
+unchanged on another dense checkpoint (Task 10 re-runs it on the 70B).
 
 The bar, from the user: forced-spill output is BITWISE identical -- logits
 compared with torch.equal, never with a tolerance -- to the same load
@@ -23,11 +25,18 @@ premise from the spill I/O counters: a forced arm wrote and read spill bytes,
 an unforced arm moved none. Without that, a cache that never spills would pass
 every equality trivially.
 
-ONE model alive at a time: `_Loads` tears the previous load down (SpillIO
-closed, references dropped, gc, empty_cache) and checks nothing is left on the
-device before the next load, so a reference load never plans against VRAM
-another model holds.
+The spill triggers covered: forced from token 0 (prefill, decode, verify
+bursts and their crops, a crop BELOW the written watermark called outside
+inference mode as the engine's callers do), the cap controller spilling layers
+that already hold data in the middle of a request, and a resident ring growing
+across a grow_step boundary during decode while decode graphs replay.
+
+ONE model alive at a time: `_Loads` tears the previous load down (warm-up
+thread joined, SpillIO closed, references dropped, gc, empty_cache) and checks
+nothing is left on the device before the next load, so a reference load never
+plans against VRAM another model holds.
 """
+import dataclasses
 import gc
 import os
 
@@ -43,7 +52,12 @@ pytestmark = pytest.mark.skipif(
 STEPS = 64                 # one-token forwards after the prefill
 GRAPH_STEPS = 8
 CROP_STEPS = 16
+CROP_TO = 37               # a position below the written watermark, inside a flush block
 PROMPT_TOKENS = 700        # about two prefill chunks at the default 512
+GROW_MARGIN = 4            # the ring-growth prompt ends this many positions short of 2 chunks
+GROW_STEPS = 16            # ... and decodes past that boundary
+
+_UNCHUNKED = "PREFILL_CHUNK_SIZE=0 (unchunked prefill)"
 
 _BLOCK = '''def scale_{i}(values, factor):
     """Return every value multiplied by factor, then shifted by {i}."""
@@ -61,6 +75,7 @@ _KINDS = {
     "on": dict(kv_spill="auto", use_prompt_lookup=False),
     "on_lookup": dict(kv_spill="auto", use_prompt_lookup=True),
     "off": dict(kv_spill=False, use_prompt_lookup=False),
+    "unchunked": dict(kv_spill="auto", use_prompt_lookup=False, prefill_chunk_size=0),
 }
 
 
@@ -95,10 +110,15 @@ class _Loads:
         m, self.model, self.kind = self.model, None, None
         if m is None:
             return
+        # The load's NVMe warm-up thread holds the model until it has read its
+        # layers (measured: a model torn down before it finishes survives del + gc).
+        t = getattr(m, "_warmup_thread", None)
+        if t is not None:
+            t.join()
         io = getattr(m, "_kv_spill_io", None)
         if io is not None:
             io.close()
-        del m, io
+        del m, io, t
         gc.collect()
         # cuBLAS keeps one workspace per (handle, stream) for the life of the process,
         # allocated through the caching allocator: measured 8,519,680 B per stream a
@@ -133,27 +153,33 @@ def _forced(model):
     return layers
 
 
-def _prompt_ids(model):
+def _prompt_ids(model, exact=None):
+    """About PROMPT_TOKENS tokens of Python, or exactly `exact` tokens. Two prefill
+    chunks either way, the second one partial."""
     tok = model.tokenizer
+    want = PROMPT_TOKENS if exact is None else exact
     body, i = "", 0
     while True:
         body += _BLOCK.format(i=i)
         ids = tok(body + _TAIL.format(i=i + 1), return_tensors="pt")["input_ids"]
-        if ids.shape[1] >= PROMPT_TOKENS:
+        if ids.shape[1] >= want:
             break
         i += 1
+    if exact is not None:
+        ids = ids[:, :exact]
     chunk = model.prefill_chunk_size
-    # Premise: exactly two prefill chunks, the second one partial.
     assert chunk < ids.shape[1] < 2 * chunk, (ids.shape[1], chunk)
     return ids.to(model.running_device)
 
 
 class _Arm:
     """Sets `_kv_spill_force` for one arm and checks its premise from the spill I/O
-    counters on exit: a forced arm moved bytes both ways, an unforced arm none."""
+    counters on exit: a forced arm moved bytes both ways and spilled exactly the
+    forced layers; a natural arm (nothing forced, cap lowered) moved bytes both
+    ways and spilled some non-pinned layers; any other arm moved none."""
 
-    def __init__(self, model, force):
-        self.model, self.force = model, tuple(force)
+    def __init__(self, model, force, natural=False):
+        self.model, self.force, self.natural = model, tuple(force), natural
 
     def __enter__(self):
         c = self.model._kv_spill_io.counters
@@ -167,13 +193,16 @@ class _Arm:
             return False
         c = self.model._kv_spill_io.counters
         wrote, read = c.write_bytes - self.w0, c.read_bytes - self.r0
-        print(f"[t7] arm force={self.force}: spill wrote {wrote} B, read {read} B, "
-              f"spilled_layers={c.spilled_layers}")
-        if self.force:
+        print(f"[t7] arm force={self.force} natural={self.natural}: spill wrote {wrote} B, "
+              f"read {read} B, spilled_layers={c.spilled_layers}")
+        if self.force or self.natural:
             assert wrote > 0 and read > 0, (
-                f"the forced arm moved no spill bytes (wrote {wrote}, read {read}): the "
-                f"spill cache is not in the forward path")
-            assert c.spilled_layers == len(self.force), (c.spilled_layers, self.force)
+                f"the arm moved no spill bytes (wrote {wrote}, read {read}): the spill "
+                f"cache is not in the forward path")
+            if self.force:
+                assert c.spilled_layers == len(self.force), (c.spilled_layers, self.force)
+            else:
+                assert 0 < c.spilled_layers <= len(_forced(self.model)), c.spilled_layers
         else:
             assert wrote == 0 and read == 0, (
                 f"the unforced arm spilled (wrote {wrote}, read {read}); the comparison "
@@ -193,17 +222,27 @@ def _step(model, kv, tok):
     return model.forward(input_ids=tok, past_key_values=kv, use_cache=True, return_dict=True)
 
 
-def _manual_greedy_logits(model, ids, steps):
+def _ring_caps(kv):
+    return [t.shape[-2] for t in kv.key_cache]
+
+
+def _manual_greedy_logits(model, ids, steps, record=None):
     """Prefill (two chunks) + `steps` one-token greedy forwards. Every logit row,
-    copied to the host: the prefill's last chunk, then one row per step."""
+    copied to the host: the prefill's last chunk, then one row per step. `record`
+    (a dict) receives the cache's type and its ring capacities after the prefill
+    and at the end."""
     with torch.no_grad():
         out = _prefill(model, ids)
         rows = [out.logits[0].cpu()]
         kv, logits = out.past_key_values, out.logits[:, -1]
+        if record is not None:
+            record.update(type=type(kv), caps_prefill=_ring_caps(kv))
         for _ in range(steps):
             out = _step(model, kv, logits.argmax(-1, keepdim=True))
             kv, logits = out.past_key_values, out.logits[:, -1]
             rows.append(logits[0].cpu())
+        if record is not None:
+            record.update(caps_end=_ring_caps(kv), len_end=kv.get_seq_length())
     return rows
 
 
@@ -228,6 +267,36 @@ def _crop_then_continue(model, ids):
             kv, logits = out.past_key_values, out.logits[:, -1]
             rows.append(logits[0].cpu())
     return rows
+
+
+def _crop_below_watermark_then_continue(model, ids):
+    """Prefill, then `_trim_kv_cache(kv, CROP_TO)` called OUTSIDE inference mode,
+    as every engine caller of crop runs (the forward made the cache inside it),
+    then CROP_STEPS one-token forwards. Returns (rows, bytes the crop reloaded)."""
+    from vaayu.kv_spill.cache import SpillKVCache
+    with torch.no_grad():
+        out = _prefill(model, ids)
+    rows = [out.logits[0].cpu()]
+    kv = out.past_key_values
+    if isinstance(kv, SpillKVCache) and kv.spilled_layers:
+        g = model._kv_spill_io.plan.granularity
+        # Premise: below every spilled layer's written watermark, inside a block,
+        # so the crop drains, re-reads a block and writes part of it into the tail.
+        assert CROP_TO < min(kv._submitted.values()) and CROP_TO % g, (kv._submitted, g)
+    c = model._kv_spill_io.counters
+    r0 = c.read_bytes
+    assert not torch.is_inference_mode_enabled()
+    model._trim_kv_cache(kv, CROP_TO)
+    reloaded = c.read_bytes - r0
+    assert kv.get_seq_length() == CROP_TO
+    tok = ids[:, CROP_TO:CROP_TO + 1]
+    with torch.no_grad():
+        for _ in range(CROP_STEPS):
+            out = _step(model, kv, tok)
+            kv, logits = out.past_key_values, out.logits[:, -1]
+            rows.append(logits[0].cpu())
+            tok = logits.argmax(-1, keepdim=True)
+    return rows, reloaded
 
 
 def _assert_rows_equal(ref, got, what):
@@ -288,13 +357,16 @@ def test_forced_spill_greedy_ids_match_with_and_without_prompt_lookup(loads, loo
 
 
 def test_forced_spill_logits_are_bitwise_equal(loads):
+    from vaayu.kv_spill.cache import SpillKVCache
     model = loads.get("on")
     _spill_on(model)
     ids = _prompt_ids(model)
+    rec = {}
     with _Arm(model, ()):
         ref = _manual_greedy_logits(model, ids, steps=STEPS)
     with _Arm(model, _forced(model)):
-        got = _manual_greedy_logits(model, ids, steps=STEPS)
+        got = _manual_greedy_logits(model, ids, steps=STEPS, record=rec)
+    assert rec["type"] is SpillKVCache
     _assert_rows_equal(ref, got, "forced vs unforced spill")
 
 
@@ -307,6 +379,62 @@ def test_forced_spill_crop_then_continue_is_bitwise(loads):
     with _Arm(model, _forced(model)):
         got = _crop_then_continue(model, ids)
     _assert_rows_equal(ref, got, "crop then continue, forced vs unforced")
+
+
+def test_forced_spill_crop_below_the_watermark_outside_inference_mode_is_bitwise(loads):
+    """A prefix-HIT or abort crop goes below what a spilled layer has written: the
+    crop drains, re-reads a block and writes into the tail the forward made."""
+    model = loads.get("on")
+    _spill_on(model)
+    ids = _prompt_ids(model)
+    with _Arm(model, ()):
+        ref, ref_reload = _crop_below_watermark_then_continue(model, ids)
+    with _Arm(model, _forced(model)):
+        got, reloaded = _crop_below_watermark_then_continue(model, ids)
+    print(f"[t7] crop to {CROP_TO}: forced arm reloaded {reloaded} B, unforced {ref_reload} B")
+    assert ref_reload == 0 and reloaded > 0
+    _assert_rows_equal(ref, got, "crop below the watermark then continue, forced vs unforced")
+
+
+def test_natural_mid_request_spill_is_bitwise(loads, monkeypatch):
+    """The cap controller, not a force, spills layers that already hold KV: the cap
+    is lowered for one arm so chunk 1 fits resident and chunk 2 does not."""
+    from vaayu.kv_spill.cache import SpillKVCache
+    model = loads.get("on")
+    _spill_on(model)
+    ids = _prompt_ids(model)
+    with _Arm(model, ()):
+        ref = _manual_greedy_logits(model, ids, steps=STEPS)
+    plan, chunk = model._kv_spill_io.plan, model.prefill_chunk_size
+    n = plan.n_kv_layers
+    # Chunk 1 projects n rings of one grow_step; chunk 2 projects two grow_steps each
+    # plus one layer's growth transient. Halfway between the two: chunk 1 runs
+    # resident and the controller spills at chunk 2, layers holding chunk 1's KV.
+    cap = (n * chunk + n * 2 * chunk) // 2 * plan.kv_layer_bytes_per_token
+    begins = []
+    orig = SpillKVCache.begin_forward
+
+    def spy(self, n_new):
+        orig(self, n_new)
+        # A spilled layer keeps its length: what it held when the controller took it.
+        begins.append((int(n_new), self.spilled_layers,
+                       {i: self._seq_len[i] for i in self.spilled_layers}))
+    monkeypatch.setattr(SpillKVCache, "begin_forward", spy)
+    shape0 = model._vram_shape
+    model._vram_shape = dataclasses.replace(shape0, kv_vram_cap_bytes=cap)
+    try:
+        with _Arm(model, (), natural=True):
+            got = _manual_greedy_logits(model, ids, steps=STEPS)
+    finally:
+        model._vram_shape = shape0
+        monkeypatch.undo()
+    print(f"[t7] natural spill at cap {cap} B: forwards {[(b[0], b[1]) for b in begins[:3]]}")
+    (n1, spilled1, _), (n2, spilled2, held2) = begins[0], begins[1]
+    assert n1 == chunk and spilled1 == (), "premise: chunk 1 ran resident"
+    assert spilled2 and set(spilled2) <= set(_forced(model)), spilled2
+    assert held2 == {i: chunk for i in spilled2}, ("premise: each layer spilled holding "
+                                                   "chunk 1's KV", held2)
+    _assert_rows_equal(ref, got, "natural mid-request spill vs unspilled")
 
 
 def test_decode_graphs_still_replay_on_pinned_layers(loads):
@@ -328,33 +456,94 @@ def test_decode_graphs_still_replay_on_pinned_layers(loads):
           f"refusals; stats {dict(dg.stats)}")
     assert not dg._disabled
     assert refused == 0, f"decode graphs refused {refused} layer(s) under forced spill"
-    assert replays > 0, "no decode graph replayed during the forced-spill request"
+    assert replays == GRAPH_STEPS * len(model._kv_spill_pinned), replays
+
+
+def test_a_ring_growing_during_decode_replays_graphs_bitwise(loads):
+    """A pinned layer's resident ring crosses a grow_step boundary in the middle of
+    decode while its graphs replay; compared with the same arm with graphs off."""
+    model = loads.get("on")
+    _spill_on(model)
+    dg = model._decode_graphs
+    assert model.speculator is None and dg is not None and not dg._disabled
+    chunk = model.prefill_chunk_size
+    ids = _prompt_ids(model, exact=2 * chunk - GROW_MARGIN)
+    assert GROW_STEPS > GROW_MARGIN
+    with _Arm(model, ()):                           # warm the graphs
+        _manual_greedy_logits(model, ids, steps=GRAPH_STEPS)
+    rec = {}
+    replays0, refused0 = dg.stats["replays"], dg.stats["refused"]
+    with _Arm(model, _forced(model)):
+        got = _manual_greedy_logits(model, ids, steps=GROW_STEPS, record=rec)
+    replays, refused = dg.stats["replays"] - replays0, dg.stats["refused"] - refused0
+    model._decode_graphs = None                     # forward reads it per call
+    try:
+        with _Arm(model, _forced(model)):
+            ref = _manual_greedy_logits(model, ids, steps=GROW_STEPS)
+    finally:
+        model._decode_graphs = dg
+    pinned = sorted(model._kv_spill_pinned)
+    grew = [(rec["caps_prefill"][p], rec["caps_end"][p]) for p in pinned]
+    print(f"[t7] ring growth during decode: pinned caps {grew[0]} at len {rec['len_end']}; "
+          f"{replays} replays, {refused} refusals")
+    assert all(a < rec["len_end"] <= b for a, b in grew), ("premise: grew during decode", grew)
+    assert refused == 0 and not dg._disabled
+    assert replays == GROW_STEPS * len(pinned), replays
+    _assert_rows_equal(ref, got, "ring growth during decode, graphs on vs off")
 
 
 def _forced_on_logits(loads):
+    from vaayu.kv_spill.cache import SpillKVCache
     model = loads.get("on")
     _spill_on(model)
-    ids = _prompt_ids(model)
-    with _Arm(model, _forced(model)):
-        return _manual_greedy_logits(model, ids, steps=STEPS), sorted(model._kv_spill_pinned)
+    chunk = model.prefill_chunk_size
+    out = {}
+    for name, ids, steps in (("prompt", _prompt_ids(model), STEPS),
+                             ("grow", _prompt_ids(model, exact=2 * chunk - GROW_MARGIN),
+                              GROW_STEPS)):
+        rec = {}
+        with _Arm(model, _forced(model)):
+            out[name] = _manual_greedy_logits(model, ids, steps=steps, record=rec)
+        assert rec["type"] is SpillKVCache, rec["type"]
+    return out, sorted(model._kv_spill_pinned)
 
 
 def _off_logits(loads):
+    from vaayu.vaayu_base import FP8DynamicCache
     model = loads.get("off")
     st = model.kv_spill_status
     assert not st["on"] and model._kv_spill_plan is None, st
     prefix = model.layer_names_dict["layer_prefix"] + "."
     pinned = sorted(int(n[len(prefix):]) for n in model.pinned_layer_names
                     if n.startswith(prefix))
-    return _manual_greedy_logits(model, _prompt_ids(model), steps=STEPS), pinned
+    chunk = model.prefill_chunk_size
+    out = {}
+    for name, ids, steps in (("prompt", _prompt_ids(model), STEPS),
+                             ("grow", _prompt_ids(model, exact=2 * chunk - GROW_MARGIN),
+                              GROW_STEPS)):
+        rec = {}
+        out[name] = _manual_greedy_logits(model, ids, steps=steps, record=rec)
+        assert rec["type"] is FP8DynamicCache, rec["type"]
+    return out, pinned
 
 
 def test_forced_spill_logits_equal_a_spill_off_load(loads):
     """The user-facing bar: spill ON gives today's output. ON's resident rings grow
     by grow_step, OFF's double, and spilled layers return landing views: strides
-    differ, the values may not."""
+    differ, the values may not. Twice: the ~700-token prompt, and a prompt that
+    decodes across a two-chunk boundary (ON's rings grow by a chunk there, OFF's
+    double)."""
     got, pinned_on = _forced_on_logits(loads)
     ref, pinned_off = _off_logits(loads)
     assert pinned_on == pinned_off, ("the two loads pinned different layers", pinned_on,
                                      pinned_off)
-    _assert_rows_equal(ref, got, "forced spill ON vs spill OFF load")
+    for name in ("prompt", "grow"):
+        _assert_rows_equal(ref[name], got[name], f"forced spill ON vs spill OFF load ({name})")
+
+
+def test_an_unchunked_prefill_loads_spill_off(loads):
+    """R31: PREFILL_CHUNK_SIZE=0 refuses spill at the gate, with that reason."""
+    model = loads.get("unchunked")
+    st = model.kv_spill_status
+    assert st["on"] is False and st["reason"] == _UNCHUNKED, st
+    assert model._kv_spill_plan is None and model._kv_spill_io is None

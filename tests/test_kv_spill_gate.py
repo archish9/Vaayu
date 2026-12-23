@@ -11,7 +11,7 @@ _GIB = 1024 ** 3
 def _ok_inputs(**kw):
     base = dict(kv_spill="auto", is_moe=False, is_cuda=True, cache_is_bf16_ring=True,
                 cache_detail="", uniform_attention=True, layout_derivable=True,
-                enable_kv_persist=False, drafter_model_path=None,
+                prefill_chunk_size=512, enable_kv_persist=False, drafter_model_path=None,
                 requested_max_seq_len=32768, planned_reserve_bytes=11 * _GIB,
                 floor_bytes=int(3.5 * _GIB),
                 dir_probe=G.DirProbe(True, "", "/x", 10 ** 12, 2 * 10 ** 12))
@@ -38,6 +38,7 @@ _REFUSALS = [
      "KV cache is not the plain bf16 ring (fp8)"),
     (dict(uniform_attention=False), "attention is not uniform across layers"),
     (dict(layout_derivable=False), "KV layout not derivable from config"),
+    (dict(prefill_chunk_size=0), "PREFILL_CHUNK_SIZE=0 (unchunked prefill)"),
     (dict(enable_kv_persist=True), "ENABLE_KV_PERSIST is on"),
     (dict(drafter_model_path="/m/drafter"), "a weighted drafter is configured"),
     (dict(planned_reserve_bytes=int(3.5 * _GIB)),
@@ -58,6 +59,19 @@ def test_first_refusal_wins(i):
     kw = dict(_REFUSALS[i + 1][0])
     kw.update(_REFUSALS[i][0])
     assert G.decide_kv_spill(_ok_inputs(**kw)).reason == _REFUSALS[i][1]
+
+
+@pytest.mark.parametrize("chunk", [0, -1])
+def test_unchunked_prefill_is_refused(chunk):
+    # R31: spill's write area, chunk transient, tail and grow_step all assume a
+    # chunked prefill; grow_step 0 divides by zero at the first ring growth.
+    assert G.decide_kv_spill(_ok_inputs(prefill_chunk_size=chunk)) == G.SpillDecision(
+        False, "PREFILL_CHUNK_SIZE=0 (unchunked prefill)")
+    assert G.REASON_UNCHUNKED == "PREFILL_CHUNK_SIZE=0 (unchunked prefill)"
+
+
+def test_any_positive_chunk_passes():
+    assert G.decide_kv_spill(_ok_inputs(prefill_chunk_size=1)).on
 
 
 def test_missing_probe_is_refused():

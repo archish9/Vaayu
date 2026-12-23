@@ -5061,6 +5061,7 @@ class VaayuBaseModel(GenerationMixin):
             is_cuda=str(self.running_device).startswith("cuda"),
             cache_is_bf16_ring=False, cache_detail="not probed",
             uniform_attention=False, layout_derivable=False,
+            prefill_chunk_size=int(self.prefill_chunk_size),
             enable_kv_persist=bool(self.enable_kv_persist),
             drafter_model_path=drafter_model_path,
             requested_max_seq_len=requested_max_seq_len,
@@ -5314,8 +5315,15 @@ class VaayuBaseModel(GenerationMixin):
         if mode == "bf16":
             # Ring buffer without the fp8 store or the dequantized mirror:
             # 2.0 bytes/element vs 3.016 for fp8 mode, and lossless.
-            print("[Vaayu] KV Cache: bf16 ring buffer (no quantization, ~33% "
-                  "less VRAM than fp8 mode)")
+            if getattr(self, "_kv_spill_plan", None) is not None and not windows:
+                _n_spill = len(self._kv_spill_order)
+                _n_all = _n_spill + len(self._kv_spill_pinned)
+                print(f"[Vaayu] KV Cache: bf16 ring buffer with KV spill ON ({_n_spill}/"
+                      f"{_n_all} layers may spill to disk past a "
+                      f"{self._vram_shape.kv_vram_cap_bytes / 1024 ** 3:.2f} GiB KV cap)")
+            else:
+                print("[Vaayu] KV Cache: bf16 ring buffer (no quantization, ~33% "
+                      "less VRAM than fp8 mode)")
             if windows:
                 cache = WindowedKVCache(quantize=False, config=cfg,
                                         windows=windows, chunk=chunk)
@@ -7476,20 +7484,15 @@ class VaayuBaseModel(GenerationMixin):
             _kw_base = {}
 
             # Dense KV spill: once per forward, with its number of new positions -- spill
-            # what no longer fits the cap, then start reading the spilled layers. The
-            # `finally` below ends it, whether the forward finishes or dies. A raise in
-            # begin_forward leaves no read in flight (reads are its last step).
+            # what no longer fits the cap, then start reading the spilled layers. Begun
+            # INSIDE the try below, so its `finally` ends it whether the forward
+            # finishes, dies in a layer, or dies in either begin (end_forward tolerates
+            # a forward that never began).
             from .kv_spill.cache import SpillKVCache
             _spill = past_key_values if isinstance(past_key_values, SpillKVCache) else None
-            if _spill is not None:
-                _spill.begin_forward(int(_seq_total))
-
             # S12: on an eligible forward (one token, N=1) each resident decoder layer
             # replays as CUDA graphs; every other forward is stock.
             _dg = getattr(self, "_decode_graphs", None)
-            _dg_on = _dg is not None and _dg.begin_forward(
-                batch=batch, past_key_values=past_key_values,
-                output_hidden_states=output_hidden_states)
 
             # D2 (c): the streamed layer whose weights this forward has put on the
             # device and not yet taken off it -- (layer, moved_layers), or None.
@@ -7504,6 +7507,11 @@ class VaayuBaseModel(GenerationMixin):
             if int(_seq_total) <= 1:
                 _cancel_poll = None
             try:
+                if _spill is not None:
+                    _spill.begin_forward(int(_seq_total))
+                _dg_on = _dg is not None and _dg.begin_forward(
+                    batch=batch, past_key_values=past_key_values,
+                    output_hidden_states=output_hidden_states)
                 for i, (layer_name, layer) in tqdm(enumerate(zip(self.layer_names, self.layers)),
                                                    desc=f'running layers({self.running_device})',
                                                    total=len(self.layers),

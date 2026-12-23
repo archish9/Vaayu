@@ -254,6 +254,20 @@ def test_a_non_uniform_config_refuses(tmp_path, dir_spy):
     assert _gate(m)[0] == G.SpillDecision(False, G.REASON_NOT_UNIFORM)
 
 
+@pytest.mark.parametrize("chunk", [0, -1])
+def test_an_unchunked_prefill_refuses_spill_and_probes_no_dir(tmp_path, dir_spy, chunk):
+    """R31: PREFILL_CHUNK_SIZE=0 is the server's off switch for chunking, and
+    spill's grow_step, write area, chunk transient and tail all assume chunks
+    (grow_step 0 divides by zero at the first ring growth)."""
+    m = _dense(tmp_path, prefill_chunk_size=chunk)
+    decision, probe, need = _gate(m)
+    assert decision == G.SpillDecision(False, G.REASON_UNCHUNKED)
+    assert dir_spy == [] and probe is None and need == 0
+    VaayuBaseModel._kv_spill_off(m, decision.reason)
+    assert m.kv_spill_status["on"] is False
+    assert m.kv_spill_status["reason"] == "PREFILL_CHUNK_SIZE=0 (unchunked prefill)"
+
+
 # --- the spill dir (R13) -------------------------------------------------------
 
 @pytest.mark.parametrize("inside", ["model", "model/splitted_model/kv"])
@@ -1006,3 +1020,58 @@ def test_forward_on_the_plain_ring_calls_no_spill_hook():
     vb.VaayuBaseModel.forward(m, input_ids=torch.zeros(1, 1, dtype=torch.long),
                               past_key_values=FP8DynamicCache(quantize=False), use_cache=True)
     assert not [e for e in events if e[0].startswith("spill")]
+
+
+class _RaisingGraphs(_GraphsSpy):
+    def begin_forward(self, **kw):
+        self.events.append(("dg.begin",))
+        raise RuntimeError("graph begin died")
+
+
+def test_forward_ends_the_spill_forward_when_the_graph_begin_raises():
+    """m3: the spill reads have started when the decode-graph begin runs; a raise
+    there must still end them (both begins sit inside forward's try)."""
+    import vaayu.vaayu_base as vb
+    events = []
+    m = _recording_model(events)
+    m._decode_graphs = _RaisingGraphs(events)
+    spy = _spill_spy_cls()(events, length=5)
+    with pytest.raises(RuntimeError, match="graph begin died"):
+        vb.VaayuBaseModel.forward(m, input_ids=torch.zeros(1, 1, dtype=torch.long),
+                                  past_key_values=spy, use_cache=True)
+    assert events == [("spill.begin", 1), ("dg.begin",), ("dg.end",), ("spill.end",)]
+
+
+def test_forward_ends_the_spill_forward_when_its_own_begin_raises():
+    """end_forward tolerates a forward that never began; it runs once anyway."""
+    import vaayu.vaayu_base as vb
+    events = []
+    m = _recording_model(events)
+    cls = _spill_spy_cls()
+
+    class _BeginDies(cls):
+        def begin_forward(self, n_new):
+            self.events.append(("spill.begin", n_new))
+            raise OSError("spill write failed")
+    spy = _BeginDies(events, length=5)
+    with pytest.raises(OSError, match="spill write failed"):
+        vb.VaayuBaseModel.forward(m, input_ids=torch.zeros(1, 1, dtype=torch.long),
+                                  past_key_values=spy, use_cache=True)
+    assert events == [("spill.begin", 1), ("dg.end",), ("spill.end",)]
+
+
+@pytest.mark.parametrize("geo", GEOS)
+def test_the_kv_cache_log_line_says_when_it_is_the_spill_cache(geo, capsys):
+    """m8: logs/run-*/ is what users mail in, so the per-request cache line must
+    name the spill cache, its non-pinned layer count and the cap."""
+    m = _cache_owner(geo, spill=True)
+    VaayuBaseModel._create_kv_cache(m)
+    out = capsys.readouterr().out
+    n = GEOMETRIES[geo]["num_hidden_layers"]
+    line = next(x for x in out.splitlines() if x.startswith("[Vaayu] KV Cache:"))
+    assert "KV spill ON" in line, line
+    assert f"{len(m._kv_spill_order)}/{n} layers" in line, line
+    assert f"{_CAP / _GIB:.2f} GiB" in line, line
+    VaayuBaseModel._create_kv_cache(_cache_owner(geo, spill=False))
+    plain = capsys.readouterr().out
+    assert "[Vaayu] KV Cache: bf16 ring buffer" in plain and "spill" not in plain

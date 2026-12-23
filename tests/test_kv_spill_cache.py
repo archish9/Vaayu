@@ -609,6 +609,90 @@ def test_kv_layer_indices_include_spilled_layers(make_spill):
         assert sp.key_cache[i].shape[-2] == 0 and sp.value_cache[i].shape[-2] == 0
 
 
+# --- the engine's grad mode (Task 7 fix round 1) --------------------------------
+# forward runs every cache update inside torch.inference_mode(), so a tail or ring a
+# forward made is an INFERENCE tensor; every engine caller of crop runs outside that
+# mode (_trim_kv_cache, _adopt_prefix_hit, prefix_cache.restore_on_abort,
+# batch.resolve_matched_len). A crop below the written watermark writes the reloaded
+# block into the tail in place.
+
+def _forward_im(sp, ref, n, geo, tag, **kw):
+    with torch.inference_mode():
+        _forward(sp, ref, n, geo, tag, **kw)
+
+
+def _crop_outside(sp, ref, n):
+    assert not torch.is_inference_mode_enabled()
+    before = sp._io.counters.read_bytes
+    ref.crop(n)
+    sp.crop(n)
+    assert sp._io.counters.read_bytes > before, "premise: the crop reloaded a block"
+    assert sp.kv_layer_lengths() == ref.kv_layer_lengths() == [n] * N_LAYERS
+
+
+@pytest.mark.parametrize("geo", GEOS)
+@pytest.mark.parametrize("source", ["forward", "copy_prefix", "copy_prefix_low", "park",
+                                    "detach"])
+def test_a_crop_outside_inference_mode_reloads_whatever_made_the_tail(make_spill, geo,
+                                                                      source, device="cpu"):
+    """`forward`: tails born in a forward (inference tensors) -- the engine's case.
+    `copy_prefix` / `park` / `detach`: tails those methods rebuilt outside the mode
+    (ordinary tensors); then a borrower or restored cache crops the same way.
+    `copy_prefix_low`: copy_prefix itself goes below the watermark outside the
+    mode, re-reading a block into the borrower's new tail."""
+    sp = make_spill(geo, device=device, force_spill=(4, 5, 6, 7))
+    ref = _ref_like(sp)
+    _forward_im(sp, ref, 300, geo, tag=1, device=device)
+    assert sp._tails[7][0].is_inference(), "premise: the forward's tail is an inference tensor"
+    extra = []
+    if source in ("copy_prefix", "copy_prefix_low"):
+        owner, oref = sp, ref
+        n = 290 if source == "copy_prefix" else 37
+        sp, ref = sp.copy_prefix(n), ref.copy_prefix(n)
+        extra.append(sp)
+        if source == "copy_prefix_low":
+            # Premise: below the owner's watermark, so the copy's watermark drops under
+            # 37 and its tail holds a block re-read from the owner's file.
+            assert all(sub < n <= owner._submitted[i] for i, sub in sp._submitted.items()), (
+                sp._submitted, owner._submitted)
+    elif source == "park":
+        sp.to_cpu()
+        ref.to_cpu()
+        sp.to_device(device)
+        ref.to_device(device)
+    elif source == "detach":
+        again = SpillKVCache.from_spill_state(sp.detach_spill_state())
+        again._cap_ceiling = sp._cap_ceiling
+        for i in range(N_LAYERS):                         # what decompress_cache does
+            if not again.is_spilled(i):
+                used = ref._seq_len[i]
+                again.update(ref.key_cache[i][..., :used, :].clone(),
+                             ref.value_cache[i][..., :used, :].clone(), i)
+        sp = again
+        extra.append(sp)
+    try:
+        if source == "copy_prefix_low":                   # already at 37, nothing to reload
+            assert sp.kv_layer_lengths() == ref.kv_layer_lengths() == [37] * N_LAYERS
+        else:
+            _crop_outside(sp, ref, 37)
+        _forward_im(sp, ref, DRAFT + 1, geo, tag=2, device=device)
+        _forward_im(sp, ref, 1, geo, tag=3, device=device)
+        if source.startswith("copy_prefix"):              # the owner's tails are the forward's
+            _crop_outside(owner, oref, 41)
+            _forward_im(owner, oref, 1, geo, tag=4, device=device)
+    finally:
+        for c in extra:
+            c.release_spill()
+
+
+@cuda
+@pytest.mark.parametrize("geo", GEOS)
+def test_cuda_a_crop_outside_inference_mode_reloads_a_forward_made_tail(make_spill, geo):
+    test_a_crop_outside_inference_mode_reloads_whatever_made_the_tail(
+        make_spill, geo, "forward", device="cuda")
+    torch.cuda.synchronize()
+
+
 # --- CUDA ----------------------------------------------------------------------
 
 @cuda

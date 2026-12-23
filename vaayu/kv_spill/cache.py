@@ -352,8 +352,13 @@ class SpillKVCache(FP8DynamicCache):
             if n > new_sub:
                 rk, rv = self._io.read_sync(f, i, new_sub, n - new_sub)
                 tk, tv = self._tails[i]
-                tk[..., :n - new_sub, :].copy_(rk)
-                tv[..., :n - new_sub, :].copy_(rv)
+                # A tail a forward made is an inference tensor (forward runs its
+                # cache updates under torch.inference_mode()), and every engine
+                # caller of crop runs outside that mode: an in-place write there
+                # raises. Inside the mode it is allowed on either kind of tensor.
+                with torch.inference_mode():
+                    tk[..., :n - new_sub, :].copy_(rk)
+                    tv[..., :n - new_sub, :].copy_(rv)
             self._submitted[i] = new_sub
             self._seq_len[i] = min(self._seq_len[i], n)
         super().crop(max_length)
