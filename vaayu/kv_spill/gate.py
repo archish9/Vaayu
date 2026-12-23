@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import mmap
 import os
-import tempfile
 from dataclasses import dataclass
 
+from .io import open_anonymous as _open_anonymous
 from .plan import IO_ALIGN
 
 REASON_DISABLED = "KV_SPILL is False"
@@ -74,19 +74,6 @@ def _is_rotational(major: int, minor: int, *, sysfs_root: str) -> bool:
             return f.read().strip() == "1"
     except OSError:
         return False
-
-
-def _open_anonymous(directory: str) -> int:
-    """An O_DIRECT read/write fd on a file with no name in `directory`."""
-    try:
-        return os.open(directory, os.O_TMPFILE | os.O_RDWR | os.O_DIRECT, 0o600)
-    except OSError:
-        fd, name = tempfile.mkstemp(dir=directory)
-        try:
-            return os.open(name, os.O_RDWR | os.O_DIRECT)
-        finally:
-            os.close(fd)
-            os.unlink(name)
 
 
 def _round_trip(directory: str) -> str:
