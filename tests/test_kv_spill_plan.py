@@ -93,6 +93,50 @@ def test_capped_shape_peak_stays_within_the_reserve(geo, buckets, score, S):
 
 
 @pytest.mark.parametrize("geo", GEOS)
+@pytest.mark.parametrize("alloc", [1.0, 1.07])
+def test_kv_cap_leaves_none_of_the_reserve_unused(geo, alloc):
+    """Where the cap binds, the capped peak IS the reserve: a smaller cap would
+    push KV to SSD that VRAM has room for.
+
+    Tolerance 2 bytes: kv_vram_cap truncates to int (loses < 1 byte before
+    alloc_factor, so < 1.07 after it) and predict_peak_vram rounds (<= 0.5)."""
+    S = 131072     # long enough that the whole KV exceeds the cap on both geometries
+    p = _plan(geo, S, shape=shape_for(geo, kv_capacity_buckets=False, alloc_factor=alloc))
+    for k in (0, p.n_kv_layers // 4, p.n_kv_layers - 1):
+        c = p.capped_shape(k)
+        assert p.shape.kv_per_token * S > c.kv_vram_cap_bytes     # the cap binds
+        assert abs(predict_peak_vram(c, S) - p.reserve_for(k)) <= 2
+
+
+# Hand-computed. Both shapes: score-free, alloc 1.0, no head_bytes, so
+#   transient T = chunk * vocab * 4 = 512 * 128256 * 4 = 262668288
+#   floor = 3.5 GiB = 3758096384, and here reserve_for = floor
+#   kvL = shape.kv_per_token / layers = 2 * kv_heads * head_dim * 2 bytes
+#   G = 4096 / gcd(head_dim * 2, 4096);  tail = tail_keep 6 + 2 * G
+#   region = (window + draft 5 + 1) rounded up to G
+#   staging = 2 * region * kvL + (layers - pins) * tail * kvL
+#   kv_vram_cap = floor - T - staging
+# llama-70b, window 32768, 20 pins: kvL 4096, G 16, tail 38, region 32784
+#   staging = 2*32784*4096 + 60*38*4096 = 277905408;  cap = 3217522688
+# llama-1b, window 32768, 4 pins: kvL 2048, G 32, tail 70, region 32800
+#   staging = 2*32800*2048 + 12*70*2048 = 136069120;  cap = 3359358976
+# Derived window S (a multiple of 512, so region = S + G):
+#   T + pins*(S+6)*kvL + 2*(S+G)*kvL + (layers-pins)*tail*kvL <= floor
+#   S <= ((floor - T)/kvL - 6*pins - 2*G - (layers-pins)*tail) / (pins + 2)
+# llama-70b: (853376 - 120 - 32 - 2280) / 22 = 38679.3  -> 38400
+# llama-1b:  (1706752 - 24 - 64 - 840) / 6  = 284304    -> 284160
+ANCHORS = {"llama-70b": (3217522688, 38400), "llama-1b": (3359358976, 284160)}
+
+
+@pytest.mark.parametrize("geo", GEOS)
+def test_kv_cap_and_derived_window_hand_computed_anchors(geo):
+    pins = GEOS[geo][0] // 4
+    cap, window = ANCHORS[geo]
+    assert _plan(geo, 32768).kv_vram_cap(pins) == cap
+    assert P.derive_default_context(n_pinned=pins, s_cap=1 << 20, **_kw(geo)) == window
+
+
+@pytest.mark.parametrize("geo", GEOS)
 def test_derived_default_context_fits_at_every_s_up_to_it(geo):   # Review Focus 5
     n = GEOS[geo][0]
     kw = _kw(geo)
