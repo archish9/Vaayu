@@ -1,0 +1,538 @@
+"""KV spill, Task 5: SpillKVCache, the FP8DynamicCache subclass whose non-pinned
+layers' KV moves to the spill file once it stops fitting beside the pins.
+
+The bar for every test that feeds K/V: what the spill cache returns is BITWISE
+equal to what the plain bf16 ring (`FP8DynamicCache(quantize=False)`) returns
+for the same sequence of updates and crops. CPU unless marked; the CUDA cases
+run the same sequences with the GPU kept behind the host.
+
+Geometries are synthetic (CLAUDE.md §5): a Llama-70B-like row (8 KV heads x 128,
+flush granularity 16) and a Llama-1B-like row (8 x 64, granularity 32), on an
+8-layer stand-in whose layers 0..3 are pinned.
+"""
+import random
+
+import pytest
+import torch
+
+from tests.test_vram_plan import shape_for
+from vaayu.kv_spill import io as P_io
+from vaayu.kv_spill import plan as P
+from vaayu.kv_spill.cache import SpillKVCache, SpillState
+from vaayu.vaayu_base import FP8DynamicCache
+
+DT = torch.bfloat16
+GEOS = {"llama-70b-like": (8, 128), "llama-1b-like": (8, 64)}    # (KV heads, head dim)
+N_LAYERS = 8
+PINNED = frozenset(range(4))
+ORDER = (7, 6, 5, 4)                    # the non-pinned layers, last first
+DRAFT = 5
+TAIL_KEEP = DRAFT + 1
+CHUNK = 512
+MAX_LEN = 2000                          # the random sequences stay under this
+cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
+
+
+# --- helpers -----------------------------------------------------------------
+
+def _plan(geo, max_seq_len):
+    h, d = GEOS[geo]
+    return P.plan_kv_spill(
+        shape=shape_for("llama-1b"), max_seq_len=max_seq_len, draft_tokens=DRAFT,
+        n_kv_layers=N_LAYERS, kv_layer_bytes_per_token=2 * h * d * 2,
+        pool_bytes=0, floor_bytes=0, chunk=CHUNK, row_bytes=(d * 2, d * 2),
+        tail_keep=TAIL_KEEP)
+
+
+@pytest.fixture
+def make_spill(tmp_path):
+    ios, caches = [], []
+
+    def make(geo, *, device="cpu", max_seq_len=2048, kv_vram_cap_bytes=1 << 40,
+             force_spill=(), cap_ceiling="plan"):
+        plan = _plan(geo, max_seq_len)
+        io = P_io.SpillIO(device=device, plan=plan, directory=str(tmp_path),
+                          disk_budget_bytes=1 << 34)
+        ios.append(io)
+        sp = SpillKVCache(io=io, pinned_layers=PINNED, spill_order=ORDER,
+                          kv_vram_cap_bytes=kv_vram_cap_bytes, grow_step=CHUNK,
+                          tail_keep=TAIL_KEEP, force_spill=force_spill)
+        # What the engine sets (planned_cap_ceiling: max_seq_len + draft + 1).
+        sp._cap_ceiling = plan.cap_positions if cap_ceiling == "plan" else cap_ceiling
+        caches.append(sp)
+        return sp
+
+    yield make
+    for c in caches:
+        c.release_spill()
+    for io in ios:
+        io.close()
+
+
+def _ref_like(sp):
+    ref = FP8DynamicCache(quantize=False)
+    ref._cap_ceiling = sp._cap_ceiling
+    return ref
+
+
+def _kv(geo, n, tag, layer, device="cpu"):
+    """Seeded [1, H, n, D] K/V, as non-contiguous as attention's own (a
+    transposed [1, n, H, D] projection)."""
+    h, d = GEOS[geo]
+    g = torch.Generator().manual_seed((tag * 1_000_003 + layer) * 1009 + n)
+    k = torch.randn(1, n, h, d, generator=g).to(DT).transpose(1, 2)
+    v = torch.randn(1, n, h, d, generator=g).to(DT).transpose(1, 2)
+    return k.to(device), v.to(device)
+
+
+def _same(a, b):
+    """Bitwise: shape, dtype and every bit (-0 and +0 differ here)."""
+    return (a.shape == b.shape and a.dtype == b.dtype
+            and torch.equal(a.view(torch.int16), b.view(torch.int16)))
+
+
+def _check(a, b, where):
+    assert _same(a[0], b[0]), f"K differs at {where}"
+    assert _same(a[1], b[1]), f"V differs at {where}"
+
+
+def _forward(sp, ref, n, geo, tag, *, device="cpu", deferred=False):
+    """One forward of n new positions through every layer of both caches.
+    `deferred`: clone what the spill cache returned and compare after the
+    whole forward has been enqueued (CUDA: a missing stream wait shows up)."""
+    # Inputs first: a pageable .to("cuda") synchronizes the current stream, and
+    # would drain the backlog below.
+    inputs = [_kv(geo, n, tag, L, device) for L in range(N_LAYERS)]
+    copies = [(k.clone(), v.clone()) for k, v in inputs]
+    if deferred:
+        torch.cuda._sleep(100_000_000)             # the GPU runs behind the host
+    sp.begin_forward(n)
+    pending = []
+    try:
+        for L in range(N_LAYERS):
+            k, v = inputs[L]
+            b = sp.update(*copies[L], L)
+            if ref is None:
+                continue
+            a = ref.update(k, v, L)
+            if deferred:
+                pending.append((L, a, (b[0].clone(), b[1].clone())))
+            else:
+                _check(a, b, (tag, L))
+    finally:
+        sp.end_forward()
+    for L, a, b in pending:
+        _check(a, b, (tag, L))
+
+
+def _feed(sp, ref, n, geo, tag, **kw):
+    """n positions as the chunked prefill feeds them: forwards of <= CHUNK."""
+    done = 0
+    while done < n:
+        step = min(CHUNK, n - done)
+        _forward(sp, ref, step, geo, tag * 7919 + done, **kw)
+        done += step
+
+
+def _ops(seed, max_len=MAX_LEN):
+    """A seeded sequence of ("update", n) / ("crop", n): prefill chunks of 512
+    (and partial ones), single tokens, verify bursts of DRAFT + 1 followed by
+    their crop back by 0..DRAFT, shallow crops and deep crops (most of them
+    below the written watermark)."""
+    rng = random.Random(seed)
+    ops, length = [], 0
+
+    def update(n):
+        nonlocal length
+        ops.append(("update", n))
+        length += n
+
+    def crop(n):
+        nonlocal length
+        ops.append(("crop", n))
+        length = min(length, n)
+
+    for _ in range(rng.randint(1, 3)):
+        update(CHUNK if rng.random() < 0.6 else rng.randint(1, CHUNK))
+    for _ in range(45):
+        r = rng.random()
+        if r < 0.30:
+            n = 1
+        elif r < 0.55:
+            if length + DRAFT + 1 > max_len:
+                crop(rng.randint(0, length))
+                continue
+            update(DRAFT + 1)
+            crop(length - rng.randint(0, DRAFT))
+            continue
+        elif r < 0.70:
+            n = CHUNK if rng.random() < 0.5 else rng.randint(2, CHUNK)
+        elif r < 0.85:
+            crop(rng.randint(0, length))
+            continue
+        else:
+            crop(max(0, length - rng.randint(0, 3 * TAIL_KEEP)))
+            continue
+        if length + n > max_len:
+            crop(rng.randint(0, length))
+            continue
+        update(n)
+    return ops
+
+
+def _run_ops(sp, geo, seed, *, device="cpu"):
+    ref = _ref_like(sp)
+    for i, (kind, n) in enumerate(_ops(seed)):
+        if kind == "update":
+            _forward(sp, ref, n, geo, seed * 1000 + i, device=device,
+                     deferred=device == "cuda")
+        else:
+            ref.crop(n)
+            sp.crop(n)
+        assert ref.kv_layer_lengths() == sp.kv_layer_lengths(), (i, kind, n)
+        assert ref.get_seq_length() == sp.get_seq_length(), (i, kind, n)
+    return ref
+
+
+def _kvl(geo):
+    """K + V bytes per position per layer."""
+    h, d = GEOS[geo]
+    return 2 * h * d * DT.itemsize
+
+
+# --- the bitwise bar ---------------------------------------------------------
+
+@pytest.mark.parametrize("geo", GEOS)
+@pytest.mark.parametrize("seed", range(5))
+def test_returned_kv_is_bitwise_equal_to_the_plain_ring(make_spill, geo, seed):
+    sp = make_spill(geo, force_spill=(5, 6, 7))
+    _run_ops(sp, geo, seed)
+    assert sp.spilled_layers == (7, 6, 5)
+
+
+@pytest.mark.parametrize("geo", GEOS)
+@pytest.mark.parametrize("seed", range(3))
+def test_progressive_controller_spill_is_bitwise(make_spill, geo, seed):
+    """No forced layer: the controller spills 7 and 6 when the rings first
+    grow past 512 positions and 5 and 4 past 1024, each with its history so
+    far, in the middle of the random sequence."""
+    kvl = _kvl(geo)
+    sp = make_spill(geo, kv_vram_cap_bytes=7 * 1024 * kvl)
+    _run_ops(sp, geo, seed)
+    assert sp.spilled_layers and not set(sp.spilled_layers) & PINNED
+    assert set(sp.spilled_layers) <= set(ORDER)
+    assert sp._io.counters.write_bytes > 0
+
+
+@pytest.mark.parametrize("geo", GEOS)
+def test_crop_across_the_written_watermark_reloads_the_tail(make_spill, geo):  # Review Focus 4
+    sp = make_spill(geo, force_spill=(4, 5, 6, 7))
+    ref = _ref_like(sp)
+    G, kvl = sp._io.plan.granularity, _kvl(geo)
+    _forward(sp, ref, 300, geo, tag=1)
+    assert 37 < 300 - TAIL_KEEP - G                       # 37 is below what was written
+    before = sp._io.counters.read_bytes
+    ref.crop(37)
+    sp.crop(37)
+    assert sp._io.counters.read_bytes - before == 4 * G * kvl    # one block per layer
+    assert sp.kv_layer_lengths() == ref.kv_layer_lengths() == [37] * N_LAYERS
+    _forward(sp, ref, DRAFT + 1, geo, tag=2)              # nothing >= 37 comes back
+    _forward(sp, ref, 1, geo, tag=3)
+
+
+def test_a_verify_crop_never_reloads(make_spill):
+    geo = "llama-70b-like"
+    sp = make_spill(geo, force_spill=(4, 5, 6, 7))
+    ref = _ref_like(sp)
+    _forward(sp, ref, 300, geo, tag=1)
+    rng = random.Random(0)
+    for r in range(40):
+        _forward(sp, ref, DRAFT + 1, geo, tag=100 + r)
+        before = sp._io.counters.read_bytes
+        back = rng.randint(0, DRAFT)
+        n = ref.get_seq_length() - back
+        ref.crop(n)
+        sp.crop(n)
+        assert sp._io.counters.read_bytes == before, r
+    _forward(sp, ref, 1, geo, tag=999)
+
+
+@pytest.mark.parametrize("die_in, how", [(6, "stop"), (6, "acquire_raises"), (2, "stop")])
+@pytest.mark.parametrize("geo", GEOS)
+def test_a_forward_aborted_inside_a_layer_crops_back_exactly(make_spill, monkeypatch,
+                                                             geo, die_in, how):
+    """The forward dies inside layer `die_in`: the layers before it advanced
+    (spilled layer 5 among them when die_in is 6, its written watermark moving
+    past the old length), the rest did not. end_forward, then the pool's ragged
+    crop to the minimum, then the next turn: bitwise against the ring fed the
+    same surviving sequence."""
+    sp = make_spill(geo, force_spill=(5, 6, 7))
+    ref = _ref_like(sp)
+    _forward(sp, ref, 300, geo, tag=1)
+    sp.begin_forward(CHUNK)
+    for L in range(die_in):
+        k, v = _kv(geo, CHUNK, 2, L)
+        _check(ref.update(k, v, L), sp.update(k.clone(), v.clone(), L), ("abort", L))
+    if how == "acquire_raises":
+        real = sp._io.acquire
+
+        def broken(layer_idx):
+            if layer_idx == die_in:
+                raise P_io.SpillIOError("injected read failure")
+            return real(layer_idx)
+
+        monkeypatch.setattr(sp._io, "acquire", broken)
+        k, v = _kv(geo, CHUNK, 2, die_in)
+        with pytest.raises(OSError):
+            sp.update(k, v, die_in)
+        monkeypatch.undo()
+    sp.end_forward()
+    lengths = sp.kv_layer_lengths()
+    assert lengths == [300 + CHUNK] * die_in + [300] * (N_LAYERS - die_in)
+    m = min(lengths)
+    ref.crop(m)
+    sp.crop(m)
+    _forward(sp, ref, CHUNK, geo, tag=3)
+    _forward(sp, ref, 1, geo, tag=4)
+
+
+# --- the controller ----------------------------------------------------------
+
+def test_controller_spills_last_nonpinned_first_and_never_pinned(make_spill):
+    geo = "llama-70b-like"
+    kvl = _kvl(geo)
+    # 600 positions grow every ring to 1024: six of eight fit, plus one
+    # layer's growth transient (its old 512).
+    cap = (6 * 1024 + 512) * kvl
+    sp = make_spill(geo, kv_vram_cap_bytes=cap)
+    _feed(sp, None, 600, geo, tag=1)
+    assert sp.spilled_layers == (7, 6)
+    assert not set(sp.spilled_layers) & PINNED
+    assert sp.resident_kv_capacity_bytes() == 6 * 1024 * kvl <= cap
+
+
+def test_controller_charges_one_layers_growth_transient(make_spill):
+    geo = "llama-70b-like"
+    kvl = _kvl(geo)
+    sp = make_spill(geo, kv_vram_cap_bytes=(6 * 1024 + 511) * kvl)
+    _feed(sp, None, 600, geo, tag=1)
+    assert sp.spilled_layers == (7, 6, 5)            # 6 x 1024 + 512 is one too many
+
+
+def test_controller_does_not_spill_what_fits(make_spill):   # S4H: +8 % if you do
+    sp = make_spill("llama-1b-like", kv_vram_cap_bytes=10 ** 9, max_seq_len=4096)
+    _feed(sp, None, 2048, "llama-1b-like", tag=1)
+    assert sp.spilled_layers == ()
+    assert sp.spill_disk_bytes() == 0
+    assert sp._io.counters.write_bytes == 0
+
+
+def test_controller_out_of_spillable_layers_warns_once_and_carries_on(make_spill, capsys):
+    """R7: pinned KV alone over the cap. Every non-pinned layer spills, no
+    pinned one does, and the cache says so once, naming the bytes over."""
+    geo = "llama-70b-like"
+    kvl = _kvl(geo)
+    sp = make_spill(geo, kv_vram_cap_bytes=1)
+    ref = _ref_like(sp)
+    _feed(sp, ref, 1200, geo, tag=1)
+    for t in range(3):
+        _forward(sp, ref, 1, geo, tag=10 + t)
+    assert sp.spilled_layers == (7, 6, 5, 4)
+    out = capsys.readouterr().out
+    assert out.count("WARNING") == 1
+    assert f"{4 * 512 * kvl - 1} bytes over" in out       # the first forward's shortfall
+
+
+def test_resident_rings_grow_by_grow_step_clamped_to_the_ceiling(make_spill):
+    """Spec §6.3: doubling would spill about twice what is needed."""
+    geo = "llama-1b-like"
+    sp = make_spill(geo, cap_ceiling=1000, max_seq_len=4096)
+    ref = _ref_like(sp)
+    _feed(sp, ref, 600, geo, tag=1)
+    assert sp.key_cache[0].shape[-2] == 1000              # 1024, clamped to the ceiling
+    _feed(sp, ref, 500, geo, tag=2)
+    assert sp.key_cache[0].shape[-2] == 1536              # past the ceiling: 1100 -> 1536
+    _feed(sp, ref, 500, geo, tag=3)
+    assert sp.key_cache[0].shape[-2] == 2048              # 1600 -> 2048, never 3072
+    nc = make_spill(geo, cap_ceiling=None)
+    _feed(nc, None, 513, geo, tag=1)
+    assert nc.key_cache[0].shape[-2] == 1024
+
+
+# --- cache semantics callers rely on (spec §6.7) -----------------------------
+
+def test_crop_front_refuses_on_a_spilled_cache(make_spill):
+    geo = "llama-1b-like"
+    sp = make_spill(geo, force_spill=(7,))
+    _feed(sp, None, 100, geo, tag=1)
+    with pytest.raises(RuntimeError, match="KV spill"):
+        sp.crop_front(50)
+    plain = make_spill(geo)                               # nothing spilled: base behaviour
+    ref = _ref_like(plain)
+    _feed(plain, ref, 100, geo, tag=1)
+    ref.crop_front(50)
+    plain.crop_front(50)
+    _forward(plain, ref, 3, geo, tag=2)
+
+
+@pytest.mark.parametrize("parked", [False, True])
+@pytest.mark.parametrize("length", [37, 290])          # below / above the watermark (288)
+def test_copy_prefix_is_independent(make_spill, parked, length):
+    geo = "llama-70b-like"
+    sp = make_spill(geo, force_spill=(5, 6, 7))
+    ref = _ref_like(sp)
+    _forward(sp, ref, 300, geo, tag=1)
+    if parked:
+        sp.to_cpu()
+        ref.to_cpu()
+    disk = sp.spill_disk_bytes()
+    b, rb = sp.copy_prefix(length), ref.copy_prefix(length)
+    try:
+        assert isinstance(b, SpillKVCache) and b.spilled_layers == sp.spilled_layers
+        assert b.kv_layer_lengths() == rb.kv_layer_lengths() == [length] * N_LAYERS
+        if parked:
+            for c in (b, sp, rb, ref):
+                c.to_device("cpu")
+        # The borrower writes the same positions the owner has on disk.
+        _forward(b, rb, DRAFT + 1, geo, tag=2)
+        _feed(b, rb, 600, geo, tag=3)
+        assert sp.spill_disk_bytes() == disk
+        # The owner's returned KV is unchanged by anything the borrower did.
+        _forward(sp, ref, DRAFT + 1, geo, tag=4)
+        _forward(sp, ref, 1, geo, tag=5)
+    finally:
+        b.release_spill()
+
+
+@pytest.mark.parametrize("geo", GEOS)
+def test_park_and_restore_keep_spilled_bytes_in_place(make_spill, geo):
+    sp = make_spill(geo, force_spill=(5, 6, 7))
+    ref = _ref_like(sp)
+    _feed(sp, ref, 300, geo, tag=1)
+    for t in range(3):
+        _forward(sp, ref, 1, geo, tag=10 + t)
+    disk, c = sp.spill_disk_bytes(), sp._io.counters
+    moved = (c.read_bytes, c.write_bytes)
+    sp.to_cpu()
+    ref.to_cpu()
+    assert sp.spill_disk_bytes() == disk and (c.read_bytes, c.write_bytes) == moved
+    resident = [i for i in range(N_LAYERS) if not sp.is_spilled(i)]
+    for i in resident:                                    # compacted, as the base does
+        assert sp.key_cache[i].shape == ref.key_cache[i].shape
+    tails = sum(tk.nbytes + tv.nbytes for tk, tv in sp._tails.values())
+    assert tails > 0
+    assert sp.resident_bytes() == tails + sum(
+        ref.key_cache[i].nbytes + ref.value_cache[i].nbytes for i in resident)
+    sp.to_device("cpu")
+    ref.to_device("cpu")
+    assert sp.spill_disk_bytes() == disk and (c.read_bytes, c.write_bytes) == moved
+    _forward(sp, ref, 1, geo, tag=20)
+    _feed(sp, ref, 520, geo, tag=21)
+
+
+def test_detach_and_reattach_round_trip(make_spill):
+    geo = "llama-1b-like"
+    sp = make_spill(geo, force_spill=(5, 6, 7))
+    ref = _ref_like(sp)
+    _feed(sp, ref, 300, geo, tag=1)
+    _forward(sp, ref, 1, geo, tag=2)
+    state = sp.detach_spill_state()
+    assert isinstance(state, SpillState)
+    assert set(state.submitted) == set(state.used) == set(state.tails) == {5, 6, 7}
+    assert all(t.device.type == "cpu" for kv in state.tails.values() for t in kv)
+    assert state.used == {i: 301 for i in (5, 6, 7)}
+    again = SpillKVCache.from_spill_state(state)
+    try:
+        again._cap_ceiling = sp._cap_ceiling
+        assert again.spilled_layers == (7, 6, 5)
+        for i in range(N_LAYERS):                         # what decompress_cache does
+            if not again.is_spilled(i):
+                used = ref._seq_len[i]
+                again.update(ref.key_cache[i][..., :used, :].clone(),
+                             ref.value_cache[i][..., :used, :].clone(), i)
+        assert again.kv_layer_lengths() == ref.kv_layer_lengths()
+        _forward(again, ref, DRAFT + 1, geo, tag=3)
+        _feed(again, ref, 600, geo, tag=4)
+        assert again.spill_disk_bytes() > 0
+    finally:
+        again.release_spill()
+    assert state.file.allocated_bytes == 0                # one file, closed once
+    state.close()                                         # idempotent
+
+
+def test_a_detached_state_closes_its_file(make_spill):
+    geo = "llama-1b-like"
+    sp = make_spill(geo, force_spill=(6, 7))
+    _feed(sp, None, 300, geo, tag=1)
+    disk = sp.spill_disk_bytes()
+    state = sp.detach_spill_state()
+    assert disk > 0 and sp._io.disk_used_bytes() == disk
+    state.close()
+    assert sp._io.disk_used_bytes() == 0
+
+
+def test_release_spill_closes_the_file_once(make_spill):
+    geo = "llama-1b-like"
+    sp = make_spill(geo, force_spill=(7,))
+    _feed(sp, None, 300, geo, tag=1)
+    assert sp._io.disk_used_bytes() == sp.spill_disk_bytes() > 0
+    sp.release_spill()
+    sp.release_spill()
+    assert sp.spill_disk_bytes() == 0 and sp._io.disk_used_bytes() == 0
+
+
+def test_force_spill_of_a_pinned_layer_is_refused(make_spill):
+    with pytest.raises(ValueError, match="pinned"):
+        make_spill("llama-1b-like", force_spill=(2, 6))
+
+
+def test_kv_layer_indices_include_spilled_layers(make_spill):
+    geo = "llama-70b-like"
+    sp = make_spill(geo, force_spill=(4, 5, 6, 7))
+    _feed(sp, None, 70, geo, tag=1)
+    assert sp._kv_layer_indices() == list(range(N_LAYERS))
+    assert sp.kv_layer_lengths() == [70] * N_LAYERS
+    assert sp.get_seq_length() == 70 and sp.get_seq_length(6) == 70
+    assert [sp.is_spilled(i) for i in range(N_LAYERS)] == [False] * 4 + [True] * 4
+    for i in (4, 5, 6, 7):                                 # no ring VRAM
+        assert sp.key_cache[i].shape[-2] == 0 and sp.value_cache[i].shape[-2] == 0
+
+
+# --- CUDA ----------------------------------------------------------------------
+
+@cuda
+@pytest.mark.parametrize("geo", GEOS)
+@pytest.mark.parametrize("seed", range(2))
+def test_cuda_returned_kv_is_bitwise_equal_to_the_plain_ring(make_spill, geo, seed):
+    sp = make_spill(geo, device="cuda", force_spill=(5, 6, 7))
+    _run_ops(sp, geo, seed, device="cuda")
+    torch.cuda.synchronize()
+
+
+@cuda
+def test_cuda_progressive_controller_spill_is_bitwise(make_spill):
+    geo = "llama-70b-like"
+    kvl = _kvl(geo)
+    sp = make_spill(geo, device="cuda", kv_vram_cap_bytes=7 * 1024 * kvl)
+    _run_ops(sp, geo, 7, device="cuda")
+    assert sp.spilled_layers
+    torch.cuda.synchronize()
+
+
+@cuda
+def test_cuda_park_restore_and_crop_reload(make_spill):
+    geo = "llama-70b-like"
+    sp = make_spill(geo, device="cuda", force_spill=(5, 6, 7))
+    ref = _ref_like(sp)
+    _feed(sp, ref, 700, geo, tag=1, device="cuda", deferred=True)
+    sp.to_cpu()
+    ref.to_cpu()
+    assert all(tk.device.type == "cpu" for tk, _ in sp._tails.values())
+    sp.to_device("cuda")
+    ref.to_device("cuda")
+    assert all(t.device.type == "cuda" for kv in sp._tails.values() for t in kv)
+    ref.crop(41)
+    sp.crop(41)
+    _forward(sp, ref, DRAFT + 1, geo, tag=2, device="cuda", deferred=True)
+    _feed(sp, ref, 600, geo, tag=3, device="cuda", deferred=True)
+    torch.cuda.synchronize()
