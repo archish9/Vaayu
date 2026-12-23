@@ -419,6 +419,15 @@ def _teardown(app) -> None:
             print(f"[Vaayu-Server] KV writer close failed: "
                   f"{type(ex).__name__}: {ex}")
 
+    # KV spill: finish queued spill writes, stop its threads, unpin its host ring.
+    spill_io = getattr(getattr(engine, "model", None), "_kv_spill_io", None)
+    if spill_io is not None:
+        try:
+            spill_io.close()
+        except Exception as ex:                       # noqa: BLE001
+            print(f"[Vaayu-Server] KV spill I/O close failed: "
+                  f"{type(ex).__name__}: {ex}")
+
     app.state.engine = None
     try:
         import gc

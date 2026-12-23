@@ -71,10 +71,16 @@ class SpillKVCache(FP8DynamicCache):
         if force & pinned:
             raise ValueError(f"KV spill: force_spill layers {sorted(force & pinned)} are "
                              f"pinned, and a pinned layer's KV never spills")
+        if any(a <= b for a, b in zip(order, order[1:])):
+            raise ValueError(f"KV spill: spill_order {order} must be strictly descending "
+                             f"(the last layer spills first)")
         if set(order) & pinned:
             raise ValueError(f"KV spill: spill_order {order} names pinned layers "
                              f"{sorted(set(order) & pinned)}")
         plan = io.plan
+        if pinned | set(order) != set(range(plan.n_kv_layers)):
+            raise ValueError(f"KV spill: pinned {sorted(pinned)} and spill_order {order} "
+                             f"must together name every KV layer 0..{plan.n_kv_layers - 1}")
         tail_cap = tail_capacity(plan.granularity, int(tail_keep))
         if tail_cap != plan.tail_positions:
             # The plan priced the staging VRAM at plan.tail_positions per layer.

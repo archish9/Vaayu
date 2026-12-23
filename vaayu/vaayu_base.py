@@ -2624,7 +2624,8 @@ class VaayuBaseModel(GenerationMixin):
                  kv_persist_dir=None, kv_persist_sync=False,
                  enable_expert_usage=False, ram_cache_budget=None,
                  prefix_sessions=3, keep_awake="auto", pin_engine_threads=True,
-                 decode_top_k=None, decode_top_k_budget=DEFAULT_DECODE_TOP_K_BUDGET):
+                 decode_top_k=None, decode_top_k_budget=DEFAULT_DECODE_TOP_K_BUDGET,
+                 kv_spill=False, kv_spill_dir=None):
         """
         Sharded version of LlamaForCausalLM : the model is splitted into layer shards to reduce GPU memory usage.
         During the forward pass, the inputs are processed layer by layer, and the GPU memory is freed after each layer.
@@ -2653,8 +2654,33 @@ class VaayuBaseModel(GenerationMixin):
             see `resolve_compression`.
         hf_token: str, optional
             huggingface api token could be provided, by default None
+        kv_spill : bool or "auto", optional
+            dense KV spill: the KV of the transformer layers that are not pinned
+            lives in an O_DIRECT file and streams back each forward, so more
+            layers stay pinned or the context grows. True behaves like "auto":
+            the load-time gate (vaayu/kv_spill/gate.py) still decides. Default False.
+        kv_spill_dir : str, optional
+            the spill directory (on an SSD, never inside the model directory);
+            None = $XDG_CACHE_HOME/vaayu/kv-spill (else ~/.cache/vaayu/kv-spill).
         """
 
+        # Dense KV spill: what was asked, whether it runs, and why not. Set first, so
+        # every load path -- CPU, MoE, an early return, an exception -- carries it.
+        from .kv_spill.gate import REASON_DISABLED, REASON_NOT_CUDA
+        self.kv_spill = kv_spill
+        self.kv_spill_dir = kv_spill_dir
+        self._kv_spill_plan = None
+        self._kv_spill_io = None
+        self._kv_spill_pinned = frozenset()
+        self._kv_spill_order = ()
+        self._kv_spill_tail_keep = None
+        self.kv_spill_status = {
+            "requested": kv_spill, "on": False,
+            "reason": (REASON_DISABLED if kv_spill is False
+                       else REASON_NOT_CUDA if not (str(device).startswith("cuda")
+                                                    and torch.cuda.is_available())
+                       else "the load stopped before the KV spill gate"),
+            "pinned": None, "max_seq_len": None, "dir": None}
 
         # Diagnostic only (VAAYU_TRACE_ACT=1): per-layer activation norms during
         # prefill + the first decode step, to localize where hidden states go
@@ -2960,6 +2986,10 @@ class VaayuBaseModel(GenerationMixin):
         self._build_moe_geometry()
 
         self._vram_plan = None
+        # Dense KV spill, load side: set inside the CUDA plan block below only when
+        # the gate says ON; None keeps every later spill step a no-op.
+        _spill_args = _spill_today = _spill_probe = None
+        _spill_need = 0
         self._expert_tier_margin_bytes = 0
         self._expert_tier_planned_budget = 0   # load-time tier ceiling; 0 = no tier
         self._rebase_cut = 0                   # bytes the re-base itself has taken from the tier
@@ -3222,6 +3252,22 @@ class VaayuBaseModel(GenerationMixin):
                       f"very slow decode (a real hardware limit on this box, "
                       f"not a bug).")
 
+            # Dense KV spill (spec §6.1-§6.2): decided against the plan just built.
+            # The gate computes its inputs lazily, so a KV_SPILL=False or MoE load
+            # builds no probe cache, probes no directory, and prints one OFF line.
+            _spill_today = self._vram_plan
+            _spill_decision, _spill_probe, _spill_need = self._kv_spill_gate(
+                kv_spill=kv_spill, kv_spill_dir=kv_spill_dir,
+                requested_max_seq_len=max_seq_len,
+                drafter_model_path=drafter_model_path, floor_bytes=_derive_floor)
+            if _spill_decision.on:
+                _spill_args = self._kv_spill_plan_args(
+                    shape=_shape, floor_bytes=_derive_floor,
+                    pool_bytes=_free_vram - _layer_slack)
+                self._kv_spill_prepare(_spill_args, requested_max_seq_len=max_seq_len)
+            else:
+                self._kv_spill_off(_spill_decision.reason)
+
         if self.max_seq_len is None:
             # CPU / no-CUDA path (§5: dense and non-EXL3/CPU paths must keep
             # working; CPU builds no VramPlan at all since there is no free-VRAM
@@ -3231,6 +3277,13 @@ class VaayuBaseModel(GenerationMixin):
 
         if device.startswith("cuda"):
             self._init_pinned_layers()
+
+        # Dense KV spill: the pin count is known, so decide ON (window, reserve, capped
+        # shape) or OFF (the plan pinning ran against, unchanged). Before the RAM
+        # layer cache and the prefix pool, which read max_seq_len and the plan.
+        if _spill_args is not None:
+            self._kv_spill_finalize(_spill_args, today=_spill_today,
+                                    requested_max_seq_len=max_seq_len)
 
         # RAM layer cache — measured AFTER _init_pinned_layers so pinned-layer RAM
         # consumption is already reflected in available memory, preventing over-budget.
@@ -3252,10 +3305,17 @@ class VaayuBaseModel(GenerationMixin):
                     available_bytes=_eff_avail, override_bytes=ram_cache_budget)
                 _budget_note = describe_cache_budget(
                     available_bytes=_eff_avail, override_bytes=ram_cache_budget)
+                # KV spill ON: its host ring is allocated after this block (below),
+                # so the live figure above does not see it yet -- take it out here.
+                _cache_budget, _budget_note = self._kv_spill_ram_budget(_cache_budget, _budget_note)
             self.ram_cache = LayerRAMCache(_cache_budget)
             print(f"[Vaayu-Cache] {_budget_note}")
             self._prepopulate_ram_cache()
             self.loader_strategy._cache = self.ram_cache
+            # After the RAM layer cache, which measured LIVE available RAM: a ring
+            # registered before it would have been counted twice.
+            if self._kv_spill_plan is not None:
+                self._kv_spill_start_io(_spill_probe, _spill_need)
         else:
             self.ram_cache = None
 
@@ -4030,6 +4090,11 @@ class VaayuBaseModel(GenerationMixin):
         # S12: replay each resident decoder layer's static one-token decode work as
         # CUDA graphs -- the N=1 token is host-bound. CUDA only; captures nothing here
         # (the first eligible decode tokens do). No knob: self-checked, refuses loudly.
+        # The KV spill cache subclass must EXIST before the seams are installed:
+        # _install_seams wraps only the FP8DynamicCache subclasses defined when it runs
+        # (decode_graphs.py `_install_seams`), and begin_forward replays only a cache
+        # whose update carries the seam. Unconditional: the import is cheap.
+        from .kv_spill.cache import SpillKVCache  # noqa: F401
         from .decode_graphs import install_decode_graphs
         self._decode_graphs = install_decode_graphs(self)
 
@@ -4914,6 +4979,241 @@ class VaayuBaseModel(GenerationMixin):
         bucketed FP8DynamicCache."""
         return resolve_kv_cache_mode(self.kv_cache_mode, self.loader_strategy) != "fp16"
 
+    # --- Dense KV spill, load side (vaayu/kv_spill; spec §6.1-§6.2) ---------------
+    # __init__ runs: _kv_spill_gate -> _kv_spill_plan_args + _kv_spill_prepare (ON) or
+    # _kv_spill_off -> pinning -> _kv_spill_finalize -> the RAM layer cache, its budget
+    # through _kv_spill_ram_budget -> _kv_spill_start_io. Every figure is derived from
+    # the config, the dtype and the load's own VRAM plan (CLAUDE.md §5).
+
+    def _kv_spill_layout(self) -> "tuple[int, int, int, int]":
+        """(n_kv_layers, kv_heads, head_dim, elem_bytes) a dense spill plan is built
+        from: the transformer layers in the module tree (the indices pinning and the
+        cache use), the config's KV heads and head dim (the same fallback as
+        planned_kv_bytes_per_token), and the running dtype's width. The gate's layout
+        check proves the plan's KV figure is exactly these."""
+        prefix = self.layer_names_dict["layer_prefix"] + "."
+        n = sum(1 for name in self.layer_names if name.startswith(prefix))
+        n_heads = self.config.num_attention_heads
+        head_dim = getattr(self.config, "head_dim", None)
+        if not isinstance(head_dim, int):
+            head_dim = self.config.hidden_size // n_heads
+        kv_heads = getattr(self.config, "num_key_value_heads", n_heads)
+        return n, kv_heads, head_dim, torch.finfo(self.running_dtype).bits // 8
+
+    def _kv_spill_probe_cache(self) -> "tuple[bool, str]":
+        """(is the plain bf16 ring, the first fact that says not). Off ONE probe
+        cache of this load's own: `_cache_is_windowed` and its siblings are set only
+        when the prefix cache is on, so they cannot decide this."""
+        from .batch import cache_holds_recurrent_state, cache_is_one_length
+        mode = resolve_kv_cache_mode(self.kv_cache_mode, self.loader_strategy)
+        if mode != "bf16":
+            return False, f"kv_cache_mode {self.kv_cache_mode!r} resolves to {mode!r}"
+        probe = self._create_kv_cache()
+        if type(probe) is not FP8DynamicCache:          # a subclass (windowed, ...) is not
+            return False, f"the cache is {type(probe).__name__}"
+        if probe.quantize:
+            return False, "it quantizes K/V"
+        if cache_holds_recurrent_state(probe):
+            return False, "it holds recurrent state"
+        if cache_is_one_length(probe):
+            return False, "it is served at one length only"
+        if self.kv_cache_preallocated():
+            return False, "it is preallocated at max_seq_len"
+        return True, ""
+
+    def _kv_spill_probe_dir(self, kv_spill_dir, need_bytes: int):
+        """The spill directory's DirProbe. `~` is expanded; a directory inside the
+        model or split checkpoint directory is refused before anything is created
+        there (Vaayu never writes into a model directory)."""
+        from .kv_spill import gate
+        path = os.path.expanduser(kv_spill_dir) if kv_spill_dir else gate.default_spill_dir()
+        real = os.path.realpath(path)
+        for model_dir in (getattr(self, "model_local_path", None),
+                          getattr(self, "checkpoint_path", None)):
+            if not model_dir:
+                continue
+            root = os.path.realpath(str(model_dir))
+            if os.path.commonpath([real, root]) == root:
+                return gate.DirProbe(False, f"{path} is inside the model directory {model_dir} "
+                                            f"(Vaayu never writes into a model directory)",
+                                     path, 0, 0)
+        return gate.probe_spill_dir(path, need_bytes)
+
+    def _kv_spill_gate(self, *, kv_spill, kv_spill_dir, requested_max_seq_len,
+                       drafter_model_path, floor_bytes):
+        """Decide dense KV spill for this load (vaayu/kv_spill/gate.py). Returns
+        (decision, dir probe or None, need_bytes).
+
+        Inputs are computed LAZILY, in the gate's own order: a load refused by
+        KV_SPILL=False, MoE or a non-CUDA device builds no probe cache, and one
+        refused by any check before the directory probes no directory -- so those
+        loads do no extra work. need_bytes is one cache's worst case: every KV layer
+        at the full window (the requested one, else the plan's s_max) plus a verify.
+        `floor_bytes` is the floor plan_vram was given."""
+        from dataclasses import replace
+        from .kv_spill import gate
+        plan = self._vram_plan
+        inp = gate.SpillGateInputs(
+            kv_spill=kv_spill, is_moe=bool(self.is_moe),
+            is_cuda=str(self.running_device).startswith("cuda"),
+            cache_is_bf16_ring=False, cache_detail="not probed",
+            uniform_attention=False, layout_derivable=False,
+            enable_kv_persist=bool(self.enable_kv_persist),
+            drafter_model_path=drafter_model_path,
+            requested_max_seq_len=requested_max_seq_len,
+            planned_reserve_bytes=int(plan.reserve_bytes), floor_bytes=int(floor_bytes),
+            dir_probe=None)
+        decision = gate.decide_kv_spill(inp)
+        if decision.reason in (gate.REASON_DISABLED, gate.REASON_MOE, gate.REASON_NOT_CUDA):
+            return decision, None, 0
+        ring, detail = self._kv_spill_probe_cache()
+        n, kv_heads, head_dim, elem = self._kv_spill_layout()
+        kv_per_token = int(self.planned_kv_bytes_per_token()[0])
+        inp = replace(inp, cache_is_bf16_ring=ring, cache_detail=detail,
+                      uniform_attention=cache_config_if_non_uniform(self.config) is None,
+                      layout_derivable=(n > 0 and kv_per_token
+                                        == n * 2 * kv_heads * head_dim * elem))
+        decision = gate.decide_kv_spill(inp)
+        if decision.reason != gate.REASON_DIR.format(reason="not probed"):
+            return decision, None, 0
+        window = (requested_max_seq_len if requested_max_seq_len is not None
+                  else plan.s_max)
+        need = n * (kv_per_token // n) * (int(window) + int(self.draft_tokens) + 1)
+        probe = self._kv_spill_probe_dir(kv_spill_dir, need)
+        return gate.decide_kv_spill(replace(inp, dir_probe=probe)), probe, need
+
+    def _kv_spill_plan_args(self, *, shape, floor_bytes: int, pool_bytes: int) -> dict:
+        """Every plan_kv_spill argument except max_seq_len (finalize_spill's
+        derive_kwargs). `shape` is the load's uncapped shape, `floor_bytes` the floor
+        plan_vram was given, `pool_bytes` its free VRAM minus the layer slack."""
+        n, _kv_heads, head_dim, elem = self._kv_spill_layout()
+        row = head_dim * elem
+        draft = int(self.draft_tokens)
+        return dict(shape=shape, draft_tokens=draft, n_kv_layers=n,
+                    kv_layer_bytes_per_token=int(self.planned_kv_bytes_per_token()[0]) // n,
+                    pool_bytes=int(pool_bytes), floor_bytes=int(floor_bytes),
+                    chunk=max(1, int(self.prefill_chunk_size)), row_bytes=(row, row),
+                    tail_keep=draft + 1)
+
+    def _kv_spill_prepare(self, args: dict, *, requested_max_seq_len) -> None:
+        """Before pinning, spill ON. Only a REQUESTED window pins with spill room:
+        phase 1 gets the weights room at zero pins and phase 2 checks pin_fits per
+        pin. A default window pins against the plan as built -- the same pins as
+        OFF -- and is derived after pinning, by _kv_spill_finalize."""
+        if requested_max_seq_len is None:
+            return
+        from dataclasses import replace
+        from .kv_spill.plan import plan_kv_spill
+        plan = plan_kv_spill(max_seq_len=int(requested_max_seq_len), **args)
+        self._kv_spill_plan = plan
+        self._vram_plan = replace(self._vram_plan,
+                                  pinning_budget=max(0, plan.weights_room(0)))
+
+    def _kv_spill_finalize(self, args: dict, *, today, requested_max_seq_len) -> None:
+        """After pinning, spill ON so far: finalize_spill decides from the pin count.
+        OFF restores `today` (the plan pinning would have used) unchanged. ON replaces
+        the plan with the final window, reserve and pinning budget -- its reason is
+        REBUILT from those numbers, since it reaches env.json as plan_reason -- and
+        the shape with the capped one. Prints only when OFF; the ON line waits for
+        SpillIO (_kv_spill_start_io)."""
+        from dataclasses import replace
+        from .kv_spill.plan import finalize_spill
+        prefix = self.layer_names_dict["layer_prefix"] + "."
+        pinned = frozenset(int(name[len(prefix):]) for name in self.pinned_layer_names
+                           if name.startswith(prefix))
+        final = finalize_spill(
+            plan=self._kv_spill_plan, requested_max_seq_len=requested_max_seq_len,
+            planned_max_seq_len=today.max_seq_len, planned_reserve_bytes=today.reserve_bytes,
+            s_max=today.s_max, n_pinned=len(pinned), derive_kwargs=args)
+        if not final.on:
+            self._vram_plan = today
+            self._kv_spill_plan = None
+            self._kv_spill_off(final.reason)
+            return
+        plan, shape = final.plan, final.shape
+        self._kv_spill_plan = plan
+        self._kv_spill_pinned = pinned
+        self._kv_spill_order = tuple(sorted(set(range(plan.n_kv_layers)) - pinned, reverse=True))
+        self._kv_spill_tail_keep = int(args["tail_keep"])
+        gib = 1024.0 ** 3
+        pinning = max(0, plan.pool_bytes - final.reserve_bytes)
+        how = (f"caller-supplied, validated against S_max={today.s_max}"
+               if requested_max_seq_len is not None else
+               f"derived with KV spill: the largest multiple of the {plan.chunk}-token "
+               f"prefill chunk whose spill reserve at {len(pinned)} pinned layers fits the "
+               f"{plan.floor_bytes / gib:.2f} GiB reserve floor (capped at s_max={today.s_max})")
+        reason = (f"max_seq_len={final.max_seq_len} ({how}); "
+                  f"reserve={final.reserve_bytes / gib:.2f} GiB of which KV cap "
+                  f"{shape.kv_vram_cap_bytes / gib:.2f} GiB and spill staging "
+                  f"{shape.spill_staging_bytes / gib:.2f} GiB; "
+                  f"pinning budget={pinning / gib:.2f} GiB; KV spill ON")
+        self._vram_plan = replace(today, max_seq_len=final.max_seq_len,
+                                  reserve_bytes=final.reserve_bytes,
+                                  pinning_budget=pinning, reason=reason)
+        self._vram_shape = shape
+        self.max_seq_len = final.max_seq_len
+
+    def _kv_spill_ram_budget(self, budget: int, note: str) -> "tuple[int, str]":
+        """The RAM layer cache's budget and log note, less the spill host ring when
+        spill is ON (the ring is allocated after the cache measures live RAM)."""
+        plan = self._kv_spill_plan
+        if plan is None:
+            return budget, note
+        ring = plan.host_ring_bytes()
+        out = max(0, int(budget) - ring)
+        return out, f"{note}; KV spill host ring {ring / 1e9:.2f} GB taken out -> {out / 1e9:.1f} GB"
+
+    def _kv_spill_start_io(self, probe, need_bytes: int) -> None:
+        """Build SpillIO (ring, write area, landing buffers, threads) and print the
+        one ON line. A failure FAILS the load: pinning already used spill's room, so
+        falling back to OFF would leave more layers pinned than the reserve allows."""
+        from .kv_spill import gate
+        from .kv_spill.io import SpillIO
+        from .kv_spill.plan import WRITE_SLOTS
+        plan = self._kv_spill_plan
+        # The gate's own margin: a tenth of the filesystem, at least one worst case.
+        disk_budget = probe.free_bytes - max(int(gate._FREE_FRACTION * probe.fs_total_bytes),
+                                             int(need_bytes))
+        try:
+            self._kv_spill_io = SpillIO(device=self.running_device, plan=plan,
+                                        directory=probe.path, disk_budget_bytes=disk_budget)
+        except Exception as e:
+            raise RuntimeError(
+                f"KV spill: setting up the spill I/O in {probe.path} failed "
+                f"({type(e).__name__}: {e}). Spill already decided how many layers to pin, "
+                f"so this load cannot fall back to spill OFF; set KV_SPILL = False and load "
+                f"again.") from e
+        n, n_pinned = plan.n_kv_layers, len(self._kv_spill_pinned)
+        shape = self._vram_shape
+        gib = 1024.0 ** 3
+        self.kv_spill_status.update(on=True, reason=gate.REASON_ELIGIBLE, pinned=n_pinned,
+                                    max_seq_len=self.max_seq_len, dir=probe.path)
+        print(f"[Vaayu-Spill] ON: dir={probe.path}, pinned={n_pinned}/{n} transformer layers, "
+              f"max_seq_len={self.max_seq_len}, "
+              f"reserve={self._vram_plan.reserve_bytes / gib:.2f} GiB "
+              f"(KV cap {shape.kv_vram_cap_bytes / gib:.2f} GiB, staging "
+              f"{shape.spill_staging_bytes / gib:.2f} GiB), host ring "
+              f"{plan.host_ring_bytes() / gib:.2f} GiB, disk budget {disk_budget / gib:.1f} GiB")
+        # CLAUDE.md §5: a real limit of the geometry is warned, never silent.
+        flush = (n - n_pinned) * plan.granularity
+        area = WRITE_SLOTS * (plan.chunk + plan.granularity)
+        if flush > area:
+            print(f"[Vaayu-Spill] WARNING: a decode flush of the {n - n_pinned} spilled layers "
+                  f"({flush} positions) is larger than the {area}-position write area, so a "
+                  f"decode token can wait for the spill writer (a real limit of this "
+                  f"geometry, not a bug)")
+
+    def _kv_spill_off(self, reason: str) -> None:
+        self.kv_spill_status.update(on=False, reason=reason)
+        print(f"[Vaayu-Spill] OFF: {reason}")
+
+    def kv_spill_counters(self) -> "dict | None":
+        """The spill I/O counters (vaayu/kv_spill/io.py SpillCounters) as a dict, or
+        None when spill is OFF."""
+        import dataclasses
+        io = getattr(self, "_kv_spill_io", None)
+        return None if io is None else dataclasses.asdict(io.counters)
+
     def _refuse_unsupported_prefix_cache(self):
         """Clear `enable_prefix_cache`, with one WARNING, if this model's cache cannot back it.
 
@@ -5267,6 +5567,12 @@ class VaayuBaseModel(GenerationMixin):
             for attr_name in layer_prefix.split("."):
                 model_attr = getattr(model_attr, attr_name)
             total_layers = len(model_attr)
+            # KV spill with a requested window: the reserve grows with every pinned
+            # layer (its KV stays resident at the full window), so each pin must fit
+            # the weights room LEFT at that pin count, not one flat budget.
+            from .kv_spill.plan import pin_fits
+            _spill_plan = getattr(self, "_kv_spill_plan", None)
+            _xformer_pinned = 0
 
             for i in range(total_layers):
                 if not self.is_moe and effective_max_pinned > 0 and i >= effective_max_pinned:
@@ -5278,7 +5584,8 @@ class VaayuBaseModel(GenerationMixin):
                     else:
                         tensors = self.loader_strategy.load_from_disk(layer_name, self.checkpoint_path)
                     size = sum(t.nbytes for t in tensors.values())
-                    if used + size > budget:
+                    if (used + size > budget if _spill_plan is None
+                            else not pin_fits(_spill_plan, used, size, _xformer_pinned + 1)):
                         print(f"[Vaayu-Pin] budget exhausted at {layer_name} "
                               f"({used / 1e9:.2f}/{budget / 1e9:.2f} GB)")
                         break
@@ -5294,6 +5601,7 @@ class VaayuBaseModel(GenerationMixin):
                         self.non_expert_pinned_layer_names.add(layer_name)
                     else:
                         self.pinned_layer_names.add(layer_name)
+                        _xformer_pinned += 1
                     used += size
                     _pin_label = "non-expert-pinned" if _is_non_expert_pin else "pinned"
                     print(f"[Vaayu-Pin] {_pin_label} {layer_name}: "
@@ -8434,6 +8742,11 @@ class VaayuBaseModel(GenerationMixin):
         # still closes when the body raises (its admission asserts do,
         # routinely). Not reachable through the server today:
         # MAX_BATCH_SIZE = 1 (CLAUDE.md section 8 #3).
+        # KV spill plans ONE cache's staging, tails and write area (spec: N=1 only).
+        # A generator, so this raises at the first next(), before any work.
+        if getattr(self, "_kv_spill_plan", None) is not None:
+            raise NotImplementedError(
+                "batched_generate is N>1 and KV spill is N=1 only; set KV_SPILL = False")
         with keepawake_for(self):
             from .batch import (sample_step, batch_position_ids, batch_common_prefix,
                                 broadcast_cache_rows, slice_cache_row_unpadded,

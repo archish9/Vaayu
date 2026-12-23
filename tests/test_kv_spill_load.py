@@ -1,0 +1,649 @@
+"""KV spill, Task 6: the engine LOAD path -- gate, spill plan, spill-aware pinning,
+finalize, RAM budget, SpillIO and the one `[Vaayu-Spill]` line.
+
+No model is loaded. The load-path pieces are small methods of VaayuBaseModel,
+driven here on bare stand-ins (`object.__new__(VaayuBaseModel)` plus the
+attributes each one reads); where the property is "the loader passes X", the
+test reads `__init__`'s own source, as this suite already does for other load
+sites. Geometries are synthetic (CLAUDE.md §5): a Llama-70B-like and a
+Llama-1B-like row from tests/test_vram_plan.py.
+"""
+import ast
+import dataclasses
+import inspect
+import os
+import textwrap
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from tests.test_vram_plan import GEOMETRIES, shape_for
+from vaayu.kv_spill import gate as G
+from vaayu.kv_spill import plan as P
+from vaayu.vaayu_base import FP8DynamicCache, VaayuBaseModel
+from vaayu.vram_plan import VramPlan
+
+GEOS = ("llama-70b", "llama-1b")
+DRAFT = 5
+CHUNK = 512
+PREFIX = "model.layers"
+_GIB = 1024 ** 3
+
+
+# --- stand-ins -----------------------------------------------------------------
+
+def _kvl(geo):
+    g = GEOMETRIES[geo]
+    return 2 * g["num_key_value_heads"] * g["head_dim"] * 2
+
+
+def _status(kv_spill="auto"):
+    return {"requested": kv_spill, "on": False, "reason": "undecided",
+            "pinned": None, "max_seq_len": None, "dir": None}
+
+
+def _dense(tmp_path, geo="llama-70b", **over):
+    """A dense CUDA load as far as the spill gate can see it."""
+    g = GEOMETRIES[geo]
+    n = g["num_hidden_layers"]
+    m = object.__new__(VaayuBaseModel)
+    m.is_moe = False
+    m.running_device = "cuda:0"
+    m.enable_kv_persist = False
+    m.kv_cache_mode = "auto"
+    m.loader_strategy = None
+    m.draft_tokens = DRAFT
+    m.prefill_chunk_size = CHUNK
+    m.running_dtype = torch.bfloat16
+    m.config = SimpleNamespace(num_hidden_layers=n, num_attention_heads=g["n_heads"],
+                               num_key_value_heads=g["num_key_value_heads"],
+                               head_dim=g["head_dim"], hidden_size=g["hidden"])
+    m.layer_names_dict = {"embed": "model.embed_tokens", "norm": "model.norm",
+                          "lm_head": "lm_head", "layer_prefix": PREFIX}
+    m.layer_names = (["model.embed_tokens"] + [f"{PREFIX}.{i}" for i in range(n)]
+                     + ["model.norm", "lm_head"])
+    m.model_local_path = str(tmp_path / "model")
+    m.checkpoint_path = str(tmp_path / "model" / "splitted_model")
+    m._vram_plan = VramPlan(max_seq_len=8192, reserve_bytes=11 * _GIB,
+                            pinning_budget=2 * _GIB, s_max=60000, reason="today")
+    m.planned_kv_bytes_per_token = lambda: (n * _kvl(geo), True, "config")
+    m.probes_built = 0
+
+    def make_cache():
+        m.probes_built += 1
+        return FP8DynamicCache(quantize=False)
+    m._create_kv_cache = make_cache
+    m.kv_spill_status = _status()
+    m._kv_spill_plan = None
+    m._kv_spill_io = None
+    for k, v in over.items():
+        setattr(m, k, v)
+    return m
+
+
+@pytest.fixture
+def dir_spy(monkeypatch, tmp_path):
+    """Records every spill-dir probe; answers OK with plenty of room."""
+    calls = []
+
+    def probe(path, need_bytes, **kw):
+        calls.append((path, need_bytes))
+        return G.DirProbe(True, "", path, 10 ** 12, 2 * 10 ** 12)
+    monkeypatch.setattr(G, "probe_spill_dir", probe)
+    return calls
+
+
+def _gate(m, **kw):
+    args = dict(kv_spill="auto", kv_spill_dir=None, requested_max_seq_len=None,
+                drafter_model_path=None, floor_bytes=int(3.5 * _GIB))
+    args.update(kw)
+    return VaayuBaseModel._kv_spill_gate(m, **args)
+
+
+def _plan(geo, *, max_seq_len=4096, pool_bytes=0, floor_bytes=0):
+    g = GEOMETRIES[geo]
+    row = g["head_dim"] * 2
+    shape = dataclasses.replace(shape_for(geo), kv_per_token=g["num_hidden_layers"] * _kvl(geo))
+    return P.plan_kv_spill(
+        shape=shape, max_seq_len=max_seq_len, draft_tokens=DRAFT,
+        n_kv_layers=g["num_hidden_layers"], kv_layer_bytes_per_token=_kvl(geo),
+        pool_bytes=pool_bytes, floor_bytes=floor_bytes, chunk=CHUNK,
+        row_bytes=(row, row), tail_keep=DRAFT + 1)
+
+
+def _init_src():
+    return inspect.getsource(VaayuBaseModel.__init__)
+
+
+# --- the brief's tests -----------------------------------------------------------
+
+def test_spill_subclass_carries_the_decode_graph_seam():
+    from vaayu.decode_graphs import _SEAM, _install_seams
+    from vaayu.kv_spill.cache import SpillKVCache
+    _install_seams(SimpleNamespace(_moe_blocks=()))
+    assert getattr(SpillKVCache.update, _SEAM, False)
+
+
+def test_the_spill_subclass_is_imported_before_the_seams_are_installed():
+    """`_install_seams` wraps only the FP8DynamicCache subclasses that EXIST when
+    it runs, so the import must precede install_decode_graphs on every load."""
+    src = _init_src()
+    imp = src.index("from .kv_spill.cache import SpillKVCache")
+    assert imp < src.index("self._decode_graphs = install_decode_graphs(self)")
+
+
+def test_engine_signature_defaults_spill_off():
+    sig = inspect.signature(VaayuBaseModel.__init__)
+    assert sig.parameters["kv_spill"].default is False
+    assert sig.parameters["kv_spill_dir"].default is None
+
+
+def test_batched_generate_refuses_with_spill_on():
+    """batched_generate is a generator, so its body -- and the refusal -- runs
+    at the first next(), before any work (no keep-awake, no admission)."""
+    m = object.__new__(VaayuBaseModel)
+    m._kv_spill_plan = object()
+    with pytest.raises(NotImplementedError, match="KV_SPILL"):
+        next(VaayuBaseModel.batched_generate(m, []))
+
+
+def test_kv_spill_status_is_set_when_off(monkeypatch):
+    """Set at the very top of __init__, so even a load that dies early carries it.
+    No stand-in in tests/ runs a full load to `_init_pinned_layers` (the two that
+    reach it call the method directly), so this drives the real __init__ up to the
+    checkpoint split and stops it there."""
+    import vaayu.vaayu_base as vb
+
+    class Stop(Exception):
+        pass
+
+    def stop(*a, **kw):
+        raise Stop
+    monkeypatch.setattr(vb, "find_or_create_local_splitted_path", stop)
+    for kv_spill, reason in ((False, G.REASON_DISABLED), ("auto", G.REASON_NOT_CUDA)):
+        m = object.__new__(VaayuBaseModel)
+        with pytest.raises(Stop):
+            VaayuBaseModel.__init__(m, "/nonexistent", device="cpu", kv_spill=kv_spill)
+        assert m.kv_spill_status == {"requested": kv_spill, "on": False, "reason": reason,
+                                     "pinned": None, "max_seq_len": None, "dir": None}
+        assert m._kv_spill_plan is None and m._kv_spill_io is None
+        assert m.kv_spill == kv_spill and m.kv_spill_dir is None
+        assert VaayuBaseModel.kv_spill_counters(m) is None
+
+
+# --- the gate: lazy, in gate order (R16) ---------------------------------------
+
+@pytest.mark.parametrize("over,kw,reason", [
+    ({}, dict(kv_spill=False), G.REASON_DISABLED),
+    (dict(is_moe=True), {}, G.REASON_MOE),
+    (dict(running_device="cpu"), {}, G.REASON_NOT_CUDA),
+])
+def test_an_early_refusal_builds_no_probe_cache_and_probes_no_dir(tmp_path, dir_spy,
+                                                                   over, kw, reason):
+    m = _dense(tmp_path, **over)
+    decision, probe, need = _gate(m, **kw)
+    assert decision == G.SpillDecision(False, reason)
+    assert m.probes_built == 0, "a probe cache was built for a load the gate already refused"
+    assert dir_spy == [], "the spill dir was probed for a load the gate already refused"
+    assert probe is None and need == 0
+
+
+@pytest.mark.parametrize("geo", GEOS)
+@pytest.mark.parametrize("requested", [None, 32768])
+def test_an_eligible_dense_load_probes_the_dir_for_one_worst_case_cache(
+        tmp_path, dir_spy, geo, requested):
+    """R8: need = n_kv_layers * kvL * (S + draft + 1), S the requested window or
+    the plan's s_max when none was asked for."""
+    m = _dense(tmp_path, geo)
+    n = GEOMETRIES[geo]["num_hidden_layers"]
+    decision, probe, need = _gate(m, requested_max_seq_len=requested)
+    assert decision == G.SpillDecision(True, G.REASON_ELIGIBLE)
+    assert m.probes_built == 1
+    S = requested if requested is not None else m._vram_plan.s_max
+    assert need == n * _kvl(geo) * (S + DRAFT + 1)
+    assert dir_spy == [(G.default_spill_dir(), need)]
+    assert probe.ok and probe.path == G.default_spill_dir()
+
+
+def test_a_refusal_after_the_probe_cache_probes_no_dir(tmp_path, dir_spy):
+    m = _dense(tmp_path)
+    decision, probe, _ = _gate(m, drafter_model_path="/some/drafter")
+    assert decision == G.SpillDecision(False, G.REASON_DRAFTER)
+    assert dir_spy == [] and probe is None
+
+
+class _NotPlainRing(FP8DynamicCache):
+    pass
+
+
+@pytest.mark.parametrize("over,detail", [
+    (dict(kv_cache_mode="fp8"), "kv_cache_mode 'fp8' resolves to 'fp8'"),
+    (dict(_create_kv_cache=lambda: _NotPlainRing(quantize=False)), "the cache is _NotPlainRing"),
+    (dict(_create_kv_cache=lambda: FP8DynamicCache(quantize=True)), "it quantizes K/V"),
+    (dict(kv_cache_preallocated=lambda: True), "it is preallocated at max_seq_len"),
+])
+def test_the_bf16_ring_comes_from_the_gates_own_probe(tmp_path, dir_spy, over, detail):
+    """R16: decided off one probe cache, NOT off `_cache_is_windowed` & co., which
+    only the prefix-cache refusal sets."""
+    m = _dense(tmp_path, **over)
+    m._cache_is_windowed = m._cache_is_one_length = m._cache_holds_recurrent_state = False
+    decision, _, _ = _gate(m)
+    assert decision == G.SpillDecision(False, G.REASON_NOT_BF16_RING.format(detail=detail))
+    assert dir_spy == []
+
+
+def test_a_recurrent_or_one_length_probe_refuses(tmp_path, dir_spy):
+    one = FP8DynamicCache(quantize=False)
+    one.is_one_length = True
+    m = _dense(tmp_path, _create_kv_cache=lambda: one)
+    assert _gate(m)[0].reason == G.REASON_NOT_BF16_RING.format(
+        detail="it is served at one length only")
+
+
+def test_layout_must_match_the_plans_kv_figure(tmp_path, dir_spy):
+    n = GEOMETRIES["llama-70b"]["num_hidden_layers"]
+    m = _dense(tmp_path, planned_kv_bytes_per_token=lambda: ((n - 1) * _kvl("llama-70b"),
+                                                            True, "config"))
+    assert _gate(m)[0] == G.SpillDecision(False, G.REASON_NO_LAYOUT)
+
+
+def test_a_non_uniform_config_refuses(tmp_path, dir_spy):
+    m = _dense(tmp_path)
+    m.config.sliding_window = 4096
+    assert _gate(m)[0] == G.SpillDecision(False, G.REASON_NOT_UNIFORM)
+
+
+# --- the spill dir (R13) -------------------------------------------------------
+
+@pytest.mark.parametrize("inside", ["model", "model/splitted_model/kv"])
+def test_a_spill_dir_inside_the_model_dir_is_refused(tmp_path, dir_spy, inside):
+    m = _dense(tmp_path)
+    (tmp_path / "model").mkdir()
+    target = tmp_path / inside
+    decision, probe, _ = _gate(m, kv_spill_dir=str(target))
+    assert not decision.on and decision.reason.startswith(G.REASON_DIR.format(reason=""))
+    assert "model directory" in decision.reason
+    assert dir_spy == [], "a dir inside the model dir was probed (and so created)"
+    assert not probe.ok
+    if inside != "model":
+        assert not target.exists()
+
+
+def test_the_spill_dir_is_user_expanded(tmp_path, dir_spy, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    m = _dense(tmp_path)
+    decision, probe, _ = _gate(m, kv_spill_dir="~/kv")
+    assert decision.on
+    assert dir_spy[0][0] == str(tmp_path / "home" / "kv") == probe.path
+
+
+# --- plan inputs: floor, pool, layout (R20) -------------------------------------
+
+@pytest.mark.parametrize("geo", GEOS)
+def test_plan_args_derive_the_layout_from_config_and_dtype(tmp_path, geo):
+    g = GEOMETRIES[geo]
+    m = _dense(tmp_path, geo)
+    shape = shape_for(geo)
+    args = VaayuBaseModel._kv_spill_plan_args(m, shape=shape, floor_bytes=123,
+                                              pool_bytes=456)
+    assert args == dict(shape=shape, draft_tokens=DRAFT,
+                        n_kv_layers=g["num_hidden_layers"],
+                        kv_layer_bytes_per_token=_kvl(geo), pool_bytes=456,
+                        floor_bytes=123, chunk=CHUNK,
+                        row_bytes=(g["head_dim"] * 2, g["head_dim"] * 2),
+                        tail_keep=DRAFT + 1)
+    P.plan_kv_spill(max_seq_len=4096, **args)          # every argument it needs
+
+
+def _calls_in_init(name):
+    tree = ast.parse(textwrap.dedent(_init_src()))
+    return [c for c in ast.walk(tree) if isinstance(c, ast.Call)
+            and getattr(c.func, "attr", getattr(c.func, "id", None)) == name]
+
+
+def _kw(call, arg):
+    return next(ast.unparse(k.value) for k in call.keywords if k.arg == arg)
+
+
+def test_the_spill_floor_is_the_floor_plan_vram_is_given():
+    """R20: never the bare _VRAM_RESERVE_FLOOR_BYTES -- under a score-materializing
+    kernel the load's own floor is larger, and spill must not reserve below it."""
+    floors = {_kw(c, "reserve_floor") for c in _calls_in_init("plan_vram")
+              if any(k.arg == "free_vram" and ast.unparse(k.value) == "_free_vram"
+                     for k in c.keywords) and _kw(c, "shape") == "_shape"}
+    assert floors == {"_derive_floor"}
+    (gate,) = _calls_in_init("_kv_spill_gate")
+    (args,) = _calls_in_init("_kv_spill_plan_args")
+    assert _kw(gate, "floor_bytes") == "_derive_floor" == _kw(args, "floor_bytes")
+    assert _kw(args, "pool_bytes") == "_free_vram - _layer_slack"
+    assert _kw(args, "shape") == "_shape"
+
+
+# --- before pinning: only a REQUESTED window gets spill room --------------------
+
+def test_a_requested_window_pins_against_weights_room_at_zero(tmp_path):
+    m = _dense(tmp_path)
+    today = m._vram_plan
+    args = VaayuBaseModel._kv_spill_plan_args(m, shape=shape_for("llama-70b"),
+                                              floor_bytes=int(3.5 * _GIB),
+                                              pool_bytes=14 * _GIB)
+    VaayuBaseModel._kv_spill_prepare(m, args, requested_max_seq_len=32768)
+    plan = m._kv_spill_plan
+    assert plan == P.plan_kv_spill(max_seq_len=32768, **args)
+    assert m._vram_plan == dataclasses.replace(today, pinning_budget=plan.weights_room(0))
+
+
+def test_a_default_window_pins_against_todays_plan(tmp_path):
+    m = _dense(tmp_path)
+    today = m._vram_plan
+    args = VaayuBaseModel._kv_spill_plan_args(m, shape=shape_for("llama-70b"),
+                                              floor_bytes=int(3.5 * _GIB),
+                                              pool_bytes=14 * _GIB)
+    VaayuBaseModel._kv_spill_prepare(m, args, requested_max_seq_len=None)
+    assert m._kv_spill_plan is None and m._vram_plan is today
+
+
+# --- phase 2 of _init_pinned_layers --------------------------------------------
+
+class _Strategy:
+    def __init__(self, sizes):
+        self.sizes = sizes
+        self.injected = []
+
+    def load_from_disk(self, layer_name, checkpoint_path):
+        return {f"{layer_name}.w": torch.empty(self.sizes.get(layer_name, 0),
+                                               dtype=torch.uint8)}
+
+    def inject_to_gpu(self, model, layer_name, tensors, *a, **kw):
+        self.injected.append(layer_name)
+
+
+def _pin_model(n_layers, layer_bytes, *, budget, plan):
+    names = {"embed": "model.embed_tokens", "norm": "model.norm", "lm_head": "lm_head",
+             "layer_prefix": PREFIX}
+    sizes = {f"{PREFIX}.{i}": layer_bytes for i in range(n_layers)}
+    sizes.update({"model.embed_tokens": 0, "model.norm": 0, "lm_head": 0})
+    m = SimpleNamespace(
+        layer_names_dict=names, loader_strategy=_Strategy(sizes), checkpoint_path="/x",
+        model=SimpleNamespace(model=SimpleNamespace(layers=[None] * n_layers)),
+        running_device="cpu", running_dtype=torch.bfloat16, hf_quantizer=None,
+        pinned_layer_names=set(), non_expert_pinned_layer_names=set(), is_moe=False,
+        max_pinned_layers=-1, _kv_spill_plan=plan)
+    m._get_vram_pinning_budget = lambda: budget
+    m._install_cpu_resident_embedding = lambda tensors=None: False
+    m._dense_transformer_layer_size = lambda: (0, 0)
+    return m
+
+
+def _xformer_pinned(m):
+    return sorted(int(n.rsplit(".", 1)[1]) for n in m.pinned_layer_names
+                  if n.startswith(PREFIX + "."))
+
+
+@pytest.mark.parametrize("geo", GEOS)
+@pytest.mark.parametrize("k", [0, 3])
+def test_phase_two_pins_by_pin_fits_when_spill_room_is_planned(geo, k):
+    """Each pin must fit the weights room LEFT at that pin count: the reserve grows
+    with every pinned layer's full-window KV, so a flat budget check would over-pin."""
+    L = 1000
+    base = _plan(geo)
+    # Half a layer of slack past k pins: phase 2 runs even at k = 0 (budget > 0).
+    plan = dataclasses.replace(base, pool_bytes=base.reserve_for(k) + k * L + L // 2)
+    assert all(P.pin_fits(plan, i * L, L, i + 1) for i in range(k))
+    assert not P.pin_fits(plan, k * L, L, k + 1)
+    if k:                                          # a flat budget would pin past k
+        assert plan.weights_room(0) > (k + 1) * L
+    m = _pin_model(GEOMETRIES[geo]["num_hidden_layers"], L,
+                   budget=plan.weights_room(0), plan=plan)
+    VaayuBaseModel._init_pinned_layers(m)
+    assert _xformer_pinned(m) == list(range(k))
+
+
+def test_phase_two_keeps_the_flat_budget_with_no_spill_plan(capsys):
+    m = _pin_model(8, 1000, budget=3500, plan=None)
+    VaayuBaseModel._init_pinned_layers(m)
+    assert _xformer_pinned(m) == [0, 1, 2]
+    assert f"[Vaayu-Pin] budget exhausted at {PREFIX}.3 (0.00/0.00 GB)" in capsys.readouterr().out
+
+
+# --- after pinning: finalize ----------------------------------------------------
+
+def _finalize_model(tmp_path, geo, n_pinned):
+    m = _dense(tmp_path, geo)
+    m.pinned_layer_names = {"model.norm"} | {f"{PREFIX}.{i}" for i in range(n_pinned)}
+    m._vram_shape = shape_for(geo)
+    m.max_seq_len = m._vram_plan.max_seq_len
+    return m
+
+
+@pytest.mark.parametrize("geo", GEOS)
+def test_a_default_window_derives_past_today_and_rebuilds_the_plan(tmp_path, capsys, geo):
+    n = GEOMETRIES[geo]["num_hidden_layers"]
+    m = _finalize_model(tmp_path, geo, n_pinned=n // 4)
+    today = m._vram_plan
+    floor = int(3.5 * _GIB)
+    args = VaayuBaseModel._kv_spill_plan_args(m, shape=shape_for(geo), floor_bytes=floor,
+                                              pool_bytes=14 * _GIB)
+    VaayuBaseModel._kv_spill_finalize(m, args, today=today, requested_max_seq_len=None)
+    plan = m._kv_spill_plan
+    assert plan is not None and m.max_seq_len == plan.max_seq_len > today.max_seq_len
+    assert m._kv_spill_pinned == frozenset(range(n // 4))
+    assert m._kv_spill_order == tuple(range(n - 1, n // 4 - 1, -1))
+    assert m._kv_spill_tail_keep == DRAFT + 1
+    vp = m._vram_plan
+    assert (vp.max_seq_len, vp.reserve_bytes, vp.s_max) == (plan.max_seq_len, floor, today.s_max)
+    assert vp.pinning_budget == 14 * _GIB - floor
+    assert m._vram_shape == plan.capped_shape(n // 4)
+    # R22: rebuilt from the final numbers, not today's text plus a suffix.
+    assert vp.reason.endswith("; KV spill ON") and "today" not in vp.reason
+    assert f"max_seq_len={plan.max_seq_len}" in vp.reason
+    assert f"{floor / _GIB:.2f} GiB" in vp.reason
+    assert capsys.readouterr().out == ""          # the ON line waits for SpillIO
+
+
+def test_a_requested_window_keeps_its_window_and_reserves_for_the_pins(tmp_path):
+    m = _finalize_model(tmp_path, "llama-70b", n_pinned=19)
+    today = m._vram_plan
+    args = VaayuBaseModel._kv_spill_plan_args(m, shape=shape_for("llama-70b"),
+                                              floor_bytes=int(3.5 * _GIB),
+                                              pool_bytes=14 * _GIB)
+    VaayuBaseModel._kv_spill_prepare(m, args, requested_max_seq_len=32768)
+    plan = m._kv_spill_plan
+    VaayuBaseModel._kv_spill_finalize(m, args, today=today, requested_max_seq_len=32768)
+    assert m._kv_spill_plan is plan and m.max_seq_len == 32768
+    assert m._vram_plan.reserve_bytes == plan.reserve_for(19)
+    assert "caller-supplied" in m._vram_plan.reason
+
+
+@pytest.mark.parametrize("geo", GEOS)
+def test_every_layer_pinned_restores_todays_plan(tmp_path, capsys, geo):
+    n = GEOMETRIES[geo]["num_hidden_layers"]
+    m = _finalize_model(tmp_path, geo, n_pinned=n)
+    today, shape = m._vram_plan, m._vram_shape
+    args = VaayuBaseModel._kv_spill_plan_args(m, shape=shape, floor_bytes=int(3.5 * _GIB),
+                                              pool_bytes=14 * _GIB)
+    VaayuBaseModel._kv_spill_prepare(m, args, requested_max_seq_len=8192)
+    VaayuBaseModel._kv_spill_finalize(m, args, today=today, requested_max_seq_len=8192)
+    assert m._vram_plan is today and m._vram_shape is shape and m._kv_spill_plan is None
+    assert m.max_seq_len == today.max_seq_len
+    assert capsys.readouterr().out == f"[Vaayu-Spill] OFF: {P.REASON_ALL_PINNED}\n"
+    assert m.kv_spill_status["reason"] == P.REASON_ALL_PINNED and not m.kv_spill_status["on"]
+
+
+# --- the RAM layer cache budget (R21) ---------------------------------------------
+
+def test_the_ram_cache_budget_gives_up_the_host_ring(tmp_path):
+    m = _dense(tmp_path)
+    m._kv_spill_plan = _plan("llama-70b")
+    ring = m._kv_spill_plan.host_ring_bytes()
+    budget, note = VaayuBaseModel._kv_spill_ram_budget(m, 10 * ring, "RAM layer cache budget")
+    assert budget == 9 * ring
+    assert note.startswith("RAM layer cache budget; ") and "KV spill host ring" in note
+    assert VaayuBaseModel._kv_spill_ram_budget(m, ring // 2, "x")[0] == 0
+
+
+def test_the_ram_cache_budget_is_untouched_with_spill_off(tmp_path):
+    m = _dense(tmp_path)
+    assert VaayuBaseModel._kv_spill_ram_budget(m, 12345, "note") == (12345, "note")
+
+
+def test_spill_io_is_built_after_the_ram_cache_is_populated():
+    """R21: the RAM block measures LIVE available RAM; a ring registered before it
+    would be counted twice (once live, once by the subtraction)."""
+    src = _init_src()
+    detect = src.index("_cache_budget = auto_detect_cache_budget(")
+    take = src.index("self._kv_spill_ram_budget(_cache_budget, _budget_note)")
+    assert detect < take < src.index("self.ram_cache = LayerRAMCache(_cache_budget)")
+    assert src.index("self._prepopulate_ram_cache()") < src.index("self._kv_spill_start_io(")
+
+
+# --- SpillIO and the ON line ----------------------------------------------------
+
+def _on_model(tmp_path, geo="llama-1b", n_pinned=4, max_seq_len=1024):
+    m = _finalize_model(tmp_path, geo, n_pinned)
+    m.running_device = "cpu"                      # SpillIO's CPU path, as in its tests
+    n = GEOMETRIES[geo]["num_hidden_layers"]
+    plan = _plan(geo, max_seq_len=max_seq_len, pool_bytes=14 * _GIB)
+    m._kv_spill_plan = plan
+    m._kv_spill_pinned = frozenset(range(n_pinned))
+    m._kv_spill_order = tuple(range(n - 1, n_pinned - 1, -1))
+    m._vram_shape = plan.capped_shape(n_pinned)
+    m._vram_plan = dataclasses.replace(m._vram_plan, max_seq_len=max_seq_len,
+                                       reserve_bytes=plan.reserve_for(n_pinned))
+    m.max_seq_len = max_seq_len
+    return m, plan
+
+
+def test_spill_io_starts_and_prints_the_one_on_line(tmp_path, capsys):
+    m, plan = _on_model(tmp_path)
+    spill = tmp_path / "spill"
+    spill.mkdir()
+    probe = G.DirProbe(True, "", str(spill), 100 * _GIB, 400 * _GIB)
+    need = 3 * _GIB
+    VaayuBaseModel._kv_spill_start_io(m, probe, need)
+    try:
+        io = m._kv_spill_io
+        assert io is not None and io.plan is plan and io.directory == str(spill)
+        assert io.disk_budget_bytes == 100 * _GIB - max(int(G._FREE_FRACTION * 400 * _GIB), need)
+        shape = m._vram_shape
+        out = capsys.readouterr().out
+        assert out == (
+            f"[Vaayu-Spill] ON: dir={spill}, pinned=4/16 transformer layers, "
+            f"max_seq_len=1024, reserve={m._vram_plan.reserve_bytes / _GIB:.2f} GiB "
+            f"(KV cap {shape.kv_vram_cap_bytes / _GIB:.2f} GiB, staging "
+            f"{shape.spill_staging_bytes / _GIB:.2f} GiB), host ring "
+            f"{plan.host_ring_bytes() / _GIB:.2f} GiB, disk budget "
+            f"{io.disk_budget_bytes / _GIB:.1f} GiB\n")
+        assert m.kv_spill_status == {"requested": "auto", "on": True,
+                                     "reason": G.REASON_ELIGIBLE, "pinned": 4,
+                                     "max_seq_len": 1024, "dir": str(spill)}
+        assert VaayuBaseModel.kv_spill_counters(m) == dataclasses.asdict(io.counters)
+    finally:
+        m._kv_spill_io.close()
+
+
+def test_a_decode_flush_that_overflows_the_write_area_is_warned(tmp_path, capsys):
+    """CLAUDE.md §5: a real limit of the geometry is warned, never silent. With
+    chunk 512 the write area holds WRITE_SLOTS * (512 + G) positions; 16 spilled
+    layers at G = 32 do not reach it, so shrink the chunk to make them."""
+    m, plan = _on_model(tmp_path, n_pinned=0)
+    plan = dataclasses.replace(plan, chunk=8)
+    m._kv_spill_plan = plan
+    m._kv_spill_pinned = frozenset()
+    spill = tmp_path / "spill"
+    spill.mkdir()
+    VaayuBaseModel._kv_spill_start_io(m, G.DirProbe(True, "", str(spill), 100 * _GIB,
+                                                    400 * _GIB), _GIB)
+    try:
+        out = capsys.readouterr().out
+        write_positions = P.WRITE_SLOTS * (plan.chunk + plan.granularity)
+        assert 16 * plan.granularity > write_positions
+        assert "[Vaayu-Spill] WARNING:" in out and f"{write_positions}-position" in out
+    finally:
+        m._kv_spill_io.close()
+
+
+def test_a_spill_io_failure_fails_the_load_naming_the_knob(tmp_path, monkeypatch):
+    """R21: spill already shaped the pinning, so falling back to OFF would leave
+    more layers pinned than today's reserve allows."""
+    import vaayu.kv_spill.io as io_mod
+    m, _ = _on_model(tmp_path)
+
+    def boom(**kw):
+        raise RuntimeError("cudaHostRegister failed")
+    monkeypatch.setattr(io_mod, "SpillIO", boom)
+    with pytest.raises(RuntimeError, match="KV_SPILL = False"):
+        VaayuBaseModel._kv_spill_start_io(m, G.DirProbe(True, "", str(tmp_path), 10 ** 12,
+                                                        10 ** 12), 1)
+
+
+def test_an_off_decision_prints_one_line_and_fills_the_status(tmp_path, capsys):
+    m = _dense(tmp_path)
+    VaayuBaseModel._kv_spill_off(m, G.REASON_MOE)
+    assert capsys.readouterr().out == f"[Vaayu-Spill] OFF: {G.REASON_MOE}\n"
+    assert m.kv_spill_status["reason"] == G.REASON_MOE and m.kv_spill_status["on"] is False
+
+
+# --- unload (R23) ---------------------------------------------------------------
+
+def test_teardown_closes_the_spill_io():
+    from vaayu.server.app import _teardown, create_app
+
+    from .test_server_app import FakeEngine
+
+    class Rec:
+        closed = False
+
+        def close(self):
+            Rec.closed = True
+    app = create_app(engine=FakeEngine())
+    app.state.engine.model._kv_spill_io = Rec()
+    _teardown(app)
+    assert Rec.closed
+
+
+def test_teardown_survives_a_failing_spill_io_close(capsys):
+    from vaayu.server.app import _teardown, create_app
+
+    from .test_server_app import FakeEngine
+
+    class Bad:
+        def close(self):
+            raise OSError("gone")
+    app = create_app(engine=FakeEngine())
+    app.state.engine.model._kv_spill_io = Bad()
+    _teardown(app)
+    assert "KV spill I/O close failed: OSError: gone" in capsys.readouterr().out
+    assert app.state.engine is None
+
+
+# --- SpillKVCache validates its layer sets (carried from Task 5) -----------------
+
+@pytest.fixture
+def spill_io(tmp_path):
+    from vaayu.kv_spill.io import SpillIO
+    io = SpillIO(device="cpu", plan=_plan("llama-1b", max_seq_len=1024),
+                 directory=str(tmp_path), disk_budget_bytes=1 << 30)
+    yield io
+    io.close()
+
+
+@pytest.mark.parametrize("pinned,order,why", [
+    (range(4), tuple(range(4, 16)), "strictly descending"),
+    (range(4), (15, 14, 14) + tuple(range(13, 3, -1)), "strictly descending"),
+    (range(4), tuple(range(15, 4, -1)), "every KV layer"),
+    (range(5), tuple(range(15, 3, -1)), "names pinned layers"),
+    (range(4), tuple(range(16, 3, -1)), "every KV layer"),
+])
+def test_spill_cache_refuses_a_bad_layer_split(spill_io, pinned, order, why):
+    from vaayu.kv_spill.cache import SpillKVCache
+    with pytest.raises(ValueError, match=why):
+        SpillKVCache(io=spill_io, pinned_layers=pinned, spill_order=order,
+                     kv_vram_cap_bytes=1 << 30, grow_step=CHUNK, tail_keep=DRAFT + 1)
+
+
+def test_spill_cache_accepts_the_split_the_loader_builds(spill_io):
+    from vaayu.kv_spill.cache import SpillKVCache
+    SpillKVCache(io=spill_io, pinned_layers=range(4), spill_order=tuple(range(15, 3, -1)),
+                 kv_vram_cap_bytes=1 << 30, grow_step=CHUNK, tail_keep=DRAFT + 1)
