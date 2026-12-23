@@ -49,6 +49,7 @@ import dataclasses
 import functools
 import gc
 import os
+import sys
 
 import pytest
 import torch
@@ -149,6 +150,16 @@ class _Loads:
         for cache in (turboquant._ROT_CACHE, turboquant._GAUSS_CACHE,
                       turboquant._CODEBOOK_CACHE):
             cache.clear()
+        # Same for exllamav3's per-device scratch cache (`g_tensor_cache`): an EXL3
+        # load's pinned linears take a (1, in_features) fp16 buffer from it
+        # (loader_strategy.build_exl3_qmatrix), kept for the life of the process
+        # unless dropped -- exllamav3's own loader calls drop_all() after a load;
+        # Vaayu's does not. Measured on Llama-3.3-70B: 73,728 B = (1, 28672) +
+        # (1, 8192) fp16, the whole residue, after the model was gone. Only touched
+        # when exllamav3 is already imported: a non-EXL3 load never imports it.
+        _exl3_tensor = sys.modules.get("exllamav3.util.tensor")
+        if _exl3_tensor is not None:
+            _exl3_tensor.g_tensor_cache.drop_all()
         torch.cuda.empty_cache()
         left = torch.cuda.memory_allocated()
         assert left == 0, (f"{left} bytes still allocated on the device after teardown: the "
