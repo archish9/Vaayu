@@ -136,6 +136,14 @@ class SpillPlan:
     def disk_bytes_per_position(self, n_pinned: int) -> int:
         return (self.n_kv_layers - n_pinned) * self.kv_layer_bytes_per_token
 
+    def pooled_entry_bytes(self, n_pinned: int) -> int:
+        """Host RAM of ONE full-length prefix-pool entry when every non-pinned
+        layer has spilled: the pinned layers' KV over the whole window, plus
+        each spilled layer's tail (its other positions stay in the spill file)."""
+        n_spilled = max(0, self.n_kv_layers - n_pinned)
+        return ((min(n_pinned, self.n_kv_layers) * self.max_seq_len
+                 + n_spilled * self.tail_positions) * self.kv_layer_bytes_per_token)
+
 
 def plan_kv_spill(*, shape: VramShape, max_seq_len: int, draft_tokens: int,
                   n_kv_layers: int, kv_layer_bytes_per_token: int,

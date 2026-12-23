@@ -24,7 +24,7 @@ from the live tensors or the spill plan, never from a model number (§5).
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 
@@ -57,6 +57,26 @@ class SpillState:
         cache's to release."""
         if self.file is not None:
             self.file.close()
+
+    def copy_onto_new_file(self) -> "SpillState":
+        """An independent state: this one's spilled positions copied file to
+        file onto a NEW spill file (a cross-session borrow of a pooled entry).
+        This state and its file are untouched; the tails are shared read-only
+        (from_spill_state copies them to the device)."""
+        if not self.submitted:
+            return replace(self, file=None, used=dict(self.used), submitted={}, tails={})
+        if self.file is None:
+            raise ValueError(f"KV spill: this state has spilled layers "
+                             f"{sorted(self.submitted)} but no spill file to copy")
+        f = self.io.new_file()
+        try:
+            for i in sorted(self.submitted):
+                self.file.copy_positions_to(f, i, self.submitted[i])
+        except BaseException:
+            f.close()
+            raise
+        return replace(self, file=f, used=dict(self.used), submitted=dict(self.submitted),
+                       tails=dict(self.tails))
 
 
 class SpillKVCache(FP8DynamicCache):
@@ -389,22 +409,26 @@ class SpillKVCache(FP8DynamicCache):
         if self._spilled:
             src = self._need_file()
             out._file, out._layout = self._io.new_file(), self._layout
-            for i in sorted(self._spilled):
-                m, sub = min(length, self._seq_len[i]), self._submitted[i]
-                tk, tv = self._tails[i]
-                if m >= sub:
-                    src.copy_positions_to(out._file, i, sub)
-                    out._tails[i], out._submitted[i] = (tk.clone(), tv.clone()), sub
-                else:
-                    new_sub = m // self._G * self._G
-                    src.copy_positions_to(out._file, i, new_sub)
-                    ok, ov = torch.zeros_like(tk), torch.zeros_like(tv)
-                    if m > new_sub:
-                        rk, rv = self._io.read_sync(src, i, new_sub, m - new_sub)
-                        ok[..., :m - new_sub, :].copy_(rk)
-                        ov[..., :m - new_sub, :].copy_(rv)
-                    out._tails[i], out._submitted[i] = (ok, ov), new_sub
-                out._spilled.add(i)
+            try:
+                for i in sorted(self._spilled):
+                    m, sub = min(length, self._seq_len[i]), self._submitted[i]
+                    tk, tv = self._tails[i]
+                    if m >= sub:
+                        src.copy_positions_to(out._file, i, sub)
+                        out._tails[i], out._submitted[i] = (tk.clone(), tv.clone()), sub
+                    else:
+                        new_sub = m // self._G * self._G
+                        src.copy_positions_to(out._file, i, new_sub)
+                        ok, ov = torch.zeros_like(tk), torch.zeros_like(tv)
+                        if m > new_sub:
+                            rk, rv = self._io.read_sync(src, i, new_sub, m - new_sub)
+                            ok[..., :m - new_sub, :].copy_(rk)
+                            ov[..., :m - new_sub, :].copy_(rv)
+                        out._tails[i], out._submitted[i] = (ok, ov), new_sub
+                    out._spilled.add(i)
+            except BaseException:
+                out.release_spill()           # the half-written copy's file
+                raise
         return out
 
     def to_cpu(self) -> None:
@@ -439,7 +463,15 @@ class SpillKVCache(FP8DynamicCache):
             self.end_forward()
         f, self._file, self._closed = self._file, None, True
         if f is not None:
-            f.close()
+            f.close()                         # waits out queued writes first
+            failed = f.write_error
+            if failed is not None:
+                # Nothing will read this file again, so the error is not raised;
+                # it is not swallowed either (CLAUDE.md §5: warn).
+                print(f"[Vaayu-Spill] WARNING: a write to this cache's KV spill file "
+                      f"failed ({type(failed).__name__}: {failed}); the file is "
+                      f"released unread, so no output used the failed write. Check "
+                      f"the spill directory's disk ({self._io.directory}).")
 
     def detach_spill_state(self) -> SpillState:
         """Hand the file and the spilled layers' state to a SpillState (tails
@@ -476,10 +508,13 @@ class SpillKVCache(FP8DynamicCache):
         out = cls(io=state.io, pinned_layers=state.pinned_layers,
                   spill_order=state.spill_order, kv_vram_cap_bytes=state.kv_vram_cap_bytes,
                   grow_step=state.grow_step, tail_keep=state.tail_keep, config=config)
+        # The plan's ceiling, as _create_kv_cache sets it: without it the first
+        # resident ring growth past the ceiling would double (base clamp).
+        out._cap_ceiling = state.io.plan.cap_positions
         if not state.submitted:
             return out
         lay, dev = state.layout, state.io.device
-        out._file, out._layout, state.file = state.file, lay, None
+        out._file, out._layout = state.file, lay
         for i in sorted(state.submitted):
             k0 = torch.zeros((1, lay.heads_k, 0, lay.dim_k), dtype=lay.dtype, device=dev)
             v0 = torch.zeros((1, lay.heads_v, 0, lay.dim_v), dtype=lay.dtype, device=dev)
@@ -490,4 +525,7 @@ class SpillKVCache(FP8DynamicCache):
             tk, tv = state.tails[i]
             out._tails[i] = (tk.to(dev, copy=True), tv.to(dev, copy=True))
             out._spilled.add(i)
+        # Taken over only now: a restore that raised above leaves the file with
+        # the state (whose owner still closes it), not with a half-built cache.
+        state.file = None
         return out

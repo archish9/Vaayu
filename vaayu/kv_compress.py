@@ -116,11 +116,14 @@ class CompressedKV:
     __slots__ = ("k_idx", "v_idx", "k_sign", "v_sign", "k_norm", "v_norm",
                  "k_chan", "v_chan", "k_exact", "v_exact",
                  "seq_lens", "head_dims", "dtype", "bits_total",
-                 "outlier_channels", "rot_seed", "qjl_seed")
+                 "outlier_channels", "rot_seed", "qjl_seed", "spill_state")
+
+    # Optional slots: a container built without them carries None.
+    _OPTIONAL = frozenset({"spill_state"})
 
     def __init__(self, **kw):
         for name in self.__slots__:
-            setattr(self, name, kw[name])
+            setattr(self, name, kw.get(name) if name in self._OPTIONAL else kw[name])
 
     @property
     def num_layers(self) -> int:
@@ -128,12 +131,16 @@ class CompressedKV:
 
     @property
     def nbytes(self) -> int:
-        return sum(t.nbytes
-                   for lst in (self.k_idx, self.v_idx, self.k_sign,
-                               self.v_sign, self.k_norm, self.v_norm,
-                               self.k_chan, self.v_chan,
-                               self.k_exact, self.v_exact)
-                   for t in lst if t is not None)
+        """Host bytes: the packed layers, plus a KV spill cache's tails (its
+        spilled layers' file bytes are on disk, not here)."""
+        tails = 0 if self.spill_state is None else sum(
+            tk.nbytes + tv.nbytes for tk, tv in self.spill_state.tails.values())
+        return tails + sum(t.nbytes
+                           for lst in (self.k_idx, self.v_idx, self.k_sign,
+                                       self.v_sign, self.k_norm, self.v_norm,
+                                       self.k_chan, self.v_chan,
+                                       self.k_exact, self.v_exact)
+                           for t in lst if t is not None)
 
 
 def _params(dim, bits_total, rot_seed, qjl_seed, device):
@@ -225,7 +232,12 @@ def compress_cache(cache, bits_total: int = _DEFAULT_BITS,
                    outlier_channels: int = _DEFAULT_OUTLIERS,
                    rot_seed: int = _ROT_SEED,
                    qjl_seed: int = _QJL_SEED) -> CompressedKV:
-    """Pack a bf16 ring buffer's valid tokens. The cache is left untouched."""
+    """Pack a bf16 ring buffer's valid tokens. The cache is left untouched --
+    except a KV spill cache (`vaayu/kv_spill/cache.py`): its spilled layers are
+    NOT packed (they stay, exact, in their spill file; their entries here are
+    None with their true lengths), and the file and the spilled layers' state
+    move into `spill_state` (`detach_spill_state`), so the cache no longer owns
+    the file. `decompress_cache` hands them back."""
     if getattr(cache, "quantize", True):
         raise ValueError(
             "compress_cache expects a bf16 cache (FP8DynamicCache(quantize=False)); "
@@ -234,10 +246,19 @@ def compress_cache(cache, bits_total: int = _DEFAULT_BITS,
     k_idx, v_idx, k_sign, v_sign, k_norm, v_norm = [], [], [], [], [], []
     k_chan, v_chan, k_exact, v_exact = [], [], [], []
     seq_lens, head_dims = [], []
+    spilled = frozenset(getattr(cache, "spilled_layers", ()))
     for L in range(len(cache.key_cache)):
         used = cache._seq_len[L]
         k = cache.key_cache[L][..., :used, :]
         v = cache.value_cache[L][..., :used, :]
+        if L in spilled:
+            # In the spill file (and the tail spill_state keeps), not here.
+            for lst in (k_idx, v_idx, k_sign, v_sign, k_norm, v_norm,
+                        k_chan, v_chan, k_exact, v_exact):
+                lst.append(None)
+            seq_lens.append(used)
+            head_dims.append((k.shape[-1], v.shape[-1]))
+            continue
         ki, ks, kn, kc, ke = _quantize_split(k, bits_total, outlier_channels,
                                              rot_seed, qjl_seed)
         vi, vs, vn, vc, ve = _quantize_split(v, bits_total, outlier_channels,
@@ -248,6 +269,10 @@ def compress_cache(cache, bits_total: int = _DEFAULT_BITS,
             lst.append(None if t is None else t.contiguous().to("cpu"))
         seq_lens.append(used)
         head_dims.append((k.shape[-1], v.shape[-1]))
+    # Last, once every resident layer is packed: a raise above leaves the file
+    # with the cache, whose owner releases it.
+    spill_state = (cache.detach_spill_state() if hasattr(cache, "detach_spill_state")
+                   else None)
     return CompressedKV(
         k_idx=k_idx, v_idx=v_idx, k_sign=k_sign, v_sign=v_sign,
         k_norm=k_norm, v_norm=v_norm, k_chan=k_chan, v_chan=v_chan,
@@ -255,15 +280,51 @@ def compress_cache(cache, bits_total: int = _DEFAULT_BITS,
         seq_lens=seq_lens, head_dims=head_dims,
         dtype=cache.key_cache[0].dtype if cache.key_cache else torch.bfloat16,
         bits_total=bits_total, outlier_channels=outlier_channels,
-        rot_seed=rot_seed, qjl_seed=qjl_seed)
+        rot_seed=rot_seed, qjl_seed=qjl_seed, spill_state=spill_state)
 
 
-def decompress_cache(payload: CompressedKV, device, dtype=None):
-    """Rebuild a live bf16 ring buffer on `device`, ready for further appends."""
+def decompress_cache(payload: CompressedKV, device, dtype=None, *, borrow: bool = False):
+    """Rebuild a live bf16 ring buffer on `device`, ready for further appends.
+
+    A payload carrying a KV `spill_state` rebuilds a SpillKVCache: its spilled
+    layers come back from the spill file (`from_spill_state`), only its resident
+    layers are unpacked. `borrow=False` (a checkout) hands the payload's file to
+    the rebuilt cache; `borrow=True` (another session's entry, which stays
+    pooled) copies the spilled positions onto a NEW file and leaves the
+    payload's state and file untouched. A rebuild that raises gives a checked-out
+    file back to the payload, and closes a borrowed copy."""
     from .vaayu_base import FP8DynamicCache
     out_dtype = dtype or payload.dtype
-    cache = FP8DynamicCache(quantize=False)
+    state = payload.spill_state
+    if state is None:
+        cache = FP8DynamicCache(quantize=False)
+        _unpack_into(cache, payload, device, out_dtype, skip=frozenset())
+        return cache
+    from .kv_spill.cache import SpillKVCache
+    if borrow:
+        state = state.copy_onto_new_file()
+    try:
+        cache = SpillKVCache.from_spill_state(state)
+    except BaseException:
+        if borrow:
+            state.close()
+        raise
+    try:
+        _unpack_into(cache, payload, device, out_dtype, skip=frozenset(state.submitted))
+    except BaseException:
+        if borrow:
+            cache.release_spill()
+        else:
+            payload.spill_state = cache.detach_spill_state()
+        raise
+    return cache
+
+
+def _unpack_into(cache, payload: CompressedKV, device, out_dtype, *, skip) -> None:
+    """`update` every packed layer of `payload` not in `skip` into `cache`."""
     for L in range(payload.num_layers):
+        if L in skip:
+            continue
         k_dim, v_dim = payload.head_dims[L]
         k = _reconstruct_split(
             payload.k_idx[L].to(device), payload.k_sign[L].to(device),
@@ -276,4 +337,3 @@ def decompress_cache(payload: CompressedKV, device, dtype=None):
             v_dim, payload.bits_total, payload.rot_seed, payload.qjl_seed,
             device, out_dtype)
         cache.update(k, v, L)
-    return cache

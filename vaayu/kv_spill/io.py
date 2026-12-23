@@ -245,6 +245,13 @@ class SpillFile:
         with self._cv:
             return 0 if self._closed else len(self._regions) * self.layout.region_bytes
 
+    @property
+    def write_error(self) -> BaseException | None:
+        """The first write to this file that failed, or None. Read-only: a
+        caller about to close the file unread reports it (`release_spill`)."""
+        with self._cv:
+            return self._failed
+
     def _check_span(self, start: int, n: int) -> None:
         g, cap = self.layout.granularity, self.layout.cap_positions
         if start < 0 or n < 0 or start % g or n % g or start + n > cap:

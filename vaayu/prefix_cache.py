@@ -17,11 +17,45 @@ from collections import OrderedDict
 
 
 class _Entry:
-    __slots__ = ("token_ids", "cache", "nbytes")
-    def __init__(self, token_ids, cache, nbytes):
+    __slots__ = ("token_ids", "cache", "nbytes", "spilled")
+    def __init__(self, token_ids, cache, nbytes, spilled=False):
         self.token_ids = token_ids
         self.cache = cache
         self.nbytes = nbytes
+        # KV spill: some of this entry's layers live in a spill file, not in
+        # `nbytes` (which charges only what the entry holds in RAM).
+        self.spilled = spilled
+
+
+def _payload_spilled(payload) -> bool:
+    """Whether a pooled payload keeps layers in a KV spill file: a
+    SpillKVCache with spilled layers, or a CompressedKV whose detached spill
+    state has some. Duck-typed, so this module imports neither."""
+    layers = getattr(payload, "spilled_layers", None)
+    if layers is not None:
+        return bool(layers)
+    state = getattr(payload, "spill_state", None)
+    return state is not None and bool(state.submitted)
+
+
+def _release_payload(payload) -> None:
+    """Close the KV spill file a payload leaving the pool owns: a SpillKVCache
+    releases its file, a CompressedKV closes its spill state's; anything else
+    owns none. Called on every pop that is NOT a checkout (a checkout hands the
+    file to the request that popped it). Never raises: it runs inside the
+    pool's own bookkeeping, after the entry is already gone, and a close that
+    fails must not turn an eviction into an error. Announced instead."""
+    try:
+        if hasattr(payload, "release_spill"):
+            payload.release_spill()
+        else:
+            state = getattr(payload, "spill_state", None)
+            if state is not None:
+                state.close()
+    except Exception as e:      # noqa: BLE001 -- announced, never re-raised
+        print(f"[Vaayu-Prefix] WARNING: closing a pooled entry's KV spill file failed "
+              f"({type(e).__name__}: {e}); its disk space is freed when the process "
+              f"exits.")
 
 
 class PrefixCacheStore:
@@ -216,8 +250,11 @@ class PrefixCacheStore:
                         f"would hand the caller indices in place of values.")
                 from .kv_compress import decompress_cache
                 self.decompressions += 1
-                # Already a fresh object, so a borrow costs nothing extra here.
-                rebuilt = decompress_cache(entry.cache, device)
+                # Already a fresh object, so a borrow costs nothing extra here --
+                # except a KV spill file: a borrow copies the owner's spilled
+                # positions onto a file of its own (borrow=True), a checkout
+                # takes the entry's file over.
+                rebuilt = decompress_cache(entry.cache, device, borrow=borrowed)
                 if borrowed:
                     self.borrows += 1
                     self._pool.move_to_end(key)
@@ -319,13 +356,23 @@ class PrefixCacheStore:
         the pool at one full prefill each."""
         incoming = None
         rate = self.measured_bytes_per_token()
-        if rate is not None:
+        if _payload_spilled(cache):
+            # KV spill: the spilled layers stay in their file, so the entry costs
+            # RAM for its resident layers and tails only -- not the rate an
+            # unspilled entry of this length measured.
+            incoming = cache.resident_bytes()
+        elif rate is not None:
             incoming = int(len(token_ids) * rate)
         elif hasattr(cache, "resident_bytes"):
             incoming = cache.resident_bytes()
         with self._lock:
             if session_id in self._pool:
-                self._current_bytes -= self._pool.pop(session_id).nbytes
+                old = self._pool.pop(session_id)
+                self._current_bytes -= old.nbytes
+                # Never the cache being stored: a store of the object this id
+                # already holds would close the file it is about to pool.
+                if old.cache is not cache:
+                    _release_payload(old.cache)
             _evicted_early = (incoming is not None and self._evict_to_locked(
                 self.budget_bytes - incoming, frozenset(), floor=0) > 0)
         if self.compress_bits is None:
@@ -340,8 +387,12 @@ class PrefixCacheStore:
         with self._lock:
             if session_id in self._pool:
                 # A concurrent store() for the same session landed meanwhile.
-                self._current_bytes -= self._pool.pop(session_id).nbytes
-            self._pool[session_id] = _Entry(list(token_ids), payload, nbytes)
+                old = self._pool.pop(session_id)
+                self._current_bytes -= old.nbytes
+                if old.cache is not cache and old.cache is not payload:
+                    _release_payload(old.cache)
+            self._pool[session_id] = _Entry(list(token_ids), payload, nbytes,
+                                            spilled=_payload_spilled(payload))
             self._current_bytes += nbytes
             # Budget pressure in EITHER phase is the one-shot warning's signal:
             # phase 2 now does most of the evicting, phase 3 only the remainder.
@@ -372,9 +423,30 @@ class PrefixCacheStore:
             ev = self._pool.pop(key)
             self._current_bytes -= ev.nbytes
             freed += ev.nbytes
+            _release_payload(ev.cache)
             if cap_driven:
                 self.cap_evictions += 1
             else:
+                self.evictions += 1
+        return freed
+
+    def release_spilled_entries(self, target_free: int, io) -> int:
+        """Evict pooled entries that keep layers in a KV spill file, LRU first,
+        until the spill disk budget has `target_free` bytes free
+        (`io.disk_budget_bytes - io.disk_used_bytes()`). Returns the spill-file
+        bytes freed. Entries with no spill file are left alone: they hold no
+        disk. Admission calls this before refusing a request for disk
+        (`VaayuBaseModel._assert_context_fits_once`); counted as evictions."""
+        freed = 0
+        with self._lock:
+            for key in [k for k, e in self._pool.items() if e.spilled]:
+                if int(io.disk_budget_bytes) - int(io.disk_used_bytes()) >= int(target_free):
+                    break
+                ev = self._pool.pop(key)
+                self._current_bytes -= ev.nbytes
+                before = int(io.disk_used_bytes())
+                _release_payload(ev.cache)
+                freed += before - int(io.disk_used_bytes())
                 self.evictions += 1
         return freed
 
@@ -428,6 +500,7 @@ class PrefixCacheStore:
             entry = self._pool.pop(session_id, None)
             if entry is not None:
                 self._current_bytes -= entry.nbytes
+                _release_payload(entry.cache)
 
     def _warn_over_capacity(self, sess_bytes: int) -> None:
         """Announce that the pool is over capacity, on the first budget-pressure
@@ -478,12 +551,16 @@ class PrefixCacheStore:
         """Pooled host bytes per token across every live entry, or None when
         the pool holds no tokens. Total bytes over total tokens, not a mean of
         per-entry rates: a 50-token entry and a 20,000-token entry carry the
-        same per-layer fixed overhead."""
+        same per-layer fixed overhead. Entries that keep layers in a KV spill
+        file are left out: their RAM is not a per-token figure (it stops
+        growing on the spilled layers), so they would under-price the next
+        unspilled entry."""
         with self._lock:
-            tokens = sum(len(e.token_ids) for e in self._pool.values())
+            live = [e for e in self._pool.values() if not e.spilled]
+            tokens = sum(len(e.token_ids) for e in live)
             if tokens == 0:
                 return None
-            return sum(e.nbytes for e in self._pool.values()) / tokens
+            return sum(e.nbytes for e in live) / tokens
 
     def fixed_bytes_per_entry(self, kv_bytes_per_token: int):
         """Host bytes a pooled entry costs ON TOP of its KV, or None when the
@@ -686,9 +763,11 @@ def restore_on_abort(store, session_id: str, token_ids: list, cache,
 
     Never raises: this runs on an exception path, and a failure here would
     replace the real error the caller is about to re-raise. Returns True only
-    when an entry actually went back.
+    when an entry actually went back. A cache it does NOT put back has its KV
+    spill file (if any) released here, since nothing else holds it.
     """
     if store is None or prefix_len <= 0:
+        _release_payload(cache)
         return False
     try:
         from .batch import cache_holds_recurrent_state, cache_is_one_length
@@ -701,11 +780,13 @@ def restore_on_abort(store, session_id: str, token_ids: list, cache,
             print(f"[Vaayu-Prefix] WARNING: aborted turn on session "
                   f"{session_id!r}: {why}; dropping the entry. The next turn "
                   f"prefills in full.")
+            _release_payload(cache)
             return False
         lengths = (cache.kv_layer_lengths() if hasattr(cache, "kv_layer_lengths")
                    else None) or [cache.get_seq_length()]
         keep = min([int(prefix_len), *(int(n) for n in lengths)])
         if keep <= 0:
+            _release_payload(cache)
             return False
         cache.crop(keep)
         store.store(session_id, list(token_ids[:keep]), cache)
@@ -714,4 +795,5 @@ def restore_on_abort(store, session_id: str, token_ids: list, cache,
         print(f"[Vaayu-Prefix] WARNING: could not restore session {session_id!r} "
               f"after an aborted turn ({type(e).__name__}: {e}); the pool loses "
               f"this entry and the next turn will prefill in full.")
+        _release_payload(cache)
         return False

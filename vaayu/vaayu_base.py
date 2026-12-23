@@ -28,7 +28,7 @@ from .persist.loader_strategy import build_loader_strategy, LoaderStrategy
 from .telemetry import VaayuTelemetry, LayerTiming
 from .persist.safetensor_model_persister import get_and_clear_pinned_timings as _get_layer_disk_timings
 from .persist.safetensor_model_persister import get_expert_pool_size
-from .prefix_cache import PrefixCacheStore
+from .prefix_cache import PrefixCacheStore, _release_payload
 from .cgroup_limits import cgroup_cap_bytes, effective_available_bytes
 from .keepawake import KeepAwake
 from . import turboquant
@@ -1692,6 +1692,70 @@ def planned_cap_ceiling(model):
     # disengage (needed > ceiling) and re-allocate every layer to 2x.
     draft = getattr(model, "draft_tokens", None)
     return msl if draft is None else msl + draft + 1
+
+
+def spill_admission_shape(model, shape):
+    """`shape` as admission must charge it on a KV-spill load: without the
+    landing buffers. The capped shape's `spill_staging_bytes` holds them AND the
+    spilled layers' tails, but SpillIO allocated the landing buffers once, at
+    load, so driver-free VRAM already excludes them and charging them again
+    refuses requests that fit. The tails stay priced: a cache allocates them
+    when a layer spills. `shape` unchanged when spill is off or the shape is
+    uncapped. A function, like `planned_cap_ceiling`: stand-ins call it."""
+    io = getattr(model, "_kv_spill_io", None)
+    if io is None or shape is None or int(getattr(shape, "kv_vram_cap_bytes", 0)) <= 0:
+        return shape
+    import dataclasses
+    return dataclasses.replace(
+        shape, spill_staging_bytes=max(0, int(shape.spill_staging_bytes)
+                                       - int(io.landing_bytes)))
+
+
+def assert_spill_disk_fits(model, n_tokens: int) -> None:
+    """KV spill: refuse a request whose spill writes the disk budget cannot
+    hold, after evicting pooled entries that hold spill files. A no-op with
+    spill off. The worst case is every non-pinned layer spilled for the
+    whole context: `disk_bytes_per_position(n_pinned)` bytes per position,
+    up to max_seq_len positions. A function, like `planned_cap_ceiling`:
+    admission stand-ins call it."""
+    plan = getattr(model, "_kv_spill_plan", None)
+    io = getattr(model, "_kv_spill_io", None)
+    if plan is None or io is None:
+        return
+    positions = min(int(n_tokens), int(model.max_seq_len or n_tokens))
+    need = int(plan.disk_bytes_per_position(len(model._kv_spill_pinned))) * positions
+    free = int(io.disk_budget_bytes) - int(io.disk_used_bytes())
+    if need <= free:
+        return
+    pc = getattr(model, "_prefix_cache", None)
+    if pc is not None:
+        freed = pc.release_spilled_entries(need, io)
+        if freed:
+            print(f"[Vaayu-Spill] spill disk budget: evicted pooled entries' spill "
+                  f"files ({freed:,} bytes) to admit {int(n_tokens)} tokens")
+        free = int(io.disk_budget_bytes) - int(io.disk_used_bytes())
+        if need <= free:
+            return
+    from .vram_plan import VramPlanError
+    raise VramPlanError(
+        f"Context of {int(n_tokens)} tokens does not fit the KV_SPILL spill disk "
+        f"budget: its spilled layers may write up to {need:,} bytes, and "
+        f"{max(0, free):,} bytes of the {int(io.disk_budget_bytes):,}-byte budget "
+        f"are free in {io.directory} (pooled entries' spill files already "
+        f"evicted). Free disk space there, point KV_SPILL_DIR at a larger drive, "
+        f"shorten the context, or set KV_SPILL = False.")
+
+
+def prefix_pool_entry_bytes(model) -> int:
+    """Host RAM of ONE full-length prefix-pool entry, for the load-time pool
+    floor WARNING. KV spill on: the pinned layers' KV over the window plus the
+    spilled layers' tails (`SpillPlan.pooled_entry_bytes`; the rest stays in the
+    spill file). Otherwise the pooled bytes per token over the window, as
+    before. May raise; the caller treats a failure as "unknown"."""
+    plan = getattr(model, "_kv_spill_plan", None)
+    if plan is not None:
+        return int(plan.pooled_entry_bytes(len(model._kv_spill_pinned)))
+    return int(model.pooled_kv_bytes_per_token()) * int(model.max_seq_len or 0)
 
 
 def resolve_kv_cache_mode(mode: str, loader_strategy) -> str:
@@ -4035,7 +4099,7 @@ class VaayuBaseModel(GenerationMixin):
                       "collapse to one resident entry. Free RAM here is below the reserve.")
             else:
                 try:
-                    _entry = int(self.pooled_kv_bytes_per_token()) * int(self.max_seq_len or 0)
+                    _entry = prefix_pool_entry_bytes(self)
                 except Exception:
                     _entry = 0     # D3: a sizing helper must not become the crash
                 _floor_msg = prefix_floor_warning(
@@ -4791,7 +4855,15 @@ class VaayuBaseModel(GenerationMixin):
         request: admission there also SIZES the expert VRAM tier (it may empty it),
         and its memory readings are not wrapped -- a failed reading is a failed
         admission, because a request must not run on a tier nobody sized.
+
+        On a KV-spill load it also checks the spill DISK budget first (with or
+        without CUDA): the request's worst case writes every non-pinned layer's
+        KV for its whole context. Short, it evicts pooled entries that hold
+        spill files, LRU first, and refuses only if that is not enough. And it
+        charges the capped shape without the landing buffers SpillIO allocated
+        at load (`spill_admission_shape`).
         """
+        assert_spill_disk_fits(self, int(n_tokens))
         plan = getattr(self, "_vram_plan", None)
         shape = getattr(self, "_vram_shape", None)
         if plan is None or shape is None:
@@ -4849,6 +4921,7 @@ class VaayuBaseModel(GenerationMixin):
             expert_cache_active=getattr(self, "_expert_vram_cache", None) is not None,
             reusable_pool=reusable_pool,
             expert_giveback_bytes=expert_giveback_bytes)
+        shape = spill_admission_shape(self, shape)
         need = predict_peak_vram(shape, int(n_tokens))
         if need <= headroom:
             return need
@@ -6779,11 +6852,13 @@ class VaayuBaseModel(GenerationMixin):
             # logits and nothing in vram_plan has to learn about the tier.
             retention = (0 if tier is None
                          else int(getattr(self, "_expert_tier_planned_budget", 0)))
+            # KV spill: without the landing buffers allocated at load, as
+            # _assert_context_fits_once charges it (spill_admission_shape).
             prefill_need = int(predict_peak_vram(
-                dataclasses.replace(
+                spill_admission_shape(self, dataclasses.replace(
                     shape, N=1,
                     resident_expert_bytes=max(int(shape.resident_expert_bytes),
-                                              retention)),
+                                              retention))),
                 int(prompt_len),
                 start_done=min(int(match_len), int(cap_start)),
                 start_cap=int(cap_start),
@@ -6835,10 +6910,14 @@ class VaayuBaseModel(GenerationMixin):
                 # The transient above is NOT capped: it is one layer's K or V
                 # tensor, the same size whether or not other layers spilled, so
                 # pricing it off the capped figure would under-price (OOM).
-                resident = entry_bytes
+                # And the spilled layers' tails, which from_spill_state puts on
+                # the device before the resident layers are rebuilt; not the
+                # landing buffers, allocated at load (spill_admission_shape).
+                resident, tails = entry_bytes, 0
                 if shape.kv_vram_cap_bytes > 0:
                     resident = min(entry_bytes, int(shape.kv_vram_cap_bytes))
-                rebuild_need = resident + transient
+                    tails = int(spill_admission_shape(self, shape).spill_staging_bytes)
+                rebuild_need = resident + transient + tails
             need = max(prefill_need, rebuild_need)
             margin = int(getattr(self, "_expert_tier_margin_bytes", 0))
             try:
@@ -8088,9 +8167,22 @@ class VaayuBaseModel(GenerationMixin):
                 # as-is -- kv_cache_mode went inert for every model, and gpt-oss
                 # crashed past its 128-token window (HF truncates the sliding
                 # layers; Vaayu's eager mask is full length). A caller's cache wins.
+                _own_kv = None
                 if kwargs.get("past_key_values") is None:
-                    kwargs["past_key_values"] = self._create_kv_cache()
-                result = super().generate(*args, **kwargs)
+                    kwargs["past_key_values"] = _own_kv = self._create_kv_cache()
+                # KV spill: a cache made here that nobody keeps closes its spill
+                # file when the request ends (_release_payload: a no-op on any
+                # other cache). Kept when the caller asked for it back.
+                try:
+                    result = super().generate(*args, **kwargs)
+                except BaseException:
+                    _release_payload(_own_kv)
+                    raise
+                if _own_kv is not None and not kwargs.get(
+                        "return_dict_in_generate",
+                        getattr(getattr(self, "generation_config", None),
+                                "return_dict_in_generate", False)):
+                    _release_payload(_own_kv)
                 return result
 
             # A1 cross-turn reuse. Batch=1 per call (parallel streams = separate
@@ -8138,7 +8230,9 @@ class VaayuBaseModel(GenerationMixin):
                             kv, match_len, prompt_len, session_id, ids_list)
                         if match_len == 0:
                             # A zero-length match adopted nothing. Take the MISS
-                            # branch so the prefill starts from a fresh cache.
+                            # branch so the prefill starts from a fresh cache
+                            # (the dropped one's spill file, if any, closes).
+                            _release_payload(kv)
                             kv, declined = None, True
                 except Exception as exc:
                     # lookup() rebuilds a compressed entry; an OOM or a corrupt
@@ -8148,6 +8242,7 @@ class VaayuBaseModel(GenerationMixin):
                           f"serving session={session_id} as a MISS (full prefill)")
                     pc.record_declined_restore(m, counted_hit=True,
                                                prompt_len=prompt_len)
+                    _release_payload(kv)      # a cache lookup handed over, if any
                     kv, match_len, declined = None, 0, True
             if kv is None:
                 kv = self._create_kv_cache()
@@ -8250,6 +8345,8 @@ class VaayuBaseModel(GenerationMixin):
                   f"{e}); the answer already sent is unaffected, and the next "
                   f"turn on this session prefills in full. "
                   f"(a real limit, announced -- not a swallowed error)")
+            # Nobody holds `kv` now: close its KV spill file, if it has one.
+            _release_payload(kv)
             # No pc.drop(resolved_sid) here, deliberately: there is nothing
             # half-converted to forget (store() raises inside
             # to_cpu()/compress_cache(), both before the lock and before any
@@ -8394,6 +8491,10 @@ class VaayuBaseModel(GenerationMixin):
             # between must be able to put it back. None until a HIT or MISS has
             # actually checked an entry out.
             _checked_out = None
+            # KV spill with the pool off: the cache this call makes for itself,
+            # whose spill file it closes when it returns (the finally below).
+            # And on a declined restore, the fresh cache nothing re-parks.
+            _own_kv = _declined_kv = None
 
             try:
                 # This loop honours NOTHING about sampling -- say so rather than hand
@@ -8493,6 +8594,10 @@ class VaayuBaseModel(GenerationMixin):
 
                 pc = getattr(self, "_prefix_cache", None)
                 kv, ids_list = None, input_ids[0].tolist()
+                if pc is None and getattr(self, "_kv_spill_plan", None) is not None:
+                    # forward would make the same cache; made here so the
+                    # finally below can close its spill file.
+                    kv = _own_kv = self._create_kv_cache()
                 if pc is not None:
                     # Guard BEFORE lookup, as in generate(): a decline pops and
                     # rebuilds nothing; lookup() is skipped only on a decline.
@@ -8537,6 +8642,7 @@ class VaayuBaseModel(GenerationMixin):
                                 if match_len == 0:
                                     # A zero-length match adopted nothing. Take the
                                     # MISS branch for a fresh cache.
+                                    _release_payload(kv)
                                     kv, declined = None, True
                         except Exception as exc:
                             # Same fallback as generate(): lookup already counted
@@ -8546,6 +8652,7 @@ class VaayuBaseModel(GenerationMixin):
                                   f"(full prefill)")
                             pc.record_declined_restore(m, counted_hit=True,
                                                        prompt_len=prompt_len)
+                            _release_payload(kv)
                             kv, match_len, declined = None, 0, True
                     if kv is None:
                         kv = self._create_kv_cache()
@@ -8562,6 +8669,8 @@ class VaayuBaseModel(GenerationMixin):
                     # an abort; a decline never ran lookup().
                     if not declined:
                         _checked_out = (pc, _resolved_sid, ids_list, kv, match_len)
+                    else:
+                        _declined_kv = kv     # fresh: its spill file closes on an abort
 
                 # A HIT crops `kv` to match_len < prompt length. generate()'s HIT path
                 # gets away with passing the untouched prompt because HF's own
@@ -8788,10 +8897,12 @@ class VaayuBaseModel(GenerationMixin):
                 if _checked_out is not None:
                     from .prefix_cache import restore_on_abort
                     restore_on_abort(*_checked_out)
+                _release_payload(_declined_kv)
                 raise
             finally:
                 if _resized_vram_prefix:
                     self._vram_cacheable_layers = _saved_vram_layers
+                _release_payload(_own_kv)
 
     @torch.no_grad()
     def batched_generate(self, requests, reclaim: bool = False, should_stop=None):

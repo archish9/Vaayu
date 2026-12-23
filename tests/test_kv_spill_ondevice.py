@@ -35,8 +35,18 @@ ONE model alive at a time: `_Loads` tears the previous load down (warm-up
 thread joined, SpillIO closed, references dropped, gc, empty_cache) and checks
 nothing is left on the device before the next load, so a reference load never
 plans against VRAM another model holds.
+
+Task 8 adds the prefix pool (`enable_prefix_cache=True` loads, plain and
+PREFIX_COMPRESS=9), all forced: a prefix HIT is bitwise against a no-pool replay
+of the same tree (tests/test_prefix_hit_bitwise_gate.py's bar); a request that
+dies inside a spilled layer's read puts back an entry that serves the resent
+turn bitwise as a turn that never died, and with a cold run's ids; a
+cross-session borrow gets the owner's spilled positions on a file of its own,
+gives a cold run's ids, and leaves the owner's next HIT bitwise; and with the
+pool off every request (finished or aborted) closes its spill file.
 """
 import dataclasses
+import functools
 import gc
 import os
 
@@ -76,14 +86,20 @@ _KINDS = {
     "on_lookup": dict(kv_spill="auto", use_prompt_lookup=True),
     "off": dict(kv_spill=False, use_prompt_lookup=False),
     "unchunked": dict(kv_spill="auto", use_prompt_lookup=False, prefill_chunk_size=0),
+    # Task 8: the prefix pool on. "pool" speculates (the server's dense path).
+    "pool": dict(kv_spill="auto", use_prompt_lookup=True, enable_prefix_cache=True),
+    "pool_gen": dict(kv_spill="auto", use_prompt_lookup=False, enable_prefix_cache=True),
+    "pool_compress": dict(kv_spill="auto", use_prompt_lookup=True, enable_prefix_cache=True,
+                          prefix_compress=9),
 }
 
 
 def _load(kind):
     from vaayu import AutoModel
     print(f"\n[t7] loading {kind}: {_KINDS[kind]}")
-    return AutoModel.from_pretrained(CKPT, max_pinned_layers=8, delete_original=False,
-                                     enable_prefix_cache=False, **_KINDS[kind])
+    kw = dict(max_pinned_layers=8, delete_original=False, enable_prefix_cache=False)
+    kw.update(_KINDS[kind])
+    return AutoModel.from_pretrained(CKPT, **kw)
 
 
 class _Loads:
@@ -126,6 +142,13 @@ class _Loads:
         # stream), still allocated after the model is gone. Process state, not a
         # model's: clear it so the check below can demand exactly zero.
         torch._C._cuda_clearCublasWorkspaces()
+        # Same for turboquant's parameter caches (rotation, Gaussian, codebook per
+        # (dim, seed, device)): a PREFIX_COMPRESS load's first rebuild puts them on
+        # the device for the life of the process (measured: 26,624 B on Llama-1B).
+        from vaayu import turboquant
+        for cache in (turboquant._ROT_CACHE, turboquant._GAUSS_CACHE,
+                      turboquant._CODEBOOK_CACHE):
+            cache.clear()
         torch.cuda.empty_cache()
         left = torch.cuda.memory_allocated()
         assert left == 0, (f"{left} bytes still allocated on the device after teardown: the "
@@ -547,3 +570,342 @@ def test_an_unchunked_prefill_loads_spill_off(loads):
     st = model.kv_spill_status
     assert st["on"] is False and st["reason"] == _UNCHUNKED, st
     assert model._kv_spill_plan is None and model._kv_spill_io is None
+
+
+# --- Task 8: the prefix pool, aborts, borrows and release with spill ON --------
+
+NEW_TOKENS = 16            # the gate's tail for the append / continuation shapes
+_EXTRA = ("\n\n# Call every function above once and print what it returns.\n"
+          "for fn in (scale_0, scale_1, scale_2):\n"
+          "    print(fn([1, 2, 3], 2))\n")
+_OTHER = ('''class Counter:
+    """Count how often each word appears in a stream of lines."""
+
+    def __init__(self):
+        self.counts = {}
+
+    def feed(self, line):
+        for word in line.split():
+            self.counts[word] = self.counts.get(word, 0) + 1
+        return self
+
+    def top(self, n):
+        return sorted(self.counts.items(), key=lambda kv: -kv[1])[:n]
+
+
+''')
+
+
+def _text_ids(model, text):
+    ids = model.tokenizer(text, add_special_tokens=False, return_tensors="pt")["input_ids"]
+    return ids.to(model.running_device)
+
+
+def _pool(model):
+    pc = model._prefix_cache
+    assert pc is not None, "this load has no prefix pool"
+    return pc
+
+
+def _pool_clear(model):
+    """Drop every pooled entry (drop releases a spill file)."""
+    pc = _pool(model)
+    for sid in list(pc._pool):
+        pc.drop(sid)
+
+
+def _spill_fds(model):
+    """Open fds on files in this load's spill directory."""
+    root = os.path.realpath(model._kv_spill_io.directory) + os.sep
+    out = []
+    for fd in os.listdir("/proc/self/fd"):
+        try:
+            link = os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            continue
+        if link.startswith(root):
+            out.append(link)
+    return out
+
+
+class _Recorder:
+    """Keeps every forward's logits (on the host) while installed on `model`."""
+
+    def __init__(self, model):
+        self.model, self.rows = model, []
+
+    def __enter__(self):
+        real = self.model.forward
+
+        @functools.wraps(real)
+        def forward(*a, **k):
+            out = real(*a, **k)
+            self.rows.append(out.logits[0].detach().cpu())
+            return out
+        self.model.forward = forward
+        return self
+
+    def __exit__(self, *_):
+        del self.model.forward
+        return False
+
+
+class _FailOnce:
+    """The next acquire of `layer` (a spilled layer's read) raises, once."""
+
+    def __init__(self, model, layer):
+        self.io, self.layer, self.fired = model._kv_spill_io, int(layer), False
+
+    def __enter__(self):
+        real = self.io.acquire
+
+        def acquire(layer_idx):
+            if not self.fired and int(layer_idx) == self.layer:
+                self.fired = True
+                raise RuntimeError(f"injected spill read failure on layer {layer_idx}")
+            return real(layer_idx)
+        self.io.acquire = acquire
+        return self
+
+    def __exit__(self, *_):
+        del self.io.acquire
+        return False
+
+
+def _turn(model, ids, lookup, session_id=None):
+    """One request on the engine path this load serves through."""
+    if lookup:
+        return model.speculative_generate(input_ids=ids, max_new_tokens=STEPS,
+                                          session_id=session_id)
+    return model.generate(input_ids=ids, max_new_tokens=STEPS, use_cache=True,
+                          do_sample=False, session_id=session_id)
+
+
+def _ids_equal(ref, got, what):
+    ref, got = ref.cpu(), got.cpu()
+    if not torch.equal(ref, got):
+        n = min(ref.shape[1], got.shape[1])
+        diff = (ref[:, :n] != got[:, :n]).nonzero()
+        at = int(diff[0, 1]) if diff.numel() else n
+        raise AssertionError(f"{what}: ids differ (lengths {ref.shape[1]} / {got.shape[1]}, "
+                             f"first difference at position {at})")
+
+
+@torch.no_grad()
+def _walk(model, ids, kv, steps=STEPS):
+    """tests/test_prefix_hit_bitwise_gate.py's walk: greedy, feeding whatever
+    positions the cache does not hold. (logit rows, positions fed per forward)."""
+    rows, fed, cur = [], [], ids
+    for _ in range(steps + 1):
+        have = kv.get_seq_length()
+        fed.append(int(cur.shape[1] - have))
+        out = model.forward(input_ids=cur[:, have:], past_key_values=kv, use_cache=True,
+                            return_dict=True)
+        rows.append(out.logits[0, -1].cpu())
+        cur = torch.cat([cur, out.logits[:, -1].argmax(-1, keepdim=True)], dim=1)
+    return rows, fed
+
+
+@pytest.mark.parametrize("extra_tokens,whole_entry", [
+    (0, False), (NEW_TOKENS, False), (NEW_TOKENS, True),
+], ids=["resend", "append", "continuation"])
+def test_prefix_hit_with_spill_is_bitwise_vs_no_pool_replay(loads, extra_tokens, whole_entry):
+    """The gate's bar on a forced spill cache: both arms build the head with ONE
+    forward over turn 1 and differ only in the pool round trip (to_cpu, pop,
+    to_device, crop), so equality is achievable by construction."""
+    model = loads.get("pool")
+    _spill_on(model)
+    pc = _pool(model)
+    forced = _forced(model)
+    ids1 = _prompt_ids(model)
+    with torch.no_grad():
+        seed = int(_prefill(model, ids1).logits[0, -1].argmax())   # unforced: just the token
+    ids2 = ids1
+    if extra_tokens:
+        extra = _text_ids(model, _EXTRA)[:, :extra_tokens].clone()
+        if whole_entry:
+            extra[0, 0] = seed
+        elif int(extra[0, 0]) == seed:
+            extra[0, 0] = (seed + 1) % model.config.vocab_size
+        ids2 = torch.cat([ids1, extra], dim=1)
+    n1 = ids1.shape[1]
+    want = n1 - 1 if extra_tokens == 0 else n1
+
+    # HIT: head -> store -> lookup -> adopt -> walk.
+    _pool_clear(model)
+    with _Arm(model, forced):
+        with torch.no_grad():
+            out = _prefill(model, ids1)
+        head = out.past_key_values
+        assert int(out.logits[0, -1].argmax()) == seed
+        model._persist_and_store(pc, "s1", head, ids1[0].tolist() + [seed])
+        entry = pc._pool["s1"]
+        assert entry.spilled and entry.nbytes == head.resident_bytes(), "premise: a spilled entry"
+        restored, match = pc.lookup("s1", ids2[0].tolist(), device=model.running_device)
+        assert restored is head, "a checkout hands back the pooled cache itself"
+        assert set(restored.spilled_layers) == set(forced)
+        match = model._adopt_prefix_hit(restored, match, ids2.shape[1], "s1", ids2[0].tolist())
+        assert match == want and restored.get_seq_length() == match, (match, want)
+        hit_rows, hit_fed = _walk(model, ids2, restored)
+    restored.release_spill()
+    # Reference: head -> crop -> walk, the pool out of the way.
+    with _Arm(model, forced):
+        with torch.no_grad():
+            ref_kv = _prefill(model, ids1).past_key_values
+        ref_kv.crop(match)
+        ref_rows, ref_fed = _walk(model, ids2, ref_kv)
+    ref_kv.release_spill()
+    print(f"[t8] prefix HIT ({extra_tokens}, whole_entry={whole_entry}): match {match}, "
+          f"fed {hit_fed[:3]}..., spilled {sorted(forced)}")
+    assert hit_fed[0] == ids2.shape[1] - match
+    assert ref_fed == hit_fed
+    _assert_rows_equal(ref_rows, hit_rows, "prefix HIT vs no-pool replay, forced spill")
+
+
+@pytest.mark.parametrize("lookup", [True, False])
+def test_abort_mid_spilled_forward_restores_a_correct_entry(loads, lookup):
+    """Turn 2 (a HIT on turn 1's entry) dies inside a spilled layer's read in its
+    prefill. The entry goes back at a length every layer holds, and the resent
+    turn 2 is BITWISE the turn 2 of an arm that never died, with a cold run's ids.
+    The failing layer is the middle forced layer (layer 12 on Llama-3.2-1B)."""
+    model = loads.get("pool" if lookup else "pool_gen")
+    _spill_on(model)
+    pc = _pool(model)
+    forced = _forced(model)
+    layer = sorted(forced)[len(forced) // 2]
+    ids1 = _prompt_ids(model)
+    extra = _text_ids(model, _EXTRA)
+
+    def turn1():
+        _pool_clear(model)
+        out1 = _turn(model, ids1, lookup, "s")
+        return out1, torch.cat([out1, extra], dim=1)
+
+    with _Arm(model, forced):                         # the arm that never dies
+        _, ids2 = turn1()
+        with _Recorder(model) as rec:
+            clean = _turn(model, ids2, lookup, "s")
+    clean_rows = rec.rows
+    with _Arm(model, forced):
+        out1, ids2b = turn1()
+        assert torch.equal(ids2b, ids2), "premise: turn 1 is deterministic"
+        before = pc._pool["s"]
+        # What turn 2 adopts: the whole entry, cropped to what its cache holds.
+        # (A speculative turn's cache can hold MORE than its token_ids -- the
+        # last round's verify keeps every accepted position before the
+        # max_new_tokens cap trims `generated` -- so neither figure alone.)
+        keep = min(len(before.token_ids), before.cache.get_seq_length())
+        with _FailOnce(model, layer) as fail, pytest.raises(RuntimeError, match="injected"):
+            _turn(model, ids2, lookup, "s")
+        assert fail.fired
+        entry = pc._pool["s"]
+        lengths = entry.cache.kv_layer_lengths()
+        print(f"[t8] abort on layer {layer} (lookup={lookup}): entry back at "
+              f"{len(entry.token_ids)} tokens, layer lengths {sorted(set(lengths))}, "
+              f"spilled {entry.cache.spilled_layers}")
+        assert set(lengths) == {keep} and len(entry.token_ids) == keep, (lengths, keep)
+        assert entry.spilled and entry.cache.spill_disk_bytes() > 0
+        with _Recorder(model) as rec:
+            resent = _turn(model, ids2, lookup, "s")
+    _ids_equal(clean, resent, "resent turn 2 vs the arm that never died")
+    _assert_rows_equal(clean_rows, rec.rows, "resent turn 2 vs the arm that never died")
+    with _Arm(model, forced):                         # cold: no pool to serve it
+        _pool_clear(model)
+        cold = _turn(model, ids2, lookup, "cold")
+    _ids_equal(cold, resent, "resent turn 2 vs a cold run")
+    _pool_clear(model)
+
+
+def _entry_file(entry):
+    c = entry.cache
+    st = getattr(c, "spill_state", None)
+    return st.file if st is not None else c._file
+
+
+@pytest.mark.parametrize("kind", ["pool", "pool_compress"])
+def test_cross_session_borrow_copies_spilled_segments(loads, kind):
+    """Another session's prompt shares the owner's first prefill chunk: the
+    borrower gets a COPY on a spill file of its own and its cold run's ids;
+    the owner's entry (file and bytes) is untouched and its next HIT is bitwise
+    the HIT of an arm with no borrow. The borrowed prefix is exactly one prefill
+    chunk, so the borrower's tail is the very forward a cold run's second chunk
+    is (same rows, same cache contents)."""
+    model = loads.get(kind)
+    _spill_on(model)
+    pc = _pool(model)
+    assert (pc.compress_bits is not None) == (kind == "pool_compress")
+    forced = _forced(model)
+    chunk = model.prefill_chunk_size
+    ids1 = _prompt_ids(model)
+    other = _text_ids(model, _OTHER)
+    assert int(other[0, 0]) != int(ids1[0, chunk]), "premise: the match stops at the chunk"
+    ids_b = torch.cat([ids1[:, :chunk], other], dim=1)
+    assert chunk < ids_b.shape[1] < 2 * chunk, ids_b.shape
+    extra = _text_ids(model, _EXTRA)
+
+    with _Arm(model, forced):                         # no borrow
+        _pool_clear(model)
+        out1 = _turn(model, ids1, True, "own")
+        with _Recorder(model) as rec_a:
+            own_a = _turn(model, torch.cat([out1, extra], dim=1), True, "own")
+    with _Arm(model, forced):                         # borrow, then the owner's HIT
+        _pool_clear(model)
+        out1b = _turn(model, ids1, True, "own")
+        assert torch.equal(out1b, out1), "premise: turn 1 is deterministic"
+        e_own = pc._pool["own"]
+        f_own = _entry_file(e_own)
+        disk_own = f_own.allocated_bytes
+        assert e_own.spilled and disk_own > 0
+        borrows = pc.borrows
+        bor = _turn(model, ids_b, True, "bor")
+        assert pc.borrows == borrows + 1, "premise: the borrower borrowed"
+        assert pc._pool["own"] is e_own and _entry_file(e_own) is f_own
+        assert f_own.allocated_bytes == disk_own, "the borrow changed the owner's file"
+        f_bor = _entry_file(pc._pool["bor"])
+        assert f_bor is not None and f_bor is not f_own and f_bor.allocated_bytes > 0
+        with _Recorder(model) as rec_b:
+            own_b = _turn(model, torch.cat([out1, extra], dim=1), True, "own")
+    print(f"[t8] borrow ({kind}): owner file {disk_own} B untouched; borrower file "
+          f"{f_bor.allocated_bytes} B")
+    _ids_equal(own_a, own_b, "owner's next HIT, borrow vs no borrow")
+    _assert_rows_equal(rec_a.rows, rec_b.rows, "owner's next HIT, borrow vs no borrow")
+    with _Arm(model, forced):                         # the borrower, cold
+        _pool_clear(model)
+        cold = _turn(model, ids_b, True, "bor")
+    _ids_equal(cold, bor, f"borrower vs a cold run ({kind})")
+    _pool_clear(model)
+
+
+@pytest.mark.parametrize("lookup", [True, False])
+def test_pool_off_requests_release_their_spill_files(loads, lookup):
+    """R32: with the pool off nobody keeps a request's cache, so the request
+    closes its spill file when it ends -- finished or aborted."""
+    model = loads.get("on_lookup" if lookup else "on")
+    _spill_on(model)
+    assert model._prefix_cache is None
+    forced = _forced(model)
+    layer = sorted(forced)[len(forced) // 2]
+    io = model._kv_spill_io
+    ids = _prompt_ids(model)
+    gc.collect()
+    base_fds, base_used = set(_spill_fds(model)), io.disk_used_bytes()
+    made, real = [], model._create_kv_cache
+    model._create_kv_cache = lambda: made.append(real()) or made[-1]
+    try:
+        for n in range(3):
+            with _Arm(model, forced):
+                _turn(model, ids, lookup)
+            assert len(made) == n + 1, "premise: the request made its own cache"
+            assert made[-1].spilled_layers and made[-1]._file is None, (
+                "a finished request left its spill file open")
+            assert set(_spill_fds(model)) <= base_fds and io.disk_used_bytes() <= base_used
+        with _Arm(model, forced), _FailOnce(model, layer) as fail:
+            with pytest.raises(RuntimeError, match="injected"):
+                _turn(model, ids, lookup)
+        assert fail.fired and len(made) == 4
+        assert made[-1]._file is None, "an aborted request left its spill file open"
+        assert set(_spill_fds(model)) <= base_fds and io.disk_used_bytes() <= base_used
+    finally:
+        del model._create_kv_cache
+    print(f"[t8] pool off (lookup={lookup}): 4 requests, spill fds {len(_spill_fds(model))} "
+          f"(baseline {len(base_fds)}), disk used {io.disk_used_bytes()} B")
