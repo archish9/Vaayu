@@ -31,6 +31,8 @@ run-delorig-*.log
 # Working docs: plans, specs, RESULTS. Local-only.
 docs/
 plan*
+# Source, not a working doc: the `plan*` rule above must not hide it.
+!vaayu/kv_spill/plan.py
 vaayu/server/config_local.py
 
 # Server logs (server.log + per-session files)

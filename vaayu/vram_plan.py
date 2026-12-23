@@ -556,6 +556,13 @@ def solve_max_seq_len(*, free_vram: int, min_resident: int,
     return _largest_s_within_budget(shape, budget)
 
 
+# Where the boundary search stops doubling: the largest position count any
+# caller can use (vaayu_base passes it as position_limit when the config names
+# none). Only a capped (KV-spill) shape with no score term can get this far --
+# its peak plateaus, so no budget above the plateau is ever exceeded.
+_MAX_SEARCH_POSITIONS = 2 ** 31 - 1
+
+
 def _largest_s_within_budget(shape: VramShape, budget: int) -> int:
     """Largest S such that predict_peak_vram(shape, S') <= budget for EVERY
     S' in [1, S] -- the two-nested-binary-search body solve_max_seq_len's
@@ -572,9 +579,12 @@ def _largest_s_within_budget(shape: VramShape, budget: int) -> int:
         return predict_peak_vram(shape, k * chunk)
 
     lo_k, hi_k = 0, 1
+    k_max = max(1, _MAX_SEARCH_POSITIONS // chunk)
     while boundary(hi_k) <= budget:
+        if hi_k >= k_max:
+            return hi_k * chunk
         lo_k = hi_k
-        hi_k *= 2
+        hi_k = min(hi_k * 2, k_max)
     while lo_k < hi_k - 1:
         mid = (lo_k + hi_k) // 2
         if boundary(mid) <= budget:
