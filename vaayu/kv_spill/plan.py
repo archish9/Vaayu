@@ -21,6 +21,7 @@ IO_ALIGN = 4096       # O_DIRECT alignment (hardware/filesystem)
 REASON_ALL_PINNED = "every transformer layer is pinned (nothing streams)"
 REASON_NO_WINDOW_GAIN = ("spill would not enlarge the default window "
                          "({derived} <= {today})")
+REASON_NO_PIN_GAIN = "spill would not pin more layers than today ({n} pinned either way)"
 
 
 def flush_granularity(row_bytes: Sequence[int]) -> int:

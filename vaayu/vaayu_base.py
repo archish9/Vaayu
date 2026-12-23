@@ -2989,7 +2989,7 @@ class VaayuBaseModel(GenerationMixin):
         # Dense KV spill, load side: set inside the CUDA plan block below only when
         # the gate says ON; None keeps every later spill step a no-op.
         _spill_args = _spill_today = _spill_probe = None
-        _spill_need = 0
+        _spill_need = _spill_used = 0
         self._expert_tier_margin_bytes = 0
         self._expert_tier_planned_budget = 0   # load-time tier ceiling; 0 = no tier
         self._rebase_cut = 0                   # bytes the re-base itself has taken from the tier
@@ -3264,7 +3264,6 @@ class VaayuBaseModel(GenerationMixin):
                 _spill_args = self._kv_spill_plan_args(
                     shape=_shape, floor_bytes=_derive_floor,
                     pool_bytes=_free_vram - _layer_slack)
-                self._kv_spill_prepare(_spill_args, requested_max_seq_len=max_seq_len)
             else:
                 self._kv_spill_off(_spill_decision.reason)
 
@@ -3276,14 +3275,16 @@ class VaayuBaseModel(GenerationMixin):
             self.max_seq_len = 512
 
         if device.startswith("cuda"):
-            self._init_pinned_layers()
+            _spill_used = self._init_pinned_layers()
 
-        # Dense KV spill: the pin count is known, so decide ON (window, reserve, capped
-        # shape) or OFF (the plan pinning ran against, unchanged). Before the RAM
-        # layer cache and the prefix pool, which read max_seq_len and the plan.
+        # Dense KV spill: today's pinning is done, so decide ON (window, reserve, capped
+        # shape; a requested window first runs the KV-spill pinning pass) or OFF (the
+        # plan pinning ran against, unchanged). Before the RAM layer cache and the
+        # prefix pool, which read max_seq_len and the plan.
         if _spill_args is not None:
             self._kv_spill_finalize(_spill_args, today=_spill_today,
-                                    requested_max_seq_len=max_seq_len)
+                                    requested_max_seq_len=max_seq_len,
+                                    pinned_bytes=_spill_used)
 
         # RAM layer cache — measured AFTER _init_pinned_layers so pinned-layer RAM
         # consumption is already reflected in available memory, preventing over-budget.
@@ -3315,7 +3316,8 @@ class VaayuBaseModel(GenerationMixin):
             # After the RAM layer cache, which measured LIVE available RAM: a ring
             # registered before it would have been counted twice.
             if self._kv_spill_plan is not None:
-                self._kv_spill_start_io(_spill_probe, _spill_need)
+                self._kv_spill_start_io(_spill_probe, _spill_need, today=_spill_today,
+                                        requested_max_seq_len=max_seq_len)
         else:
             self.ram_cache = None
 
@@ -4980,10 +4982,11 @@ class VaayuBaseModel(GenerationMixin):
         return resolve_kv_cache_mode(self.kv_cache_mode, self.loader_strategy) != "fp16"
 
     # --- Dense KV spill, load side (vaayu/kv_spill; spec §6.1-§6.2) ---------------
-    # __init__ runs: _kv_spill_gate -> _kv_spill_plan_args + _kv_spill_prepare (ON) or
-    # _kv_spill_off -> pinning -> _kv_spill_finalize -> the RAM layer cache, its budget
-    # through _kv_spill_ram_budget -> _kv_spill_start_io. Every figure is derived from
-    # the config, the dtype and the load's own VRAM plan (CLAUDE.md §5).
+    # __init__ runs: _kv_spill_gate -> _kv_spill_plan_args (ON) or _kv_spill_off ->
+    # pinning (today's, unchanged) -> _kv_spill_finalize (a requested window's KV-spill
+    # pinning pass, then ON or OFF) -> the RAM layer cache, its budget through
+    # _kv_spill_ram_budget -> _kv_spill_start_io. Every figure is derived from the
+    # config, the dtype and the load's own VRAM plan (CLAUDE.md §5).
 
     def _kv_spill_layout(self) -> "tuple[int, int, int, int]":
         """(n_kv_layers, kv_heads, head_dim, elem_bytes) a dense spill plan is built
@@ -5095,39 +5098,40 @@ class VaayuBaseModel(GenerationMixin):
                     chunk=max(1, int(self.prefill_chunk_size)), row_bytes=(row, row),
                     tail_keep=draft + 1)
 
-    def _kv_spill_prepare(self, args: dict, *, requested_max_seq_len) -> None:
-        """Before pinning, spill ON. Only a REQUESTED window pins with spill room:
-        phase 1 gets the weights room at zero pins and phase 2 checks pin_fits per
-        pin. A default window pins against the plan as built -- the same pins as
-        OFF -- and is derived after pinning, by _kv_spill_finalize."""
-        if requested_max_seq_len is None:
-            return
+    def _kv_spill_finalize(self, args: dict, *, today, requested_max_seq_len,
+                           pinned_bytes: int) -> None:
+        """After today's pinning (`pinned_bytes` of it, against `today`), spill ON so
+        far. Every transformer layer pinned -> OFF. A default window keeps today's
+        pins and finalize_spill derives its window from their count. A requested
+        window first runs the KV-spill pinning pass (R25: _init_pinned_layers with
+        the spill plan); if that pins nothing, spill only costs (it would spill KV
+        that fits) and goes OFF. OFF leaves `today` and the shape in place, so the
+        load is exactly today's. ON replaces the plan with the final window, reserve
+        and pinning budget -- its reason is REBUILT from those numbers, since it
+        reaches env.json as plan_reason -- and the shape with the capped one. Prints
+        only when OFF; the ON line waits for SpillIO (_kv_spill_start_io)."""
         from dataclasses import replace
-        from .kv_spill.plan import plan_kv_spill
-        plan = plan_kv_spill(max_seq_len=int(requested_max_seq_len), **args)
-        self._kv_spill_plan = plan
-        self._vram_plan = replace(self._vram_plan,
-                                  pinning_budget=max(0, plan.weights_room(0)))
-
-    def _kv_spill_finalize(self, args: dict, *, today, requested_max_seq_len) -> None:
-        """After pinning, spill ON so far: finalize_spill decides from the pin count.
-        OFF restores `today` (the plan pinning would have used) unchanged. ON replaces
-        the plan with the final window, reserve and pinning budget -- its reason is
-        REBUILT from those numbers, since it reaches env.json as plan_reason -- and
-        the shape with the capped one. Prints only when OFF; the ON line waits for
-        SpillIO (_kv_spill_start_io)."""
-        from dataclasses import replace
-        from .kv_spill.plan import finalize_spill
+        from .kv_spill.plan import REASON_NO_PIN_GAIN, finalize_spill, plan_kv_spill
         prefix = self.layer_names_dict["layer_prefix"] + "."
-        pinned = frozenset(int(name[len(prefix):]) for name in self.pinned_layer_names
-                           if name.startswith(prefix))
+
+        def pinned_indices():
+            return frozenset(int(name[len(prefix):]) for name in self.pinned_layer_names
+                             if name.startswith(prefix))
+
+        pinned, plan = pinned_indices(), None
+        if requested_max_seq_len is not None and len(pinned) < int(args["n_kv_layers"]):
+            plan = plan_kv_spill(max_seq_len=int(requested_max_seq_len), **args)
+            today_names = set(self.pinned_layer_names)
+            self._init_pinned_layers(spill_plan=plan, used=int(pinned_bytes))
+            if self.pinned_layer_names == today_names:
+                self._kv_spill_off(REASON_NO_PIN_GAIN.format(n=len(pinned)))
+                return
+            pinned = pinned_indices()
         final = finalize_spill(
-            plan=self._kv_spill_plan, requested_max_seq_len=requested_max_seq_len,
+            plan=plan, requested_max_seq_len=requested_max_seq_len,
             planned_max_seq_len=today.max_seq_len, planned_reserve_bytes=today.reserve_bytes,
             s_max=today.s_max, n_pinned=len(pinned), derive_kwargs=args)
         if not final.on:
-            self._vram_plan = today
-            self._kv_spill_plan = None
             self._kv_spill_off(final.reason)
             return
         plan, shape = final.plan, final.shape
@@ -5163,10 +5167,14 @@ class VaayuBaseModel(GenerationMixin):
         out = max(0, int(budget) - ring)
         return out, f"{note}; KV spill host ring {ring / 1e9:.2f} GB taken out -> {out / 1e9:.1f} GB"
 
-    def _kv_spill_start_io(self, probe, need_bytes: int) -> None:
+    def _kv_spill_start_io(self, probe, need_bytes: int, *, today,
+                           requested_max_seq_len) -> None:
         """Build SpillIO (ring, write area, landing buffers, threads) and print the
-        one ON line. A failure FAILS the load: pinning already used spill's room, so
-        falling back to OFF would leave more layers pinned than the reserve allows."""
+        one ON line. If that fails (R26): a DEFAULT window pinned exactly today's
+        layers, so it falls back to OFF -- `today` (the plan pinning ran against), the
+        uncapped shape and today's window come back, with a WARNING. A REQUESTED
+        window is ON only because the KV-spill pinning pass pinned more than today's
+        plan has room for, so that load fails, naming the knob."""
         from .kv_spill import gate
         from .kv_spill.io import SpillIO
         from .kv_spill.plan import WRITE_SLOTS
@@ -5178,11 +5186,24 @@ class VaayuBaseModel(GenerationMixin):
             self._kv_spill_io = SpillIO(device=self.running_device, plan=plan,
                                         directory=probe.path, disk_budget_bytes=disk_budget)
         except Exception as e:
-            raise RuntimeError(
-                f"KV spill: setting up the spill I/O in {probe.path} failed "
-                f"({type(e).__name__}: {e}). Spill already decided how many layers to pin, "
-                f"so this load cannot fall back to spill OFF; set KV_SPILL = False and load "
-                f"again.") from e
+            failed = (f"setting up the spill I/O in {probe.path} failed "
+                      f"({type(e).__name__}: {e})")
+            if requested_max_seq_len is not None:
+                raise RuntimeError(
+                    f"KV spill: {failed}. The KV-spill pinning pass pinned more layers than "
+                    f"today's plan has room for at max_seq_len={self.max_seq_len}, so this "
+                    f"load cannot fall back to spill OFF; set KV_SPILL = False and load "
+                    f"again.") from e
+            self._vram_plan, self._vram_shape = today, plan.shape
+            self.max_seq_len = today.max_seq_len
+            self._kv_spill_plan = None
+            self._kv_spill_pinned, self._kv_spill_order = frozenset(), ()
+            self._kv_spill_tail_keep = None
+            print(f"[Vaayu-Spill] WARNING: {failed}; this default-window load pinned exactly "
+                  f"today's layers, so it falls back to spill OFF with today's plan "
+                  f"(max_seq_len={today.max_seq_len})")
+            self._kv_spill_off(f"spill I/O setup failed ({type(e).__name__}: {e})")
+            return
         n, n_pinned = plan.n_kv_layers, len(self._kv_spill_pinned)
         shape = self._vram_shape
         gib = 1024.0 ** 3
@@ -5422,30 +5443,46 @@ class VaayuBaseModel(GenerationMixin):
                   f"the embedding pins normally")
             return 0, total_layers
 
-    def _init_pinned_layers(self) -> None:
+    def _init_pinned_layers(self, spill_plan=None, used: int = 0) -> int:
         """
-        Pre-load layers into VRAM using two-phase asymmetric pinning.
+        Pre-load layers into VRAM using two-phase asymmetric pinning. Returns the
+        bytes pinned.
 
         Phase 1 pins shared layers (embed, norm, lm_head) with continue on budget miss.
         On a CUDA load, an embedding phase 1 cannot pin is made CPU-resident instead of streaming (S14 E).
         Phase 2 pins transformer layers 0…N with break on budget miss; only runs when
         max_pinned_layers != 0 (0 = shared-only, -1 = fill budget, N = first N layers).
+
+        With `spill_plan` this is the KV-SPILL PASS (a requested window, R25): it runs
+        after today's pass and continues it. `used` is today's pinned bytes; a name
+        already pinned (or CPU-resident) is skipped; a shared layer must fit the
+        weights room at the transformer pins so far, and each transformer layer must
+        pin_fits at one more pin (the reserve grows with every pinned layer's
+        full-window KV). It never pins the last transformer layer, so spill always
+        has a layer to spill. Its lines say "KV-spill pass" and show that limit.
         """
-        budget = self._get_vram_pinning_budget()
-        if budget <= 0:
+        spill = spill_plan is not None
+        tag = "KV-spill pass: " if spill else ""
+        layer_prefix = self.layer_names_dict["layer_prefix"]
+        _xformer_pinned = (sum(1 for n in self.pinned_layer_names
+                               if n.startswith(layer_prefix + ".")) if spill else 0)
+        if spill:
+            budget = spill_plan.weights_room(_xformer_pinned)
+        else:
+            budget = self._get_vram_pinning_budget()
+        if budget <= 0 and not spill:
             # S14 E: nothing can be VRAM-pinned, so the embedding would stream
             # every token; hold it on the CPU instead (it costs no VRAM).
             if str(self.running_device).startswith("cuda"):
                 self._install_cpu_resident_embedding()
-            return
-
-        layer_prefix = self.layer_names_dict["layer_prefix"]
+            return 0
 
         # Phase 1: shared layers — continue on budget miss (each has independent size)
-        used = 0
         for layer_name in [self.layer_names_dict["embed"],
                            self.layer_names_dict["norm"],
                            self.layer_names_dict["lm_head"]]:
+            if spill and layer_name in self.pinned_layer_names:
+                continue
             try:
                 # A tied-weight checkpoint has no lm_head tensor: its shard is
                 # EMPTY (bug D1) or, on a fresh split, ABSENT (S10c). Pinning an
@@ -5457,7 +5494,7 @@ class VaayuBaseModel(GenerationMixin):
                     layer_name, log_prefix="[Vaayu-Pin] ")
                 if not tensors:
                     # NOT `size == 0`: model.norm legitimately measures 0.00 GB.
-                    print(f"[Vaayu-Pin] WARNING: {layer_name} yielded no tensors — refusing to "
+                    print(f"[Vaayu-Pin] {tag}WARNING: {layer_name} yielded no tensors — refusing to "
                           f"mark it pinned. It would stay meta-initialized and emit garbage "
                           f"(CLAUDE.md §5: warn, never silently degrade).")
                     continue
@@ -5471,7 +5508,7 @@ class VaayuBaseModel(GenerationMixin):
                 # keeps the embedding VRAM-pinned (no streaming -> no gain), and MoE
                 # is untouched (E-everywhere cost Qwen3-Next +1.14 %).
                 if (layer_name == self.layer_names_dict["embed"]
-                        and not self.is_moe
+                        and not spill and not self.is_moe
                         and str(self.running_device).startswith("cuda")):
                     from .vram_plan import dense_embedding_frees_vram
                     _per_layer, _total = self._dense_transformer_layer_size()
@@ -5484,10 +5521,10 @@ class VaayuBaseModel(GenerationMixin):
                     # S14 E: an embedding the budget cannot hold would stream
                     # every token; hold it on the CPU instead.
                     if (layer_name == self.layer_names_dict["embed"]
-                            and str(self.running_device).startswith("cuda")
+                            and not spill and str(self.running_device).startswith("cuda")
                             and self._install_cpu_resident_embedding(tensors)):
                         continue
-                    print(f"[Vaayu-Pin] skip {layer_name}: budget exhausted "
+                    print(f"[Vaayu-Pin] {tag}skip {layer_name}: budget exhausted "
                           f"({used / 1e9:.2f}/{budget / 1e9:.2f} GB)")
                     continue
                 self.loader_strategy.inject_to_gpu(
@@ -5497,10 +5534,10 @@ class VaayuBaseModel(GenerationMixin):
                 )
                 self.pinned_layer_names.add(layer_name)
                 used += size
-                print(f"[Vaayu-Pin] pinned {layer_name}: "
+                print(f"[Vaayu-Pin] {tag}pinned {layer_name}: "
                       f"{size / 1e9:.2f} GB  (cumulative {used / 1e9:.2f} GB)")
             except Exception as e:
-                print(f"[Vaayu-Pin] skip {layer_name}: {e}")
+                print(f"[Vaayu-Pin] {tag}skip {layer_name}: {e}")
 
         # Phase 1.5: Pin MoE router gates permanently in VRAM (MoE models only).
         # Gates are tiny (< 4 MB per layer) but must be in VRAM before the patched
@@ -5567,27 +5604,32 @@ class VaayuBaseModel(GenerationMixin):
             for attr_name in layer_prefix.split("."):
                 model_attr = getattr(model_attr, attr_name)
             total_layers = len(model_attr)
-            # KV spill with a requested window: the reserve grows with every pinned
-            # layer (its KV stays resident at the full window), so each pin must fit
-            # the weights room LEFT at that pin count, not one flat budget.
             from .kv_spill.plan import pin_fits
-            _spill_plan = getattr(self, "_kv_spill_plan", None)
-            _xformer_pinned = 0
 
             for i in range(total_layers):
                 if not self.is_moe and effective_max_pinned > 0 and i >= effective_max_pinned:
                     break
                 layer_name = f"{layer_prefix}.{i}"
+                if spill and layer_name in self.pinned_layer_names:
+                    continue
+                if spill and _xformer_pinned >= spill_plan.n_kv_layers - 1:
+                    print(f"[Vaayu-Pin] {tag}stopped at {layer_name}: the last transformer "
+                          f"layer stays streamed, so spill has a layer to spill")
+                    break
                 try:
                     if self.is_moe and getattr(self, "_expert_offset_index", None) is not None:
                         tensors = self._load_non_expert_strategy(layer_name)
                     else:
                         tensors = self.loader_strategy.load_from_disk(layer_name, self.checkpoint_path)
                     size = sum(t.nbytes for t in tensors.values())
-                    if (used + size > budget if _spill_plan is None
-                            else not pin_fits(_spill_plan, used, size, _xformer_pinned + 1)):
-                        print(f"[Vaayu-Pin] budget exhausted at {layer_name} "
-                              f"({used / 1e9:.2f}/{budget / 1e9:.2f} GB)")
+                    # KV-spill pass: the reserve grows with every pinned layer (its KV
+                    # stays resident at the full window), so each pin must fit the
+                    # weights room LEFT at the pin count after it, not one flat budget.
+                    if not (pin_fits(spill_plan, used, size, _xformer_pinned + 1) if spill
+                            else used + size <= budget):
+                        limit = spill_plan.weights_room(_xformer_pinned + 1) if spill else budget
+                        print(f"[Vaayu-Pin] {tag}budget exhausted at {layer_name} "
+                              f"({used / 1e9:.2f}/{limit / 1e9:.2f} GB)")
                         break
                     self.loader_strategy.inject_to_gpu(
                         self.model, layer_name, tensors,
@@ -5604,21 +5646,22 @@ class VaayuBaseModel(GenerationMixin):
                         _xformer_pinned += 1
                     used += size
                     _pin_label = "non-expert-pinned" if _is_non_expert_pin else "pinned"
-                    print(f"[Vaayu-Pin] {_pin_label} {layer_name}: "
+                    print(f"[Vaayu-Pin] {tag}{_pin_label} {layer_name}: "
                           f"{size / 1e9:.2f} GB  (cumulative {used / 1e9:.2f} GB)")
                 except Exception as e:
-                    print(f"[Vaayu-Pin] skip {layer_name}: {e}")
+                    print(f"[Vaayu-Pin] {tag}skip {layer_name}: {e}")
 
         pinned_xformer = sum(1 for n in self.pinned_layer_names
                              if n.startswith(layer_prefix + "."))
         pinned_shared = len(self.pinned_layer_names) - pinned_xformer
         non_expert_xformer = len(self.non_expert_pinned_layer_names)
         print(
-            f"[Vaayu-Pin] {len(self.pinned_layer_names)} fully-pinned "
+            f"[Vaayu-Pin] {tag}{len(self.pinned_layer_names)} fully-pinned "
             f"({pinned_xformer} transformer + {pinned_shared} shared), "
             f"{non_expert_xformer} non-expert-pinned transformer, "
             f"{used / 1e9:.2f} GB reserved"
         )
+        return used
 
     def _resident_streamed_nonexpert_layers(self, free_now: int) -> int:
         """S42 — resident any still-streamed non-expert transformer layers while the

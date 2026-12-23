@@ -320,31 +320,7 @@ def test_the_spill_floor_is_the_floor_plan_vram_is_given():
     assert _kw(args, "shape") == "_shape"
 
 
-# --- before pinning: only a REQUESTED window gets spill room --------------------
-
-def test_a_requested_window_pins_against_weights_room_at_zero(tmp_path):
-    m = _dense(tmp_path)
-    today = m._vram_plan
-    args = VaayuBaseModel._kv_spill_plan_args(m, shape=shape_for("llama-70b"),
-                                              floor_bytes=int(3.5 * _GIB),
-                                              pool_bytes=14 * _GIB)
-    VaayuBaseModel._kv_spill_prepare(m, args, requested_max_seq_len=32768)
-    plan = m._kv_spill_plan
-    assert plan == P.plan_kv_spill(max_seq_len=32768, **args)
-    assert m._vram_plan == dataclasses.replace(today, pinning_budget=plan.weights_room(0))
-
-
-def test_a_default_window_pins_against_todays_plan(tmp_path):
-    m = _dense(tmp_path)
-    today = m._vram_plan
-    args = VaayuBaseModel._kv_spill_plan_args(m, shape=shape_for("llama-70b"),
-                                              floor_bytes=int(3.5 * _GIB),
-                                              pool_bytes=14 * _GIB)
-    VaayuBaseModel._kv_spill_prepare(m, args, requested_max_seq_len=None)
-    assert m._kv_spill_plan is None and m._vram_plan is today
-
-
-# --- phase 2 of _init_pinned_layers --------------------------------------------
+# --- pinning: pass 1 is today's, pass 2 (requested window only) adds spill room (R25)
 
 class _Strategy:
     def __init__(self, sizes):
@@ -359,7 +335,7 @@ class _Strategy:
         self.injected.append(layer_name)
 
 
-def _pin_model(n_layers, layer_bytes, *, budget, plan):
+def _pin_model(n_layers, layer_bytes, *, budget):
     names = {"embed": "model.embed_tokens", "norm": "model.norm", "lm_head": "lm_head",
              "layer_prefix": PREFIX}
     sizes = {f"{PREFIX}.{i}": layer_bytes for i in range(n_layers)}
@@ -369,7 +345,7 @@ def _pin_model(n_layers, layer_bytes, *, budget, plan):
         model=SimpleNamespace(model=SimpleNamespace(layers=[None] * n_layers)),
         running_device="cpu", running_dtype=torch.bfloat16, hf_quantizer=None,
         pinned_layer_names=set(), non_expert_pinned_layer_names=set(), is_moe=False,
-        max_pinned_layers=-1, _kv_spill_plan=plan)
+        max_pinned_layers=-1)
     m._get_vram_pinning_budget = lambda: budget
     m._install_cpu_resident_embedding = lambda tensors=None: False
     m._dense_transformer_layer_size = lambda: (0, 0)
@@ -381,35 +357,203 @@ def _xformer_pinned(m):
                   if n.startswith(PREFIX + "."))
 
 
+def _loadable(tmp_path, geo, *, layer_bytes, today_budget, max_pinned=-1, shared=0):
+    """A dense stand-in that can run the REAL _init_pinned_layers (both passes) and
+    _kv_spill_finalize. Its pinning budget is read off the plan at call time, so a
+    plan swapped before pass 1 would show up in the pins."""
+    n = GEOMETRIES[geo]["num_hidden_layers"]
+    m = _dense(tmp_path, geo)
+    sizes = {f"{PREFIX}.{i}": layer_bytes for i in range(n)}
+    sizes.update({"model.embed_tokens": shared, "model.norm": shared, "lm_head": shared})
+    m.loader_strategy = _Strategy(sizes)
+    m.model = SimpleNamespace(model=SimpleNamespace(layers=[None] * n))
+    m.hf_quantizer = None
+    m.pinned_layer_names, m.non_expert_pinned_layer_names = set(), set()
+    m.max_pinned_layers = max_pinned
+    m._vram_plan = dataclasses.replace(m._vram_plan, pinning_budget=today_budget)
+    m._get_vram_pinning_budget = lambda: m._vram_plan.pinning_budget
+    m._install_cpu_resident_embedding = lambda tensors=None: False
+    m._dense_transformer_layer_size = lambda: (0, 0)
+    m._vram_shape = shape_for(geo)
+    m.max_seq_len = m._vram_plan.max_seq_len
+    return m
+
+
+S_REQ = 4096
+L_BYTES = 1000
+
+
+def _requested(tmp_path, geo, *, k_today, k_total, pool=None, **kw):
+    """Pass 1 (today's flat budget) pins k_today layers. The spill plan's pool leaves
+    pin_fits room for exactly k_total pins: pool = reserve_for(k_total) + (k_total + 1)
+    layers, so the (k_total + 1)-th layer misses by the reserve growth alone -- and an
+    off-by-one in n_pinned_after (reserve_for(n) for the n-th pin) WOULD pin it."""
+    L = L_BYTES
+    m = _loadable(tmp_path, geo, layer_bytes=L, today_budget=k_today * L + L // 2, **kw)
+    args = VaayuBaseModel._kv_spill_plan_args(m, shape=shape_for(geo), floor_bytes=0,
+                                              pool_bytes=0)
+    base = P.plan_kv_spill(max_seq_len=S_REQ, **args)
+    args["pool_bytes"] = (pool if pool is not None
+                          else base.reserve_for(k_total) + (k_total + 1) * L)
+    return m, args, m._vram_plan
+
+
+def test_nothing_is_swapped_into_the_plan_before_pass_one():
+    """R25: pass 1 is today's pinning, byte for byte -- no spill budget beforehand."""
+    src = _init_src()
+    before = src[src.index("self._kv_spill_gate("):src.index("self._init_pinned_layers()")]
+    assert "self._vram_plan =" not in before and "weights_room" not in before
+    assert "self._kv_spill_prepare(" not in before         # the old pre-pin budget swap
+    assert not hasattr(VaayuBaseModel, "_kv_spill_prepare")
+
+
+def test_finalize_runs_after_pinning_and_before_the_ram_layer_cache():
+    src = _init_src()
+    assert (src.index("self._init_pinned_layers()") < src.index("self._kv_spill_finalize(")
+            < src.index("self.ram_cache = LayerRAMCache(_cache_budget)"))
+
+
 @pytest.mark.parametrize("geo", GEOS)
-@pytest.mark.parametrize("k", [0, 3])
-def test_phase_two_pins_by_pin_fits_when_spill_room_is_planned(geo, k):
-    """Each pin must fit the weights room LEFT at that pin count: the reserve grows
-    with every pinned layer's full-window KV, so a flat budget check would over-pin."""
-    L = 1000
-    base = _plan(geo)
-    # Half a layer of slack past k pins: phase 2 runs even at k = 0 (budget > 0).
-    plan = dataclasses.replace(base, pool_bytes=base.reserve_for(k) + k * L + L // 2)
-    assert all(P.pin_fits(plan, i * L, L, i + 1) for i in range(k))
-    assert not P.pin_fits(plan, k * L, L, k + 1)
-    if k:                                          # a flat budget would pin past k
-        assert plan.weights_room(0) > (k + 1) * L
-    m = _pin_model(GEOMETRIES[geo]["num_hidden_layers"], L,
-                   budget=plan.weights_room(0), plan=plan)
-    VaayuBaseModel._init_pinned_layers(m)
-    assert _xformer_pinned(m) == list(range(k))
+@pytest.mark.parametrize("k_today,k", [(0, 0), (0, 3), (1, 3)])
+def test_pass_two_pins_by_pin_fits_from_the_first_unpinned_layer(tmp_path, capsys, geo,
+                                                                 k_today, k):
+    """Each pass-2 pin must fit the weights room LEFT at the pin count AFTER it: the
+    reserve grows with every pinned layer's full-window KV. The pool leaves exactly
+    k pins (see _requested), so checking the n-th pin at reserve_for(n - 1) pins one more."""
+    m, args, _ = _requested(tmp_path, geo, k_today=k_today, k_total=k)
+    used = VaayuBaseModel._init_pinned_layers(m)
+    assert _xformer_pinned(m) == list(range(k_today)) and used == k_today * L_BYTES
+    plan = P.plan_kv_spill(max_seq_len=S_REQ, **args)
+    capsys.readouterr()
+    used = VaayuBaseModel._init_pinned_layers(m, spill_plan=plan, used=used)
+    assert _xformer_pinned(m) == list(range(k)) and used == k * L_BYTES
+    out = capsys.readouterr().out
+    assert (f"[Vaayu-Pin] KV-spill pass: budget exhausted at {PREFIX}.{k} "
+            f"({k * L_BYTES / 1e9:.2f}/{plan.weights_room(k + 1) / 1e9:.2f} GB)") in out
+    for i in range(k_today, k):
+        assert f"[Vaayu-Pin] KV-spill pass: pinned {PREFIX}.{i}: " in out
+    assert "[Vaayu-Pin] KV-spill pass: skip" not in out   # pass 1's names are skipped silently
 
 
-def test_phase_two_keeps_the_flat_budget_with_no_spill_plan(capsys):
-    m = _pin_model(8, 1000, budget=3500, plan=None)
-    VaayuBaseModel._init_pinned_layers(m)
+@pytest.mark.parametrize("geo", GEOS)
+def test_pass_two_first_pins_the_shared_layers_pass_one_skipped(tmp_path, capsys, geo):
+    """lm_head (H bytes) misses today's budget in pass 1; pass 2 pins it, under the
+    weights room at the transformer pins so far, before any transformer layer."""
+    L, H = L_BYTES, 5 * L_BYTES
+    m = _loadable(tmp_path, geo, layer_bytes=L, today_budget=2 * L + L // 2)
+    m.loader_strategy.sizes["lm_head"] = H
+    used = VaayuBaseModel._init_pinned_layers(m)
+    assert "lm_head" not in m.pinned_layer_names and _xformer_pinned(m) == [0, 1]
+    args = VaayuBaseModel._kv_spill_plan_args(m, shape=shape_for(geo), floor_bytes=0,
+                                              pool_bytes=0)
+    base = P.plan_kv_spill(max_seq_len=S_REQ, **args)
+    plan = dataclasses.replace(base, pool_bytes=base.reserve_for(3) + 4 * L + H)
+    capsys.readouterr()
+    used = VaayuBaseModel._init_pinned_layers(m, spill_plan=plan, used=used)
+    assert "lm_head" in m.pinned_layer_names and _xformer_pinned(m) == [0, 1, 2]
+    assert used == 3 * L + H
+    out = capsys.readouterr().out
+    assert (out.index("[Vaayu-Pin] KV-spill pass: pinned lm_head:")
+            < out.index(f"[Vaayu-Pin] KV-spill pass: pinned {PREFIX}.2:"))
+    assert "pinned model.embed_tokens" not in out and "pinned model.norm" not in out
+
+
+def test_pass_one_keeps_the_flat_budget(capsys):
+    m = _pin_model(8, 1000, budget=3500)
+    assert VaayuBaseModel._init_pinned_layers(m) == 3000
     assert _xformer_pinned(m) == [0, 1, 2]
-    assert f"[Vaayu-Pin] budget exhausted at {PREFIX}.3 (0.00/0.00 GB)" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert f"[Vaayu-Pin] budget exhausted at {PREFIX}.3 (0.00/0.00 GB)" in out
+    assert "KV-spill pass" not in out
 
 
-# --- after pinning: finalize ----------------------------------------------------
+@pytest.mark.parametrize("geo", GEOS)
+def test_a_requested_window_extended_by_pass_two_turns_on(tmp_path, capsys, geo):
+    m, args, today = _requested(tmp_path, geo, k_today=2, k_total=5)
+    used = VaayuBaseModel._init_pinned_layers(m)
+    VaayuBaseModel._kv_spill_finalize(m, args, today=today, requested_max_seq_len=S_REQ,
+                                      pinned_bytes=used)
+    plan = m._kv_spill_plan
+    n = GEOMETRIES[geo]["num_hidden_layers"]
+    assert plan == P.plan_kv_spill(max_seq_len=S_REQ, **args)
+    assert _xformer_pinned(m) == list(range(5)) and m._kv_spill_pinned == frozenset(range(5))
+    assert m._kv_spill_order == tuple(range(n - 1, 4, -1))
+    assert m.max_seq_len == S_REQ == m._vram_plan.max_seq_len
+    assert m._vram_plan.reserve_bytes == plan.reserve_for(5)
+    assert m._vram_plan.pinning_budget == args["pool_bytes"] - plan.reserve_for(5)
+    assert m._vram_shape == plan.capped_shape(5)
+    assert "caller-supplied" in m._vram_plan.reason
+    assert "[Vaayu-Spill]" not in capsys.readouterr().out   # the ON line waits for SpillIO
+
+
+def _spill_off_pins(tmp_path, geo, **kw):
+    """The pin set of the same stand-in loaded with spill off: pass 1 alone."""
+    m, _, _ = _requested(tmp_path, geo, **kw)
+    VaayuBaseModel._init_pinned_layers(m)
+    return set(m.pinned_layer_names)
+
+
+@pytest.mark.parametrize("geo", GEOS)
+@pytest.mark.parametrize("case,kw,n_today", [
+    ("pool-bound", dict(k_today=3, k_total=3), 3),
+    ("MAX_PINNED_LAYERS already met", dict(k_today=3, k_total=10, max_pinned=3), 3),
+    ("library default max_pinned_layers=0", dict(k_today=3, k_total=10, max_pinned=0), 0),
+])
+def test_pass_two_pinning_nothing_turns_spill_off_with_the_plan_untouched(
+        tmp_path, capsys, geo, case, kw, n_today):
+    """R25 / Minor 5: spill ON with no extra pins only spills KV that fits (measured
+    ~8 % slower), so it is refused, and the load is exactly today's."""
+    m, args, today = _requested(tmp_path, geo, **kw)
+    shape, msl = m._vram_shape, m.max_seq_len
+    used = VaayuBaseModel._init_pinned_layers(m)
+    capsys.readouterr()
+    VaayuBaseModel._kv_spill_finalize(m, args, today=today, requested_max_seq_len=S_REQ,
+                                      pinned_bytes=used)
+    reason = P.REASON_NO_PIN_GAIN.format(n=n_today)
+    assert capsys.readouterr().out.endswith(f"[Vaayu-Spill] OFF: {reason}\n")
+    assert m._vram_plan is today and m._vram_shape is shape and m.max_seq_len == msl
+    assert m._kv_spill_plan is None
+    assert m.pinned_layer_names == _spill_off_pins(tmp_path, geo, **kw)
+    assert m.kv_spill_status["reason"] == reason and not m.kv_spill_status["on"]
+
+
+@pytest.mark.parametrize("geo", GEOS)
+def test_pass_two_never_pins_the_last_layer(tmp_path, capsys, geo):
+    n = GEOMETRIES[geo]["num_hidden_layers"]
+    m, args, today = _requested(tmp_path, geo, k_today=2, k_total=0, pool=14 * _GIB)
+    used = VaayuBaseModel._init_pinned_layers(m)
+    VaayuBaseModel._kv_spill_finalize(m, args, today=today, requested_max_seq_len=S_REQ,
+                                      pinned_bytes=used)
+    assert _xformer_pinned(m) == list(range(n - 1))
+    assert m._kv_spill_plan is not None and m._kv_spill_order == (n - 1,)
+    # IMPORTANT 1: the plan left in place never reports less room than was pinned.
+    assert m._vram_plan.pinning_budget >= (n - 1) * L_BYTES
+    assert f"[Vaayu-Pin] KV-spill pass: stopped at {PREFIX}.{n - 1}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("geo", GEOS)
+@pytest.mark.parametrize("requested", [None, S_REQ])
+def test_every_layer_pinned_by_pass_one_restores_todays_plan(tmp_path, capsys, geo, requested):
+    n = GEOMETRIES[geo]["num_hidden_layers"]
+    m = _loadable(tmp_path, geo, layer_bytes=L_BYTES, today_budget=(n + 1) * L_BYTES)
+    today, shape = m._vram_plan, m._vram_shape
+    used = VaayuBaseModel._init_pinned_layers(m)
+    assert _xformer_pinned(m) == list(range(n))
+    capsys.readouterr()
+    args = VaayuBaseModel._kv_spill_plan_args(m, shape=shape, floor_bytes=int(3.5 * _GIB),
+                                              pool_bytes=14 * _GIB)
+    VaayuBaseModel._kv_spill_finalize(m, args, today=today, requested_max_seq_len=requested,
+                                      pinned_bytes=used)
+    assert m._vram_plan is today and m._vram_shape is shape and m._kv_spill_plan is None
+    assert m.max_seq_len == today.max_seq_len
+    assert capsys.readouterr().out == f"[Vaayu-Spill] OFF: {P.REASON_ALL_PINNED}\n"
+    assert m.kv_spill_status["reason"] == P.REASON_ALL_PINNED and not m.kv_spill_status["on"]
+
+
+# --- after pinning: finalize, default window (one pass) ---------------------------
 
 def _finalize_model(tmp_path, geo, n_pinned):
+    """No pin machinery at all: a default-window finalize must not run pass 2."""
     m = _dense(tmp_path, geo)
     m.pinned_layer_names = {"model.norm"} | {f"{PREFIX}.{i}" for i in range(n_pinned)}
     m._vram_shape = shape_for(geo)
@@ -425,7 +569,8 @@ def test_a_default_window_derives_past_today_and_rebuilds_the_plan(tmp_path, cap
     floor = int(3.5 * _GIB)
     args = VaayuBaseModel._kv_spill_plan_args(m, shape=shape_for(geo), floor_bytes=floor,
                                               pool_bytes=14 * _GIB)
-    VaayuBaseModel._kv_spill_finalize(m, args, today=today, requested_max_seq_len=None)
+    VaayuBaseModel._kv_spill_finalize(m, args, today=today, requested_max_seq_len=None,
+                                      pinned_bytes=0)
     plan = m._kv_spill_plan
     assert plan is not None and m.max_seq_len == plan.max_seq_len > today.max_seq_len
     assert m._kv_spill_pinned == frozenset(range(n // 4))
@@ -440,35 +585,6 @@ def test_a_default_window_derives_past_today_and_rebuilds_the_plan(tmp_path, cap
     assert f"max_seq_len={plan.max_seq_len}" in vp.reason
     assert f"{floor / _GIB:.2f} GiB" in vp.reason
     assert capsys.readouterr().out == ""          # the ON line waits for SpillIO
-
-
-def test_a_requested_window_keeps_its_window_and_reserves_for_the_pins(tmp_path):
-    m = _finalize_model(tmp_path, "llama-70b", n_pinned=19)
-    today = m._vram_plan
-    args = VaayuBaseModel._kv_spill_plan_args(m, shape=shape_for("llama-70b"),
-                                              floor_bytes=int(3.5 * _GIB),
-                                              pool_bytes=14 * _GIB)
-    VaayuBaseModel._kv_spill_prepare(m, args, requested_max_seq_len=32768)
-    plan = m._kv_spill_plan
-    VaayuBaseModel._kv_spill_finalize(m, args, today=today, requested_max_seq_len=32768)
-    assert m._kv_spill_plan is plan and m.max_seq_len == 32768
-    assert m._vram_plan.reserve_bytes == plan.reserve_for(19)
-    assert "caller-supplied" in m._vram_plan.reason
-
-
-@pytest.mark.parametrize("geo", GEOS)
-def test_every_layer_pinned_restores_todays_plan(tmp_path, capsys, geo):
-    n = GEOMETRIES[geo]["num_hidden_layers"]
-    m = _finalize_model(tmp_path, geo, n_pinned=n)
-    today, shape = m._vram_plan, m._vram_shape
-    args = VaayuBaseModel._kv_spill_plan_args(m, shape=shape, floor_bytes=int(3.5 * _GIB),
-                                              pool_bytes=14 * _GIB)
-    VaayuBaseModel._kv_spill_prepare(m, args, requested_max_seq_len=8192)
-    VaayuBaseModel._kv_spill_finalize(m, args, today=today, requested_max_seq_len=8192)
-    assert m._vram_plan is today and m._vram_shape is shape and m._kv_spill_plan is None
-    assert m.max_seq_len == today.max_seq_len
-    assert capsys.readouterr().out == f"[Vaayu-Spill] OFF: {P.REASON_ALL_PINNED}\n"
-    assert m.kv_spill_status["reason"] == P.REASON_ALL_PINNED and not m.kv_spill_status["on"]
 
 
 # --- the RAM layer cache budget (R21) ---------------------------------------------
@@ -521,7 +637,8 @@ def test_spill_io_starts_and_prints_the_one_on_line(tmp_path, capsys):
     spill.mkdir()
     probe = G.DirProbe(True, "", str(spill), 100 * _GIB, 400 * _GIB)
     need = 3 * _GIB
-    VaayuBaseModel._kv_spill_start_io(m, probe, need)
+    VaayuBaseModel._kv_spill_start_io(m, probe, need, today=m._vram_plan,
+                                      requested_max_seq_len=None)
     try:
         io = m._kv_spill_io
         assert io is not None and io.plan is plan and io.directory == str(spill)
@@ -554,7 +671,8 @@ def test_a_decode_flush_that_overflows_the_write_area_is_warned(tmp_path, capsys
     spill = tmp_path / "spill"
     spill.mkdir()
     VaayuBaseModel._kv_spill_start_io(m, G.DirProbe(True, "", str(spill), 100 * _GIB,
-                                                    400 * _GIB), _GIB)
+                                                    400 * _GIB), _GIB,
+                                      today=m._vram_plan, requested_max_seq_len=None)
     try:
         out = capsys.readouterr().out
         write_positions = P.WRITE_SLOTS * (plan.chunk + plan.granularity)
@@ -564,18 +682,49 @@ def test_a_decode_flush_that_overflows_the_write_area_is_warned(tmp_path, capsys
         m._kv_spill_io.close()
 
 
-def test_a_spill_io_failure_fails_the_load_naming_the_knob(tmp_path, monkeypatch):
-    """R21: spill already shaped the pinning, so falling back to OFF would leave
-    more layers pinned than today's reserve allows."""
+def _failing_spill_io(monkeypatch):
     import vaayu.kv_spill.io as io_mod
-    m, _ = _on_model(tmp_path)
 
     def boom(**kw):
         raise RuntimeError("cudaHostRegister failed")
     monkeypatch.setattr(io_mod, "SpillIO", boom)
-    with pytest.raises(RuntimeError, match="KV_SPILL = False"):
+
+
+def test_a_spill_io_failure_on_a_default_window_falls_back_to_todays_load(
+        tmp_path, monkeypatch, capsys):
+    """R26: a default window pins exactly today's layers (one pass), so a SpillIO
+    failure can fall back to OFF instead of stopping the load."""
+    m, plan = _on_model(tmp_path)
+    today = dataclasses.replace(m._vram_plan, max_seq_len=512)   # a distinct object
+    _failing_spill_io(monkeypatch)
+    VaayuBaseModel._kv_spill_start_io(m, G.DirProbe(True, "", str(tmp_path), 10 ** 12,
+                                                    10 ** 12), 1,
+                                      today=today, requested_max_seq_len=None)
+    assert m._vram_plan is today and m._vram_shape is plan.shape and m.max_seq_len == 512
+    assert m._kv_spill_plan is None and m._kv_spill_io is None
+    assert (m._kv_spill_pinned, m._kv_spill_order, m._kv_spill_tail_keep) == (
+        frozenset(), (), None)
+    reason = m.kv_spill_status["reason"]
+    assert not m.kv_spill_status["on"] and "cudaHostRegister failed" in reason
+    out = capsys.readouterr().out.splitlines()
+    assert len(out) == 2 and out[0].startswith("[Vaayu-Spill] WARNING:")
+    assert "cudaHostRegister failed" in out[0] and "max_seq_len=512" in out[0]
+    assert out[1] == f"[Vaayu-Spill] OFF: {reason}"
+    assert VaayuBaseModel.kv_spill_counters(m) is None
+
+
+def test_a_spill_io_failure_on_a_requested_window_fails_the_load_naming_the_knob(
+        tmp_path, monkeypatch):
+    """R21/R26: a requested window turned ON only because pass 2 pinned MORE layers
+    than today's plan has room for, so falling back to OFF would over-pin."""
+    m, _ = _on_model(tmp_path)
+    _failing_spill_io(monkeypatch)
+    with pytest.raises(RuntimeError, match="KV_SPILL = False") as exc:
         VaayuBaseModel._kv_spill_start_io(m, G.DirProbe(True, "", str(tmp_path), 10 ** 12,
-                                                        10 ** 12), 1)
+                                                        10 ** 12), 1,
+                                          today=m._vram_plan, requested_max_seq_len=1024)
+    assert "KV-spill pinning pass" in str(exc.value)
+    assert "cudaHostRegister failed" in str(exc.value)
 
 
 def test_an_off_decision_prints_one_line_and_fills_the_status(tmp_path, capsys):
