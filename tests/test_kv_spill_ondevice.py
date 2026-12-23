@@ -777,8 +777,9 @@ def test_prefix_hit_with_spill_is_bitwise_vs_no_pool_replay(loads, extra_tokens,
 def test_abort_mid_spilled_forward_restores_a_correct_entry(loads, lookup):
     """Turn 2 (a HIT on turn 1's entry) dies inside a spilled layer's read in its
     prefill. The entry goes back at a length every layer holds, and the resent
-    turn 2 is BITWISE the turn 2 of an arm that never died, with a cold run's ids.
-    The failing layer is the middle forced layer (layer 12 on Llama-3.2-1B)."""
+    turn 2 is BITWISE (ids and logits) the turn 2 of an arm that never died and
+    the turn 2 of an arm with nothing spilled. The failing layer is the middle
+    forced layer (layer 12 on Llama-3.2-1B, 44 on Llama-3.3-70B)."""
     model = loads.get("pool" if lookup else "pool_gen")
     _spill_on(model)
     pc = _pool(model)
@@ -818,12 +819,22 @@ def test_abort_mid_spilled_forward_restores_a_correct_entry(loads, lookup):
         assert entry.spilled and entry.cache.spill_disk_bytes() > 0
         with _Recorder(model) as rec:
             resent = _turn(model, ids2, lookup, "s")
+    resent_rows = rec.rows
     _ids_equal(clean, resent, "resent turn 2 vs the arm that never died")
-    _assert_rows_equal(clean_rows, rec.rows, "resent turn 2 vs the arm that never died")
-    with _Arm(model, forced):                         # cold: no pool to serve it
-        _pool_clear(model)
-        cold = _turn(model, ids2, lookup, "cold")
-    _ids_equal(cold, resent, "resent turn 2 vs a cold run")
+    _assert_rows_equal(clean_rows, resent_rows, "resent turn 2 vs the arm that never died")
+    # The same two turns on the same load with NOTHING spilled (the arm checks that
+    # it moved no spill bytes). Not a cold run: a cold run is no reference for a HIT
+    # (repo memory pool_vs_replay_exact_bar). Measured on Llama-3.3-70B, main as
+    # well: the HIT and a cold run of this turn 2 part at generated token 25, where
+    # the cold run's top-2 margin is an exact bf16 tie (0.0000), spill or not.
+    with _Arm(model, ()):                             # unforced: spill moves no bits
+        _, ids2u = turn1()
+        assert torch.equal(ids2u, ids2), "turn 1 forced vs unforced"
+        with _Recorder(model) as rec:
+            unforced = _turn(model, ids2, lookup, "s")
+    _ids_equal(unforced, resent, "resent turn 2 vs the same turn with nothing spilled")
+    _assert_rows_equal(rec.rows, resent_rows,
+                       "resent turn 2 vs the same turn with nothing spilled")
     _pool_clear(model)
 
 
