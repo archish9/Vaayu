@@ -435,27 +435,60 @@ def test_pass_two_pins_by_pin_fits_from_the_first_unpinned_layer(tmp_path, capsy
     assert "[Vaayu-Pin] KV-spill pass: skip" not in out   # pass 1's names are skipped silently
 
 
-@pytest.mark.parametrize("geo", GEOS)
-def test_pass_two_first_pins_the_shared_layers_pass_one_skipped(tmp_path, capsys, geo):
-    """lm_head (H bytes) misses today's budget in pass 1; pass 2 pins it, under the
-    weights room at the transformer pins so far, before any transformer layer."""
+def _lm_head_skipped(tmp_path, geo, *, k_today, max_pinned=-1):
+    """Pass 1 pins k_today transformer layers but skips lm_head (H bytes, past
+    today's budget)."""
     L, H = L_BYTES, 5 * L_BYTES
-    m = _loadable(tmp_path, geo, layer_bytes=L, today_budget=2 * L + L // 2)
+    m = _loadable(tmp_path, geo, layer_bytes=L, today_budget=k_today * L + L // 2,
+                  max_pinned=max_pinned)
     m.loader_strategy.sizes["lm_head"] = H
-    used = VaayuBaseModel._init_pinned_layers(m)
-    assert "lm_head" not in m.pinned_layer_names and _xformer_pinned(m) == [0, 1]
     args = VaayuBaseModel._kv_spill_plan_args(m, shape=shape_for(geo), floor_bytes=0,
                                               pool_bytes=0)
+    return m, args, H
+
+
+@pytest.mark.parametrize("geo", GEOS)
+def test_pass_two_leaves_the_shared_layers_as_pass_one_left_them(tmp_path, capsys, geo):
+    """R27: the KV-spill pass pins TRANSFORMER layers only. lm_head missed today's
+    budget; with room for it AND layers, pass 2 still pins only layers."""
+    L = L_BYTES
+    m, args, H = _lm_head_skipped(tmp_path, geo, k_today=2)
+    used = VaayuBaseModel._init_pinned_layers(m)
+    assert "lm_head" not in m.pinned_layer_names and _xformer_pinned(m) == [0, 1]
     base = P.plan_kv_spill(max_seq_len=S_REQ, **args)
     plan = dataclasses.replace(base, pool_bytes=base.reserve_for(3) + 4 * L + H)
     capsys.readouterr()
     used = VaayuBaseModel._init_pinned_layers(m, spill_plan=plan, used=used)
-    assert "lm_head" in m.pinned_layer_names and _xformer_pinned(m) == [0, 1, 2]
-    assert used == 3 * L + H
+    assert "lm_head" not in m.pinned_layer_names and _xformer_pinned(m) == [0, 1, 2]
+    assert used == 3 * L
     out = capsys.readouterr().out
-    assert (out.index("[Vaayu-Pin] KV-spill pass: pinned lm_head:")
-            < out.index(f"[Vaayu-Pin] KV-spill pass: pinned {PREFIX}.2:"))
-    assert "pinned model.embed_tokens" not in out and "pinned model.norm" not in out
+    assert "lm_head" not in out and "embed_tokens" not in out and "model.norm" not in out
+
+
+@pytest.mark.parametrize("geo", GEOS)
+@pytest.mark.parametrize("k_today,max_pinned", [(2, -1), (0, 0)])
+def test_room_for_a_shared_layer_alone_turns_spill_off(tmp_path, capsys, geo, k_today,
+                                                       max_pinned):
+    """R27 (the re-review's repro): pass 2 has room for the lm_head pass 1 skipped but
+    not for one more transformer layer. Spill would gain no transformer layer, so it
+    is OFF, the plan is today's, and lm_head stays unpinned."""
+    m, args, H = _lm_head_skipped(tmp_path, geo, k_today=k_today, max_pinned=max_pinned)
+    today, shape = m._vram_plan, m._vram_shape
+    used = VaayuBaseModel._init_pinned_layers(m)
+    pass_one = set(m.pinned_layer_names)
+    assert "lm_head" not in pass_one and _xformer_pinned(m) == list(range(k_today))
+    base = P.plan_kv_spill(max_seq_len=S_REQ, **args)
+    args["pool_bytes"] = base.reserve_for(k_today) + k_today * L_BYTES + H
+    plan = P.plan_kv_spill(max_seq_len=S_REQ, **args)
+    assert P.pin_fits(plan, used, H, k_today)                    # lm_head would fit
+    assert not P.pin_fits(plan, used, L_BYTES, k_today + 1)      # one more layer would not
+    capsys.readouterr()
+    VaayuBaseModel._kv_spill_finalize(m, args, today=today, requested_max_seq_len=S_REQ,
+                                      pinned_bytes=used)
+    reason = P.REASON_NO_PIN_GAIN.format(n=k_today)
+    assert capsys.readouterr().out.endswith(f"[Vaayu-Spill] OFF: {reason}\n")
+    assert m._vram_plan is today and m._vram_shape is shape and m._kv_spill_plan is None
+    assert m.pinned_layer_names == pass_one and "lm_head" not in m.pinned_layer_names
 
 
 def test_pass_one_keeps_the_flat_budget(capsys):
@@ -709,6 +742,9 @@ def test_a_spill_io_failure_on_a_default_window_falls_back_to_todays_load(
     out = capsys.readouterr().out.splitlines()
     assert len(out) == 2 and out[0].startswith("[Vaayu-Spill] WARNING:")
     assert "cudaHostRegister failed" in out[0] and "max_seq_len=512" in out[0]
+    # R28b: the RAM layer cache already gave the host ring its share; not re-filled.
+    assert (f"the RAM layer cache stays {plan.host_ring_bytes() / 1e9:.2f} GB under its "
+            f"budget (the cut it made for the host ring is not given back)") in out[0]
     assert out[1] == f"[Vaayu-Spill] OFF: {reason}"
     assert VaayuBaseModel.kv_spill_counters(m) is None
 

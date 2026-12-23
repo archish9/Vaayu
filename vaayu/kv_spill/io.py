@@ -395,6 +395,18 @@ class SpillIO:
         self.write_slot_positions = (plan.chunk + g) // g * g    # the largest single write
         self._warea_bytes = WRITE_SLOTS * (plan.chunk + g) * kvL
         self._arena = _HostArena([region] * READ_WINDOW + [self._warea_bytes], pin=self._cuda)
+        try:
+            self._build(region)
+        except BaseException as e:
+            try:
+                self._release_partial()
+            except BaseException as cleanup:
+                e.add_note(f"KV spill: releasing the half-built SpillIO also failed "
+                           f"({type(cleanup).__name__}: {cleanup})")
+            raise
+
+    def _build(self, region: int) -> None:
+        """__init__ past the host arena: every step that can fail once it is pinned."""
         self._warea = self._arena.buffers[READ_WINDOW]
         self.host_bytes = self._arena.nbytes
         self._landing = [torch.empty(region, dtype=torch.uint8, device=self.device)
@@ -435,6 +447,26 @@ class SpillIO:
                                               name="vaayu-kv-spill-write"))
         for t in self._threads:
             t.start()
+
+    def _release_partial(self) -> None:
+        """__init__ failed after the host arena was built (R28a): stop any thread it
+        started, drop the landing buffers, unregister and unmap the arena. Since R26
+        a default-window load falls back to spill OFF and keeps running, so none of
+        it may outlive the failure (a started thread would hold the object alive)."""
+        started = [t for t in getattr(self, "_threads", ()) if t.ident is not None]
+        if started:
+            with self._cv:
+                self._stop = True
+                self._cv.notify_all()
+            for t in started:
+                t.join()
+        self._threads, self._landing = [], []
+        self._arena.release()
+        # torch.frombuffer holds no buffer export, so close() would NOT refuse a live
+        # view (it would leave it dangling): drop every view first. release() emptied
+        # `buffers`; these are the last two.
+        self._arena.tensor = self._warea = None
+        self._arena._map.close()
 
     # --- setup ------------------------------------------------------------------
     def bind_layout(self, layout: SpillLayout) -> None:

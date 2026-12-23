@@ -789,3 +789,48 @@ def test_cuda_host_ring_is_page_locked_and_charged_exactly(make_io):
     assert io.host_bytes > 16 * MIB and pow2 > io.host_bytes + 32 * MIB   # discriminating
     assert 0.9 * io.host_bytes <= grew <= io.host_bytes + 4 * MIB          # registered = resident
     assert io._arena.tensor.is_pinned()
+
+
+@pytest.mark.parametrize("device", [
+    "cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(),
+                                                         reason="CUDA"))])
+@pytest.mark.parametrize("where", ["landing buffer", "second thread start"])
+def test_a_half_built_spill_io_releases_what_it_built(tmp_path, monkeypatch, device, where):
+    """R28a: since R26 a default-window load keeps running when SpillIO fails, so a
+    constructor that fails after the host arena exists must unregister and unmap it
+    and stop any thread it started -- and re-raise the ORIGINAL exception."""
+    arenas, started = [], []
+
+    class Recording(P_io._HostArena):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            arenas.append(self)
+    monkeypatch.setattr(P_io, "_HostArena", Recording)
+    boom = RuntimeError("injected failure")
+    if where == "landing buffer":
+        real_empty = torch.empty
+
+        def empty(*a, **kw):
+            if "device" in kw:
+                raise boom
+            return real_empty(*a, **kw)
+        monkeypatch.setattr(torch, "empty", empty)
+    else:
+        real_start = threading.Thread.start
+
+        def start(self):
+            if started:
+                raise boom
+            real_start(self)
+            started.append(self)
+        monkeypatch.setattr(threading.Thread, "start", start)
+    with pytest.raises(RuntimeError) as exc:
+        P_io.SpillIO(device=device, plan=_plan("llama-1b-like"), directory=str(tmp_path),
+                     disk_budget_bytes=1 << 30)
+    assert exc.value is boom
+    (arena,) = arenas
+    if device == "cuda":
+        assert arena._registered is False
+    assert arena._map.closed and arena.buffers == []
+    assert bool(started) == (where == "second thread start")
+    assert not any(t.is_alive() for t in started)
