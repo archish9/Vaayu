@@ -886,18 +886,20 @@ def test_with_spill_off_the_cut_and_its_line_are_todays(env, tmp_path, monkeypat
 # the ring. The request's cut reserves exactly that, only where the cut applies.
 
 def _ring_rebudget(tmp_path, monkeypatch, geo, *, held=False, slack=None, cap=True,
-                   spill=True):
+                   spill=True, cache=None):
     """`_rebudget_prefix_pool` on an EMPTY pool (the cut's rate is the analytic one)
     with a stub SpillIO (`host_bytes`, `host_held`) and a stub RAM layer cache
-    holding `slack` bytes of unused budget (`slack(ring)`). Returns (the evict_to
-    it asked for, the standing budget, the cut without the ring, the ring)."""
+    holding `slack` bytes of unused budget (`slack(ring)`) over 3 rings of layers,
+    or `cache(ring)` when given. Returns (the evict_to it asked for, the standing
+    budget, the cut without the ring, the ring)."""
     from tests.test_rebudget_prefix_pool import CAP, RESERVE, _spy, _tree, _use
     plan = _plan(geo, 2048)
     pool = PrefixCacheStore(budget_bytes=1 << 40)
     m = _rebudget_stand_in(pool, plan)
     ring = plan.host_ring_bytes()
     usage = 3 * ring                                  # what the cache holds: any size
-    m.ram_cache = types.SimpleNamespace(budget_bytes=usage + slack(ring), current_usage=usage)
+    m.ram_cache = (cache(ring) if cache is not None else
+                   types.SimpleNamespace(budget_bytes=usage + slack(ring), current_usage=usage))
     m._kv_spill_io = types.SimpleNamespace(host_bytes=ring, host_held=held)
     if not spill:
         m._kv_spill_plan, m._kv_spill_io = None, None
@@ -956,6 +958,69 @@ def test_with_spill_off_a_ram_cache_with_slack_changes_nothing(tmp_path, monkeyp
     evict_to, steady, base, _ = _ring_rebudget(tmp_path, monkeypatch, geo, spill=False,
                                                slack=lambda r: 2 * r)
     assert evict_to == steady - base
+
+
+@pytest.mark.parametrize("geo", GEOS)
+@pytest.mark.parametrize("budget, usage, want", [
+    (lambda r: 0, lambda r: 0, lambda r: r),                       # RAM_CACHE_BUDGET_GB = 0
+    (lambda r: r // 2, lambda r: r // 2, lambda r: r - r // 2),    # below the ring, full
+    (lambda r: r // 2, lambda r: r // 8, lambda r: r - r // 8),    # below the ring, slack
+], ids=["budget-0", "budget-below-ring-full", "budget-below-ring-slack"])
+def test_a_cache_budget_below_the_ring_reserves_the_ring_less_what_it_holds(
+        tmp_path, monkeypatch, geo, budget, usage, want):
+    """shrink(ring) takes the budget below zero and can evict only what is stored,
+    so a hold adds ring - usage -- more than the slack (0 at budget 0, which
+    RAM_CACHE_BUDGET_GB = 0 reaches from the server)."""
+    evict_to, steady, base, ring = _ring_rebudget(
+        tmp_path, monkeypatch, geo,
+        cache=lambda r: types.SimpleNamespace(budget_bytes=budget(r), current_usage=usage(r)))
+    assert evict_to == steady - base - want(ring)
+
+
+def _real_ram_cache(budget, sizes):
+    """A real LayerRAMCache holding layers of `sizes` bytes (meta tensors: real
+    nbytes, no RAM), ranked by their place in the forward."""
+    from vaayu.persist.ram_cache import LayerRAMCache
+    rc = LayerRAMCache(budget)
+    for i, n in enumerate(sizes):
+        assert rc.put_sync(f"model.layers.{i}",
+                           {"w": torch.empty(n, dtype=torch.uint8, device="meta")})
+    return rc
+
+
+@pytest.mark.parametrize("geo", GEOS)
+@pytest.mark.parametrize("budget_u, layers_u, exact", [
+    (32, [1] * 30, True),          # slack below the ring
+    (40, [1] * 24, True),          # slack above it
+    (24, [1] * 24, True),          # full, budget >= ring
+    (0, [], True),                 # budget 0
+    (5, [1] * 5, True),            # budget below the ring, full
+    (5, [1] * 2, True),            # budget below the ring, slack
+    (32, [5] * 6, False),          # whole layers: shrink evicts past the minimum
+], ids=["slack", "slack-over-ring", "full", "budget-0", "below-ring-full",
+        "below-ring-slack", "whole-layers"])
+def test_the_reserve_is_what_shrink_and_the_hold_add(tmp_path, monkeypatch, geo, budget_u,
+                                                      layers_u, exact):
+    """The re-budget's ring term against what the hold really adds to RSS: the ring,
+    less what a REAL LayerRAMCache.shrink(ring) evicts, on the same numbers (unit:
+    an eighth of the ring). Exact when the layers fall on the shrink target; an
+    upper bound when shrink must evict a whole layer past it."""
+    built = []
+
+    def cache(ring):
+        u = ring // 8
+        assert u * 8 == ring, "premise: the unit divides the ring"
+        built.append(_real_ram_cache(budget_u * u, [k * u for k in layers_u]))
+        return built[-1]
+    evict_to, steady, base, ring = _ring_rebudget(tmp_path, monkeypatch, geo, cache=cache)
+    term = steady - base - evict_to
+    (rc,) = built
+    _, freed = rc.shrink(ring, lambda name: int(name.rsplit(".", 1)[1]))
+    added = max(0, ring - freed)
+    if exact:
+        assert term == added, (term, added)
+    else:
+        assert term >= added and term > 0, (term, added)
 
 
 @pytest.mark.parametrize("is_moe", [False, True])
