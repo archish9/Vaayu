@@ -7218,6 +7218,17 @@ class VaayuBaseModel(GenerationMixin):
             # WARNING uses (prefix_pool_entry_bytes).
             _cut = min(_cut, int(_spill_plan.pooled_entry_bound(
                 len(self._kv_spill_pinned), max(0, int(incoming_tokens)))))
+            # Its host ring is page-locked only while held (Task 11a). Not held, the
+            # basis counts its bytes as free, and a hold during this request adds
+            # what the RAM layer cache cannot give back by evicting: its unused
+            # budget, at most the ring (0 when the cache is full). Pinned RAM is
+            # unreclaimable, so reserve it here, or a hold walks the cgroup into a
+            # SIGKILL (spec §4). Held, the basis already counts it: add nothing.
+            _io = getattr(self, "_kv_spill_io", None)
+            if _io is not None and not _io.host_held:
+                _rc = self.ram_cache
+                _cut += min(_io.host_bytes,
+                            max(0, int(_rc.budget_bytes) - int(_rc.current_usage)))
         _binding = cgroup_cap_bytes() is not None and basis < _host_avail
         _target = max(0, steady - _cut) if _binding else steady
         _old = int(pool.budget_bytes)

@@ -746,7 +746,7 @@ def _spy_callbacks(io, calls, hold_note=None, release_note=None):
 
 
 _HELD_LINE = re.compile(r"\[Vaayu-Spill\] host ring held: (\d+\.\d\d) GB pinned in "
-                        r"(\d+\.\d) ms(.*)")
+                        r"(\d+\.\d) ms \(RAM layer cache lend (\d+\.\d) ms\)(.*)")
 _RELEASED_LINE = re.compile(r"\[Vaayu-Spill\] host ring released in (\d+\.\d) ms(.*)")
 
 
@@ -763,12 +763,18 @@ def test_hold_host_lends_the_ram_before_it_pins_and_is_idempotent(make_io, monke
     calls = []
     _spy_callbacks(io, calls, hold_note="RAM layer cache gave back 1 layer(s) (0.48 GB), "
                                         "budget 16.40 -> 15.93 GB")
-    real_pin = io._arena.pin
+    real_pin, real_lend = io._arena.pin, io.on_hold
+    LEND_S = 0.05                                         # a lend this slow shows in the line
 
     def pin():
         calls.append(("pin",))
         real_pin()
+
+    def slow_lend(nbytes):
+        time.sleep(LEND_S)
+        return real_lend(nbytes)
     monkeypatch.setattr(io._arena, "pin", pin)
+    io.on_hold = slow_lend
     io.hold_host()
     assert calls == [("on_hold", io.host_bytes), ("pin",)]
     assert io.host_held
@@ -778,7 +784,9 @@ def test_hold_host_lends_the_ram_before_it_pins_and_is_idempotent(make_io, monke
     m = _HELD_LINE.fullmatch(line)
     assert m, line
     assert m.group(1) == f"{io.host_bytes / 1e9:.2f}"
-    assert m.group(3) == ("; RAM layer cache gave back 1 layer(s) (0.48 GB), "
+    # The lend (on_hold) is timed on its own, not folded into the pin's figure.
+    assert float(m.group(3)) >= LEND_S * 1e3 > float(m.group(2)), line
+    assert m.group(4) == ("; RAM layer cache gave back 1 layer(s) (0.48 GB), "
                           "budget 16.40 -> 15.93 GB")
 
 

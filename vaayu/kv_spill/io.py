@@ -580,7 +580,9 @@ class SpillIO:
         if self._host_held:
             return
         n = self.host_bytes
+        t0 = time.perf_counter()
         note = self.on_hold(n)
+        lend_ms = (time.perf_counter() - t0) * 1e3
         t0 = time.perf_counter()
         try:
             self._arena.pin()
@@ -591,8 +593,8 @@ class SpillIO:
                 f"needed it to spill KV. Free host RAM, or set KV_SPILL = False") from e
         ms = (time.perf_counter() - t0) * 1e3
         self._host_held = True
-        print(f"[Vaayu-Spill] host ring held: {n / 1e9:.2f} GB pinned in {ms:.1f} ms"
-              + (f"; {note}" if note else ""))
+        print(f"[Vaayu-Spill] host ring held: {n / 1e9:.2f} GB pinned in {ms:.1f} ms "
+              f"(RAM layer cache lend {lend_ms:.1f} ms)" + (f"; {note}" if note else ""))
 
     def release_host(self) -> None:
         """Unpin the ring and drop its pages, then give its RAM back (on_release)

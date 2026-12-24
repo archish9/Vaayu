@@ -848,7 +848,8 @@ def test_spill_io_lends_the_host_ring_out_of_the_ram_layer_cache_while_held(
         assert not io.host_held and m.ram_cache.budget_bytes == budget0
         held, released = capsys.readouterr().out.splitlines()
         assert re.fullmatch(
-            rf"\[Vaayu-Spill\] host ring held: {ring / 1e9:.2f} GB pinned in \d+\.\d ms; "
+            rf"\[Vaayu-Spill\] host ring held: {ring / 1e9:.2f} GB pinned in \d+\.\d ms "
+            rf"\(RAM layer cache lend \d+\.\d ms\); "
             rf"RAM layer cache gave back 2 layer\(s\) \({2 * layer / 1e9:.2f} GB\), budget "
             rf"{budget0 / 1e9:.2f} -> {(budget0 - ring) / 1e9:.2f} GB", held), held
         assert re.fullmatch(

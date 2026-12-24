@@ -880,6 +880,84 @@ def test_with_spill_off_the_cut_and_its_line_are_todays(env, tmp_path, monkeypat
         f"pool now {(pool_cur - second) / 1e9:.2f} GB"], line
 
 
+# Task 11a fix G1: the host ring is page-locked only while held, so while it is NOT
+# held the live basis counts its bytes as free. A hold during the request then adds
+# what the RAM layer cache cannot give back by evicting: its unused budget, at most
+# the ring. The request's cut reserves exactly that, only where the cut applies.
+
+def _ring_rebudget(tmp_path, monkeypatch, geo, *, held=False, slack=None, cap=True,
+                   spill=True):
+    """`_rebudget_prefix_pool` on an EMPTY pool (the cut's rate is the analytic one)
+    with a stub SpillIO (`host_bytes`, `host_held`) and a stub RAM layer cache
+    holding `slack` bytes of unused budget (`slack(ring)`). Returns (the evict_to
+    it asked for, the standing budget, the cut without the ring, the ring)."""
+    from tests.test_rebudget_prefix_pool import CAP, RESERVE, _spy, _tree, _use
+    plan = _plan(geo, 2048)
+    pool = PrefixCacheStore(budget_bytes=1 << 40)
+    m = _rebudget_stand_in(pool, plan)
+    ring = plan.host_ring_bytes()
+    usage = 3 * ring                                  # what the cache holds: any size
+    m.ram_cache = types.SimpleNamespace(budget_bytes=usage + slack(ring), current_usage=usage)
+    m._kv_spill_io = types.SimpleNamespace(host_bytes=ring, host_held=held)
+    if not spill:
+        m._kv_spill_plan, m._kv_spill_io = None, None
+    T = plan.max_seq_len
+    today = int(T * m._pool_bytes_per_token())
+    base = today if not spill else min(today, plan.pooled_entry_bound(len(PINNED), T))
+    basis = RESERVE + 64 * (base + ring)              # steady > 0, room for every cut
+    assert basis < CAP
+    _use(monkeypatch, _tree(tmp_path / "cg", "t", basis=None if not cap else basis,
+                            cap=None if not cap else CAP),
+         host=basis if not cap else basis + 1)
+    calls = _spy(pool)
+    steady = m._rebudget_prefix_pool(incoming_tokens=T)
+    assert calls and steady is not None and steady > base + ring
+    return calls[-1][1]["evict_to"], steady, base, ring
+
+
+@pytest.mark.parametrize("geo", GEOS)
+@pytest.mark.parametrize("slack, want", [
+    (lambda r: r // 3, lambda r: r // 3),             # slack below the ring: the slack
+    (lambda r: 2 * r, lambda r: r),                   # slack above it: the ring
+], ids=["slack-below-ring", "slack-above-ring"])
+def test_an_unheld_ring_reserves_what_the_cache_cannot_give_back(tmp_path, monkeypatch,
+                                                                 geo, slack, want):
+    evict_to, steady, base, ring = _ring_rebudget(tmp_path, monkeypatch, geo, slack=slack)
+    assert evict_to == steady - base - want(ring), (
+        "the cut does not reserve min(ring, cache slack) for a hold this request may make")
+
+
+@pytest.mark.parametrize("geo", GEOS)
+def test_an_unheld_ring_beside_a_full_cache_reserves_nothing(tmp_path, monkeypatch, geo):
+    """The cache evicts the ring's whole size (Llama-3.3-70B at load): +0."""
+    evict_to, steady, base, _ = _ring_rebudget(tmp_path, monkeypatch, geo,
+                                               slack=lambda r: 0)
+    assert evict_to == steady - base
+
+
+@pytest.mark.parametrize("geo", GEOS)
+def test_a_held_ring_reserves_nothing_the_live_basis_counts_it(tmp_path, monkeypatch, geo):
+    evict_to, steady, base, _ = _ring_rebudget(tmp_path, monkeypatch, geo, held=True,
+                                               slack=lambda r: 2 * r)
+    assert evict_to == steady - base
+
+
+@pytest.mark.parametrize("geo", GEOS)
+def test_an_uncapped_box_applies_no_cut_ring_or_not(tmp_path, monkeypatch, geo):
+    evict_to, steady, _, _ = _ring_rebudget(tmp_path, monkeypatch, geo, cap=False,
+                                            slack=lambda r: 2 * r)
+    assert evict_to == steady
+
+
+@pytest.mark.parametrize("geo", GEOS)
+def test_with_spill_off_a_ram_cache_with_slack_changes_nothing(tmp_path, monkeypatch, geo):
+    """Spill OFF (MoE, dense OFF): no SpillIO, so the cut is today's, whatever the
+    RAM layer cache's slack."""
+    evict_to, steady, base, _ = _ring_rebudget(tmp_path, monkeypatch, geo, spill=False,
+                                               slack=lambda r: 2 * r)
+    assert evict_to == steady - base
+
+
 @pytest.mark.parametrize("is_moe", [False, True])
 def test_the_pool_floor_entry_without_spill_is_todays(is_moe):
     m = types.SimpleNamespace(_kv_spill_plan=None, is_moe=is_moe, max_seq_len=65536,

@@ -71,11 +71,13 @@ With spill `ON`, the load's `[Vaayu-Cache] RAM layer cache budget …` line ends
 while a request spills, so the RAM layer cache starts with its whole budget. Each change
 prints one line:
 
-- **`host ring held: X GB pinned in T ms; RAM layer cache gave back N layer(s) (Y GB),
-  budget A -> B GB`**: the first forward that spills or reads spilled KV locked the ring.
-  Before that, the RAM layer cache lowered its budget by `X` and dropped the cached
-  layers the forward uses last until it fit (`N` layers, `Y` GB; `N` is 0 when the cache
-  had room). `T` is the page-locking alone. Requests that keep spilling keep the ring.
+- **`host ring held: X GB pinned in T ms (RAM layer cache lend L ms); RAM layer cache gave
+  back N layer(s) (Y GB), budget A -> B GB`**: the first forward that spills or reads
+  spilled KV locked the ring. Before that, the RAM layer cache lowered its budget by `X`
+  and dropped the cached layers the forward uses last until it fit (`N` layers, `Y` GB;
+  `N` is 0 when the cache had room). `T` is the page-locking alone; `L` is the cache's
+  part before it (waiting for queued layer copies, dropping layers, returning their
+  memory to the OS). The request pays both. Requests that keep spilling keep the ring.
 - **`host ring released in T ms; RAM layer cache budget back to B GB`**: the first
   forward with nothing spilled unlocked the ring and dropped its pages (`T`), after every
   queued spill write had finished; the RAM layer cache reads the dropped layers back from

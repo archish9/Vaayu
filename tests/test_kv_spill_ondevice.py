@@ -481,11 +481,15 @@ def test_the_host_ring_is_held_only_while_a_request_spills(loads, capsys):
               f"{st1[4] - pre[4]:+d} B after the request; bound {bound} B = ring beyond the "
               f"cache {max(0, ring - u0)} B + one cached layer {layer} B + {_NOISE} B")
     assert len(at_hold) == 1 and len(held) == 1 and len(released) == 1, (held, released)
-    m = re.fullmatch(r"\[Vaayu-Spill\] host ring held: (\d+\.\d\d) GB pinned in (\d+\.\d) ms; "
+    m = re.fullmatch(r"\[Vaayu-Spill\] host ring held: (\d+\.\d\d) GB pinned in (\d+\.\d) ms "
+                     r"\(RAM layer cache lend (\d+\.\d) ms\); "
                      r"RAM layer cache gave back (\d+) layer\(s\) \((\d+\.\d\d) GB\), budget "
                      r"(-?\d+\.\d\d) -> (-?\d+\.\d\d) GB", held[0])
     assert m and m.group(1) == f"{ring / 1e9:.2f}", held[0]
-    gave = int(m.group(3))
+    # The line's lend figure times on_hold, which here is the test's own timer around
+    # the real lend: it can only be larger (to the line's 0.1 ms rounding).
+    assert len(lend_ms) == 1 and float(m.group(3)) + 0.05 >= lend_ms[0], (held[0], lend_ms)
+    gave = int(m.group(4))
     assert gave == min(len(cached), -(-ring // layer)), (gave, ring, layer)
     assert re.fullmatch(rf"\[Vaayu-Spill\] host ring released in \d+\.\d ms; RAM layer cache "
                         rf"budget back to {u0 / 1e9:.2f} GB", released[0]), released[0]
