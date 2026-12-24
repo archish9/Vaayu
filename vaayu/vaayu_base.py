@@ -3372,15 +3372,15 @@ class VaayuBaseModel(GenerationMixin):
                     available_bytes=_eff_avail, override_bytes=ram_cache_budget)
                 _budget_note = describe_cache_budget(
                     available_bytes=_eff_avail, override_bytes=ram_cache_budget)
-                # KV spill ON: its host ring is allocated after this block (below),
-                # so the live figure above does not see it yet -- take it out here.
+                # KV spill ON: its host ring (mapped below) is page-locked only while a
+                # request spills, and comes out of this budget only then; the note says so.
                 _cache_budget, _budget_note = self._kv_spill_ram_budget(_cache_budget, _budget_note)
             self.ram_cache = LayerRAMCache(_cache_budget)
             print(f"[Vaayu-Cache] {_budget_note}")
             self._prepopulate_ram_cache()
             self.loader_strategy._cache = self.ram_cache
-            # After the RAM layer cache, which measured LIVE available RAM: a ring
-            # registered before it would have been counted twice.
+            # After the RAM layer cache: SpillIO lends its host ring's RAM out of it
+            # while a request spills (_kv_spill_start_io wires the two).
             if self._kv_spill_plan is not None:
                 self._kv_spill_start_io(_spill_probe, _spill_need, today=_spill_today,
                                         requested_max_seq_len=max_seq_len)
@@ -5233,19 +5233,23 @@ class VaayuBaseModel(GenerationMixin):
         self.max_seq_len = final.max_seq_len
 
     def _kv_spill_ram_budget(self, budget: int, note: str) -> "tuple[int, str]":
-        """The RAM layer cache's budget and log note, less the spill host ring when
-        spill is ON (the ring is allocated after the cache measures live RAM)."""
+        """The RAM layer cache's budget and log note. The budget is whole: with spill
+        ON the host ring is page-locked only while a request spills, and its bytes
+        come out of this budget only then (SpillIO.hold_host -> LayerRAMCache.shrink,
+        wired in _kv_spill_start_io). Cutting it at load cost Llama-3.3-70B a cached
+        layer and +1.36 % decode at ~1k context with nothing spilled (Task 11)."""
         plan = self._kv_spill_plan
         if plan is None:
             return budget, note
         ring = plan.host_ring_bytes()
-        out = max(0, int(budget) - ring)
-        return out, f"{note}; KV spill host ring {ring / 1e9:.2f} GB taken out -> {out / 1e9:.1f} GB"
+        return budget, (f"{note}; KV spill host ring {ring / 1e9:.2f} GB comes out of it only "
+                        f"while a request spills")
 
     def _kv_spill_start_io(self, probe, need_bytes: int, *, today,
                            requested_max_seq_len) -> None:
-        """Build SpillIO (ring, write area, landing buffers, threads) and print the
-        one ON line. If that fails (R26): a DEFAULT window pinned exactly today's
+        """Build SpillIO (ring, write area, landing buffers, threads), wire its host
+        ring to the RAM layer cache, and print the one ON line. If building fails
+        (R26: the mmap, the landing buffers, a thread): a DEFAULT window pinned exactly today's
         layers, so it falls back to OFF -- `today` (the plan pinning ran against), the
         uncapped shape and today's window come back, with a WARNING. A REQUESTED
         window is ON only because the KV-spill pinning pass pinned more than today's
@@ -5276,11 +5280,26 @@ class VaayuBaseModel(GenerationMixin):
             self._kv_spill_tail_keep = None
             print(f"[Vaayu-Spill] WARNING: {failed}; this default-window load pinned exactly "
                   f"today's layers, so it falls back to spill OFF with today's plan "
-                  f"(max_seq_len={today.max_seq_len}); the RAM layer cache stays "
-                  f"{plan.host_ring_bytes() / 1e9:.2f} GB under its budget (the cut it made "
-                  f"for the host ring is not given back)")
+                  f"(max_seq_len={today.max_seq_len})")
             self._kv_spill_off(f"spill I/O setup failed ({type(e).__name__}: {e})")
             return
+        # Task 11a: the host ring is page-locked only while a request spills, and its
+        # RAM comes out of the RAM layer cache then -- before the pin, evicting the
+        # layer used last in the forward first -- and goes back after. A pin failure
+        # fails that request (SpillIOError naming KV_SPILL), not this load.
+        ram = self.ram_cache
+        rank = {name: i for i, name in enumerate(self.layer_names)}
+
+        def lend(nbytes):
+            before = ram.budget_bytes
+            names, freed = ram.shrink(nbytes, lambda name: rank.get(name, -1))
+            return (f"RAM layer cache gave back {len(names)} layer(s) ({freed / 1e9:.2f} GB), "
+                    f"budget {before / 1e9:.2f} -> {ram.budget_bytes / 1e9:.2f} GB")
+
+        def give_back(nbytes):
+            ram.grow(nbytes)
+            return f"RAM layer cache budget back to {ram.budget_bytes / 1e9:.2f} GB"
+        self._kv_spill_io.on_hold, self._kv_spill_io.on_release = lend, give_back
         n, n_pinned = plan.n_kv_layers, len(self._kv_spill_pinned)
         shape = self._vram_shape
         gib = 1024.0 ** 3

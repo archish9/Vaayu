@@ -1,3 +1,4 @@
+import ctypes
 import threading
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -72,6 +73,19 @@ def _clone_tensors(tensors: dict) -> dict:
     return {k: v.clone().detach() for k, v in tensors.items()}
 
 
+def _release_freed_pages() -> None:
+    """Hand freed heap pages back to the OS (glibc `malloc_trim(0)`). glibc keeps
+    freed blocks below its dynamic mmap threshold (at most 32 MiB) resident:
+    measured 2026-12-24 on Llama-3.2-1B, evicting its 8 cached layers
+    (973,144,064 B) lowered RssAnon by 771,846,144 B; the trim returned the other
+    201 MB (the 8 MiB / 2 MiB attention weights). A no-op where libc has no
+    malloc_trim."""
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
 class LayerRAMCache:
     def __init__(self, budget_bytes: int):
         self.budget_bytes = budget_bytes
@@ -137,6 +151,41 @@ class LayerRAMCache:
             self.cache[layer_name] = cached
             self.current_usage += raw_size
             return True
+
+    def shrink(self, nbytes: int, rank) -> tuple[list, int]:
+        """Lower the budget by `nbytes` (dense KV spill's host ring while a forward
+        spills), then evict stored layers, the highest `rank(name)` first, until
+        current_usage <= budget_bytes. The model ranks a layer by its place in the
+        forward, so the layer used last goes first. A budget smaller than `nbytes`
+        goes below zero: the cache is then emptied and stores nothing until grow().
+        Returns (evicted names, evicted bytes), out of RSS by then (the caller
+        pins the ring next, and must not hold both).
+
+        A clone still running counts in current_usage but cannot be evicted, so
+        every clone submitted so far lands first -- outside the lock, which the
+        clone takes to store. The budget is lowered BEFORE that, so a put() racing
+        this call is checked against the lower budget."""
+        with self.lock:
+            self.budget_bytes -= int(nbytes)
+        self._clone_pool.submit(lambda: None).result()     # ONE worker: runs after them
+        names, freed = [], 0
+        with self.lock:
+            for name in sorted(self.cache, key=rank, reverse=True):
+                if self.current_usage <= self.budget_bytes:
+                    break
+                size = sum(t.nbytes for t in self.cache.pop(name).values())
+                self.current_usage -= size
+                names.append(name)
+                freed += size
+        if names:
+            _release_freed_pages()
+        return names, freed
+
+    def grow(self, nbytes: int) -> None:
+        """Raise the budget by `nbytes` (what shrink took). The cache refills on
+        later misses: the loader put()s every layer it reads from disk."""
+        with self.lock:
+            self.budget_bytes += int(nbytes)
 
     def stats(self) -> str:
         with self.lock:

@@ -32,6 +32,9 @@ yet to record.
   the job. The writer thread synchronizes that event, pwritev, frees the bytes.
 * A stored failure is re-raised as a fresh SpillIOError from it, never as the
   stored instance, so no caller's frames attach to a long-lived object.
+* The host ring (read slots + write area) is page-locked only while held
+  (Task 11a): begin_reads and submit_write hold it on use; release_host waits
+  out every write and slot copy before it unpins and drops the pages.
 """
 from __future__ import annotations
 
@@ -80,38 +83,71 @@ def aligned_host_buffer(nbytes: int, *, pin: bool) -> torch.Tensor:
     return raw[off:off + nbytes]
 
 
-class _HostArena:
-    """Anonymous page-aligned memory cut into IO_ALIGN-aligned buffers, and
-    page-locked with cudaHostRegister when `pin`. It costs exactly its size:
-    torch's caching host allocator would charge each pinned buffer the next
-    power of two (measured 2026-12-23, torch 2.11: a 134,287,359 B pin_memory
-    request took ~254 MiB of RssShmem), while the planner charges
-    host_ring_bytes() exactly."""
+def _clear_cuda_last_error() -> None:
+    """Clear the CUDA runtime's last error after a failed cudaHostRegister.
+    torch.cuda.cudart() returns the error but leaves it set, and torch's next
+    kernel-launch check raises it from an unrelated op (measured 2026-12-24: a
+    multiply raised 'part or all of the requested memory range is already
+    mapped'). cudaGetLastError of the runtime torch already loaded (RTLD_NOLOAD:
+    never a second copy) reads and clears it; none is loaded under that name ->
+    nothing to clear here."""
+    import ctypes
+    try:
+        lib = ctypes.CDLL(f"libcudart.so.{torch.version.cuda.split('.')[0]}",
+                          mode=os.RTLD_NOLOAD)
+    except OSError:
+        return
+    lib.cudaGetLastError()
 
-    def __init__(self, sizes: list[int], *, pin: bool):
+
+class _HostArena:
+    """Anonymous page-aligned memory cut into IO_ALIGN-aligned buffers. It is
+    mapped here and never touched, so it costs no RAM until used; `pin()`
+    page-locks it with cudaHostRegister when `cuda`, `unpin()` unlocks it and
+    drops its pages (MADV_DONTNEED), so it leaves RSS again while the mapping and
+    every view of it stay valid (reading zeros). It costs exactly its size: torch's
+    caching host allocator would charge each pinned buffer the next power of two
+    (measured 2026-12-23, torch 2.11: a 134,287,359 B pin_memory request took
+    ~254 MiB of RssShmem), while the planner charges host_ring_bytes() exactly."""
+
+    def __init__(self, sizes: list[int], *, cuda: bool):
         offsets, total = [], 0
         for n in sizes:
             total = _round_up(total, IO_ALIGN)
             offsets.append(total)
             total += n
         self.nbytes = total
+        self._cuda = cuda
         self._map = mmap.mmap(-1, total, flags=mmap.MAP_PRIVATE)   # anonymous, page-aligned
         self.tensor = torch.frombuffer(self._map, dtype=torch.uint8)
         assert self.tensor.data_ptr() % IO_ALIGN == 0
         self.buffers = [self.tensor[o:o + n] for o, n in zip(offsets, sizes)]
         self._registered = False
-        if pin:
-            cudart = torch.cuda.cudart()
-            err = cudart.cudaHostRegister(self.tensor.data_ptr(), total, 0)
-            if err != cudart.cudaError.success:
-                raise RuntimeError(f"KV spill: cudaHostRegister of {total} bytes failed ({err})")
-            self._registered = True
 
-    def release(self) -> None:
-        """Unpin. The mapping itself goes when the last view of it does."""
+    def pin(self) -> None:
+        """Page-lock (idempotent; no-op without CUDA). A failure drops whatever
+        pages the attempt faulted in, then raises."""
+        if self._registered or not self._cuda:
+            return
+        cudart = torch.cuda.cudart()
+        err = cudart.cudaHostRegister(self.tensor.data_ptr(), self.nbytes, 0)
+        if err != cudart.cudaError.success:
+            _clear_cuda_last_error()
+            self._map.madvise(mmap.MADV_DONTNEED)
+            raise RuntimeError(f"KV spill: cudaHostRegister of {self.nbytes} bytes failed "
+                               f"({cudart.cudaGetErrorString(err)}, code {int(err)})")
+        self._registered = True
+
+    def unpin(self) -> None:
+        """Unlock, then drop every page (idempotent)."""
         if self._registered:
             torch.cuda.cudart().cudaHostUnregister(self.tensor.data_ptr())
             self._registered = False
+        self._map.madvise(mmap.MADV_DONTNEED)
+
+    def release(self) -> None:
+        """Unpin. The mapping itself goes when the last view of it does."""
+        self.unpin()
         self.buffers = []
 
 
@@ -383,12 +419,24 @@ class SpillFile:
         self._close_fd()
 
 
+def _lend_nothing(nbytes: int) -> None:
+    return None
+
+
 class SpillIO:
-    """The per-model spill engine: a pinned host ring of READ_WINDOW layer
-    regions, a write area of WRITE_SLOTS x (chunk + granularity) positions
-    (allocated by bytes, per write), N_LANDING landing buffers on `device`,
-    READER_THREADS readers and one writer. All of it is allocated here, at load,
-    from the plan's figures. Call close() at unload: the threads hold it alive."""
+    """The per-model spill engine: a host ring of READ_WINDOW layer regions, a
+    write area of WRITE_SLOTS x (chunk + granularity) positions (allocated by
+    bytes, per write), N_LANDING landing buffers on `device`, READER_THREADS
+    readers and one writer. All of it is allocated here, at load, from the plan's
+    figures. Call close() at unload: the threads hold it alive.
+
+    The ring (read slots + write area) is mapped at load but page-locked only
+    while HELD (Task 11a): `hold_host()` before a forward spills or reads,
+    `release_host()` at the first forward that does neither. Its RAM comes out
+    of the RAM layer cache while held: `on_hold(nbytes)` runs BEFORE the pin and
+    `on_release(nbytes)` after the unpin (the model sets both; each may return a
+    note for the log line). Hold, release and every ring access run on the
+    caller's thread."""
 
     def __init__(self, *, device, plan: SpillPlan, directory: str, disk_budget_bytes: int):
         self.device = torch.device(device)
@@ -396,12 +444,14 @@ class SpillIO:
         self.directory = directory
         self.disk_budget_bytes = int(disk_budget_bytes)
         self.counters = SpillCounters()
+        self.on_hold = self.on_release = _lend_nothing
+        self._host_held = False
         self._cuda = self.device.type == "cuda"
         kvL, g = plan.kv_layer_bytes_per_token, plan.granularity
         region = plan.region_positions * kvL
         self.write_slot_positions = (plan.chunk + g) // g * g    # the largest single write
         self._warea_bytes = WRITE_SLOTS * (plan.chunk + g) * kvL
-        self._arena = _HostArena([region] * READ_WINDOW + [self._warea_bytes], pin=self._cuda)
+        self._arena = _HostArena([region] * READ_WINDOW + [self._warea_bytes], cuda=self._cuda)
         try:
             self._build(region)
         except BaseException as e:
@@ -413,7 +463,7 @@ class SpillIO:
             raise
 
     def _build(self, region: int) -> None:
-        """__init__ past the host arena: every step that can fail once it is pinned."""
+        """__init__ past the host arena: every step that can fail once it is mapped."""
         self._warea = self._arena.buffers[READ_WINDOW]
         self.host_bytes = self._arena.nbytes
         self._landing = [torch.empty(region, dtype=torch.uint8, device=self.device)
@@ -457,7 +507,7 @@ class SpillIO:
 
     def _release_partial(self) -> None:
         """__init__ failed after the host arena was built (R28a): stop any thread it
-        started, drop the landing buffers, unregister and unmap the arena. Since R26
+        started, drop the landing buffers, unmap the arena. Since R26
         a default-window load falls back to spill OFF and keeps running, so none of
         it may outlive the failure (a started thread would hold the object alive)."""
         started = [t for t in getattr(self, "_threads", ()) if t.ident is not None]
@@ -516,6 +566,56 @@ class SpillIO:
     def disk_used_bytes(self) -> int:
         return sum(f.allocated_bytes for f in list(self._files))
 
+    # --- the host ring: held only while a forward spills or reads (Task 11a) ----
+    @property
+    def host_held(self) -> bool:
+        return self._host_held
+
+    def hold_host(self) -> None:
+        """Page-lock the ring (idempotent). The RAM layer cache gives back its
+        bytes first (on_hold), never beside it. A pin that fails gives them back
+        (on_release) and raises SpillIOError, as the request's error. The ring's
+        contents carry nothing across a hold: read slots are refilled every
+        forward, write-area bytes live only until written."""
+        if self._host_held:
+            return
+        n = self.host_bytes
+        note = self.on_hold(n)
+        t0 = time.perf_counter()
+        try:
+            self._arena.pin()
+        except Exception as e:
+            self.on_release(n)
+            raise SpillIOError(
+                f"KV spill: page-locking the {n}-byte host ring failed ({e}); this request "
+                f"needed it to spill KV. Free host RAM, or set KV_SPILL = False") from e
+        ms = (time.perf_counter() - t0) * 1e3
+        self._host_held = True
+        print(f"[Vaayu-Spill] host ring held: {n / 1e9:.2f} GB pinned in {ms:.1f} ms"
+              + (f"; {note}" if note else ""))
+
+    def release_host(self) -> None:
+        """Unpin the ring and drop its pages, then give its RAM back (on_release)
+        (idempotent). A forward still in progress is ended first; then it waits
+        until no write is queued or in flight and every copy out of a read slot
+        has run, so nothing touches the ring once it is unpinned."""
+        if not self._host_held:
+            return
+        if self._live is not None:
+            self.end_forward()
+        with self._cv:
+            while self._wjobs or self._wlive:
+                self._cv.wait()
+        if self._cuda:
+            self._h2d.synchronize()
+        t0 = time.perf_counter()
+        self._arena.unpin()
+        ms = (time.perf_counter() - t0) * 1e3
+        self._host_held = False
+        note = self.on_release(self.host_bytes)
+        print(f"[Vaayu-Spill] host ring released in {ms:.1f} ms"
+              + (f"; {note}" if note else ""))
+
     # --- reads ------------------------------------------------------------------
     def begin_reads(self, file: SpillFile, reads: list[tuple[int, int]]) -> None:
         """Start reading `(layer_idx, n_positions)` in ascending layer order.
@@ -530,6 +630,8 @@ class SpillIO:
             if n < 0 or n % lay.granularity or n > lay.cap_positions:
                 raise ValueError(f"layer {layer}: {n} positions is not a multiple of "
                                  f"{lay.granularity} inside [0, {lay.cap_positions}]")
+        if reads:
+            self.hold_host()                      # readers fill ring slots
         self._reads, self._next_acquire, self._h2d_next, self._held = reads, 0, 0, {}
         with self._cv:
             self._epoch += 1
@@ -700,6 +802,7 @@ class SpillIO:
         file._check_span(start, n)
         if n == 0:
             return
+        self.hold_host()                          # before the write is counted: it may raise
         need = n * lay.bytes_per_position
         file._submitted(layer_idx)
         waited = 0.0
@@ -811,5 +914,6 @@ class SpillIO:
         if self._cuda:
             self._h2d.synchronize()              # no copy still reads the ring
         self._arena.release()
+        self._host_held = False
         self._slot_kv, self._land_kv, self._landing = [], [], []
         self._closed = True

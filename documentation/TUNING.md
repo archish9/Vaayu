@@ -118,6 +118,13 @@ nothing there, so spill is **always off for MoE**. `KV_SPILL_DIR` (default
 one `[Vaayu-Spill]` line saying `ON` or `OFF` and why, `env.json` records the same under
 `kv_spill`, and each `requests.jsonl` row carries the request's spill reads, writes and waits.
 
+Spill keeps a buffer in RAM for its disk reads and writes (the `host ring` in the `ON`
+line). It is locked in RAM only while a request spills. For that time it borrows its size
+from the RAM layer cache, which gives up the layers it would use last; at the first request
+that does not spill the buffer is released and the cache reads those layers back. A request
+that never spills leaves the RAM layer cache whole. `[Vaayu-Spill] host ring held` and
+`released` lines in the log mark each change.
+
 ## 4. `kv_cache_mode`
 
 `KV_CACHE_MODE`, **default `"auto"`. Leave it.** `"auto"` and `"bf16"` are the same.

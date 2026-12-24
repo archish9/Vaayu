@@ -430,6 +430,100 @@ def test_resident_rings_grow_by_grow_step_clamped_to_the_ceiling(make_spill):
     assert nc.key_cache[0].shape[-2] == 1024
 
 
+# --- the lazy host ring (Task 11a) -------------------------------------------
+# begin_forward holds the SpillIO host ring before a forward that spills or reads
+# (a forward boundary: the RAM layer cache can give its bytes back there) and
+# releases it at the first forward with nothing spilled or pending.
+
+def _record_ring(sp, monkeypatch):
+    """The ring's transitions ("hold" / "release", from SpillIO's callbacks, which
+    run only on a transition) and every submit_write / begin_reads, recorded at
+    ENTRY: each holds the ring itself on use, so a hold the controller made first
+    shows BEFORE them and a hold made by the write itself shows after."""
+    io, calls = sp._io, []
+    io.on_hold = lambda n: calls.append("hold")
+    io.on_release = lambda n: calls.append("release")
+    for name, tag in (("submit_write", "write"), ("begin_reads", "reads")):
+        real = getattr(io, name)
+
+        def spy(*a, _real=real, _tag=tag, **kw):
+            calls.append(_tag)
+            return _real(*a, **kw)
+        monkeypatch.setattr(io, name, spy)
+    return calls
+
+
+def _next_request(sp, **kw):
+    """A new request's cache on the same SpillIO (the engine makes one per request)."""
+    out = SpillKVCache(io=sp._io, pinned_layers=PINNED, spill_order=ORDER,
+                       kv_vram_cap_bytes=kw.pop("kv_vram_cap_bytes", 1 << 40),
+                       grow_step=CHUNK, tail_keep=TAIL_KEEP, **kw)
+    out._cap_ceiling = sp._cap_ceiling
+    return out
+
+
+@pytest.mark.parametrize("trigger", ["force", "cap"])
+def test_a_forward_that_spills_holds_the_ring_before_its_first_write(make_spill, monkeypatch,
+                                                                    trigger):
+    """"force": layers pending from token 0 spill at their first update. "cap": the
+    controller spills layers that hold data at the second chunk. Either way the
+    hold comes from begin_forward, before the first write; the first chunk of the
+    "cap" arm fits and holds nothing."""
+    geo = "llama-70b-like"
+    if trigger == "force":
+        sp = make_spill(geo, force_spill=ORDER)
+    else:
+        sp = make_spill(geo, kv_vram_cap_bytes=(6 * 1024 + 512) * _kvl(geo))
+    calls = _record_ring(sp, monkeypatch)
+    _feed(sp, None, 600, geo, tag=1)
+    assert sp.spilled_layers
+    assert "write" in calls and calls.index("hold") < calls.index("write"), calls[:4]
+    assert calls.count("hold") == 1 and "release" not in calls
+    if trigger == "cap":
+        _feed(sp, None, 0, geo, tag=2)
+        _forward(sp, None, 1, geo, tag=3)
+        assert calls.index("hold") == 0                  # chunk 1 held nothing
+
+
+def test_a_still_spilled_cache_keeps_the_ring_and_the_next_unspilled_request_releases(
+        make_spill, monkeypatch):
+    geo = "llama-1b-like"
+    sp = make_spill(geo, force_spill=ORDER)
+    calls = _record_ring(sp, monkeypatch)
+    _feed(sp, None, 600, geo, tag=1)
+    for t in range(3):                                   # decode: still spilled, still reading
+        _forward(sp, None, 1, geo, tag=10 + t)
+    assert calls.count("hold") == 1 and "release" not in calls
+    assert sp._io.host_held
+    nxt = _next_request(sp)
+    try:
+        _forward(nxt, None, 300, geo, tag=2)             # fits: nothing spilled or pending
+        assert calls[-1] == "release" and calls.count("release") == 1
+        assert not sp._io.host_held
+        for t in range(3):
+            _forward(nxt, None, 1, geo, tag=20 + t)
+        assert calls.count("hold") == 1 and calls.count("release") == 1    # never pins
+    finally:
+        nxt.release_spill()
+
+
+def test_consecutive_spilling_requests_keep_the_ring_held(make_spill, monkeypatch):
+    """No per-request pin cost while requests keep spilling."""
+    geo = "llama-1b-like"
+    sp = make_spill(geo, force_spill=ORDER)
+    calls = _record_ring(sp, monkeypatch)
+    _feed(sp, None, 600, geo, tag=1)
+    sp.release_spill()
+    nxt = _next_request(sp, force_spill=ORDER)
+    try:
+        ref = _ref_like(nxt)
+        _feed(nxt, ref, 600, geo, tag=2)                 # still bitwise
+        assert nxt.spilled_layers == ORDER
+    finally:
+        nxt.release_spill()
+    assert calls.count("hold") == 1 and "release" not in calls
+
+
 # --- cache semantics callers rely on (spec §6.7) -----------------------------
 
 def test_crop_front_refuses_on_a_spilled_cache(make_spill):

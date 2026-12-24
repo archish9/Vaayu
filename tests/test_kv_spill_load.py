@@ -12,6 +12,7 @@ import ast
 import dataclasses
 import inspect
 import os
+import re
 import textwrap
 from types import SimpleNamespace
 
@@ -21,6 +22,7 @@ import torch
 from tests.test_vram_plan import GEOMETRIES, shape_for
 from vaayu.kv_spill import gate as G
 from vaayu.kv_spill import plan as P
+from vaayu.persist.ram_cache import LayerRAMCache
 from vaayu.vaayu_base import FP8DynamicCache, VaayuBaseModel
 from vaayu.vram_plan import VramPlan
 
@@ -636,14 +638,20 @@ def test_a_default_window_derives_past_today_and_rebuilds_the_plan(tmp_path, cap
 
 # --- the RAM layer cache budget (R21) ---------------------------------------------
 
-def test_the_ram_cache_budget_gives_up_the_host_ring(tmp_path):
-    m = _dense(tmp_path)
-    m._kv_spill_plan = _plan("llama-70b")
+@pytest.mark.parametrize("geo", GEOS)
+def test_the_ram_cache_keeps_its_whole_budget_at_load(tmp_path, geo):
+    """Task 11a: the host ring is no longer cut from the budget at load (on
+    Llama-3.3-70B that cost a cached layer, 34 -> 33, and +1.36 % decode at ~1k
+    context with nothing spilled). It comes out only while a request spills, and
+    the note says so."""
+    m = _dense(tmp_path, geo)
+    m._kv_spill_plan = _plan(geo)
     ring = m._kv_spill_plan.host_ring_bytes()
     budget, note = VaayuBaseModel._kv_spill_ram_budget(m, 10 * ring, "RAM layer cache budget")
-    assert budget == 9 * ring
-    assert note.startswith("RAM layer cache budget; ") and "KV spill host ring" in note
-    assert VaayuBaseModel._kv_spill_ram_budget(m, ring // 2, "x")[0] == 0
+    assert budget == 10 * ring
+    assert note == (f"RAM layer cache budget; KV spill host ring {ring / 1e9:.2f} GB comes "
+                    f"out of it only while a request spills")
+    assert VaayuBaseModel._kv_spill_ram_budget(m, ring // 2, "x")[0] == ring // 2
 
 
 def test_the_ram_cache_budget_is_untouched_with_spill_off(tmp_path):
@@ -652,8 +660,9 @@ def test_the_ram_cache_budget_is_untouched_with_spill_off(tmp_path):
 
 
 def test_spill_io_is_built_after_the_ram_cache_is_populated():
-    """R21: the RAM block measures LIVE available RAM; a ring registered before it
-    would be counted twice (once live, once by the subtraction)."""
+    """R21: SpillIO lends its host ring's RAM out of the RAM layer cache while it
+    is held (Task 11a), so the cache exists, populated at its whole budget, before
+    SpillIO is built and wired to it."""
     src = _init_src()
     detect = src.index("_cache_budget = auto_detect_cache_budget(")
     take = src.index("self._kv_spill_ram_budget(_cache_budget, _budget_note)")
@@ -675,6 +684,7 @@ def _on_model(tmp_path, geo="llama-1b", n_pinned=4, max_seq_len=1024):
     m._vram_plan = dataclasses.replace(m._vram_plan, max_seq_len=max_seq_len,
                                        reserve_bytes=plan.reserve_for(n_pinned))
     m.max_seq_len = max_seq_len
+    m.ram_cache = LayerRAMCache(16 * _GIB)        # built before SpillIO, as __init__ does
     return m, plan
 
 
@@ -703,6 +713,8 @@ def test_spill_io_starts_and_prints_the_one_on_line(tmp_path, capsys):
                                      "reason": G.REASON_ELIGIBLE, "pinned": 4,
                                      "max_seq_len": 1024, "dir": str(spill)}
         assert VaayuBaseModel.kv_spill_counters(m) == dataclasses.asdict(io.counters)
+        # Task 11a: the load pins nothing and takes nothing from the RAM layer cache.
+        assert not io.host_held and m.ram_cache.budget_bytes == 16 * _GIB
     finally:
         m._kv_spill_io.close()
 
@@ -729,12 +741,22 @@ def test_a_decode_flush_that_overflows_the_write_area_is_warned(tmp_path, capsys
         m._kv_spill_io.close()
 
 
-def _failing_spill_io(monkeypatch):
-    import vaayu.kv_spill.io as io_mod
+_LANDING_OOM = "CUDA out of memory (injected: landing buffer)"
 
-    def boom(**kw):
-        raise RuntimeError("cudaHostRegister failed")
-    monkeypatch.setattr(io_mod, "SpillIO", boom)
+
+def _failing_landing_buffer(monkeypatch):
+    """A real SpillIO whose landing-buffer allocation fails. Since Task 11a the host
+    ring is mapped at load but page-locked only while a request spills, so a
+    cudaHostRegister failure cannot stop a load any more (it fails that request:
+    test_a_pin_failure_surfaces_at_hold_time_...); the mmap, the landing buffers
+    and the threads still can."""
+    real_empty = torch.empty
+
+    def empty(*a, **kw):
+        if "device" in kw:
+            raise RuntimeError(_LANDING_OOM)
+        return real_empty(*a, **kw)
+    monkeypatch.setattr(torch, "empty", empty)
 
 
 def test_a_spill_io_failure_on_a_default_window_falls_back_to_todays_load(
@@ -743,7 +765,7 @@ def test_a_spill_io_failure_on_a_default_window_falls_back_to_todays_load(
     failure can fall back to OFF instead of stopping the load."""
     m, plan = _on_model(tmp_path)
     today = dataclasses.replace(m._vram_plan, max_seq_len=512)   # a distinct object
-    _failing_spill_io(monkeypatch)
+    _failing_landing_buffer(monkeypatch)
     VaayuBaseModel._kv_spill_start_io(m, G.DirProbe(True, "", str(tmp_path), 10 ** 12,
                                                     10 ** 12), 1,
                                       today=today, requested_max_seq_len=None)
@@ -752,13 +774,14 @@ def test_a_spill_io_failure_on_a_default_window_falls_back_to_todays_load(
     assert (m._kv_spill_pinned, m._kv_spill_order, m._kv_spill_tail_keep) == (
         frozenset(), (), None)
     reason = m.kv_spill_status["reason"]
-    assert not m.kv_spill_status["on"] and "cudaHostRegister failed" in reason
+    assert not m.kv_spill_status["on"] and _LANDING_OOM in reason
     out = capsys.readouterr().out.splitlines()
     assert len(out) == 2 and out[0].startswith("[Vaayu-Spill] WARNING:")
-    assert "cudaHostRegister failed" in out[0] and "max_seq_len=512" in out[0]
-    # R28b: the RAM layer cache already gave the host ring its share; not re-filled.
-    assert (f"the RAM layer cache stays {plan.host_ring_bytes() / 1e9:.2f} GB under its "
-            f"budget (the cut it made for the host ring is not given back)") in out[0]
+    assert _LANDING_OOM in out[0] and "max_seq_len=512" in out[0]
+    # R28b, since Task 11a: nothing was cut from the RAM layer cache, so the line
+    # claims no cut, and the cache keeps its whole budget.
+    assert "under its budget" not in out[0] and "not given back" not in out[0]
+    assert m.ram_cache.budget_bytes == 16 * _GIB
     assert out[1] == f"[Vaayu-Spill] OFF: {reason}"
     assert VaayuBaseModel.kv_spill_counters(m) is None
 
@@ -768,13 +791,99 @@ def test_a_spill_io_failure_on_a_requested_window_fails_the_load_naming_the_knob
     """R21/R26: a requested window turned ON only because pass 2 pinned MORE layers
     than today's plan has room for, so falling back to OFF would over-pin."""
     m, _ = _on_model(tmp_path)
-    _failing_spill_io(monkeypatch)
+    _failing_landing_buffer(monkeypatch)
     with pytest.raises(RuntimeError, match="KV_SPILL = False") as exc:
         VaayuBaseModel._kv_spill_start_io(m, G.DirProbe(True, "", str(tmp_path), 10 ** 12,
                                                         10 ** 12), 1,
                                           today=m._vram_plan, requested_max_seq_len=1024)
     assert "KV-spill pinning pass" in str(exc.value)
-    assert "cudaHostRegister failed" in str(exc.value)
+    assert _LANDING_OOM in str(exc.value)
+
+
+def _cached_ram(m, layer_bytes):
+    """Fill the RAM layer cache as pre-population does: every transformer layer that
+    is not pinned, in forward order, `layer_bytes` each (meta tensors: no RAM), the
+    budget exactly what it holds (full)."""
+    n = sum(1 for name in m.layer_names if name.startswith(PREFIX + "."))
+    names = [f"{PREFIX}.{i}" for i in range(n) if i not in m._kv_spill_pinned]
+    m.ram_cache = LayerRAMCache(len(names) * layer_bytes)
+    for name in names:
+        assert m.ram_cache.put_sync(
+            name, {"w": torch.empty(layer_bytes, dtype=torch.uint8, device="meta")})
+    return names
+
+
+def _start(m, tmp_path):
+    spill = tmp_path / "spill"
+    spill.mkdir()
+    VaayuBaseModel._kv_spill_start_io(m, G.DirProbe(True, "", str(spill), 100 * _GIB,
+                                                    400 * _GIB), _GIB,
+                                      today=m._vram_plan, requested_max_seq_len=None)
+    assert m.kv_spill_status["on"]
+    return m._kv_spill_io
+
+
+@pytest.mark.parametrize("geo", GEOS)
+def test_spill_io_lends_the_host_ring_out_of_the_ram_layer_cache_while_held(
+        tmp_path, capsys, geo):
+    """Task 11a wiring: on_hold shrinks the RAM layer cache by the ring's bytes,
+    evicting the layer used LAST in the forward first (rank = place in
+    layer_names), before the pin; on_release grows it back. One line each way."""
+    m, plan = _on_model(tmp_path, geo)
+    ring = plan.host_ring_bytes()
+    layer = ring * 2 // 3                              # the ring needs two layers
+    names = _cached_ram(m, layer)
+    budget0, usage0 = m.ram_cache.budget_bytes, m.ram_cache.current_usage
+    io = _start(m, tmp_path)
+    try:
+        capsys.readouterr()
+        assert not io.host_held and m.ram_cache.budget_bytes == budget0
+        assert m.ram_cache.current_usage == usage0      # the load lent nothing
+        io.hold_host()
+        assert io.host_held
+        assert m.ram_cache.budget_bytes == budget0 - ring
+        assert sorted(set(names) - set(m.ram_cache.cache)) == sorted(names[-2:])
+        assert m.ram_cache.current_usage == usage0 - 2 * layer <= m.ram_cache.budget_bytes
+        io.release_host()
+        assert not io.host_held and m.ram_cache.budget_bytes == budget0
+        held, released = capsys.readouterr().out.splitlines()
+        assert re.fullmatch(
+            rf"\[Vaayu-Spill\] host ring held: {ring / 1e9:.2f} GB pinned in \d+\.\d ms; "
+            rf"RAM layer cache gave back 2 layer\(s\) \({2 * layer / 1e9:.2f} GB\), budget "
+            rf"{budget0 / 1e9:.2f} -> {(budget0 - ring) / 1e9:.2f} GB", held), held
+        assert re.fullmatch(
+            rf"\[Vaayu-Spill\] host ring released in \d+\.\d ms; RAM layer cache budget "
+            rf"back to {budget0 / 1e9:.2f} GB", released), released
+    finally:
+        io.close()
+
+
+def test_a_pin_failure_surfaces_at_hold_time_naming_the_knob_and_the_ram_comes_back(
+        tmp_path, monkeypatch):
+    """Moved from load (R26's old injection): a cudaHostRegister failure now fails
+    the REQUEST that needed the ring, naming KV_SPILL, and the RAM layer cache gets
+    its budget back; the load stays ON."""
+    from vaayu.kv_spill.io import SpillIOError
+    m, plan = _on_model(tmp_path)
+    _cached_ram(m, plan.host_ring_bytes() // 2)
+    budget0 = m.ram_cache.budget_bytes
+    io = _start(m, tmp_path)
+    try:
+        at_pin = []
+
+        def boom():
+            at_pin.append(m.ram_cache.budget_bytes)
+            raise RuntimeError(f"KV spill: cudaHostRegister of {io.host_bytes} bytes "
+                               f"failed (cudaError.memoryAllocation)")
+        monkeypatch.setattr(io._arena, "pin", boom)
+        with pytest.raises(SpillIOError, match="KV_SPILL") as exc:
+            io.hold_host()
+        assert "cudaHostRegister" in str(exc.value) and str(io.host_bytes) in str(exc.value)
+        assert at_pin == [budget0 - io.host_bytes]       # the cache gave back first
+        assert not io.host_held and m.ram_cache.budget_bytes == budget0
+        assert m.kv_spill_status["on"] and m._kv_spill_io is io
+    finally:
+        io.close()
 
 
 def test_an_off_decision_prints_one_line_and_fills_the_status(tmp_path, capsys):

@@ -252,11 +252,18 @@ class SpillKVCache(FP8DynamicCache):
     def begin_forward(self, n_new: int) -> None:
         """Called once per forward, with its number of new positions. Spills
         non-pinned layers, last first, until the resident rings fit the cap;
-        then starts reading every spilled layer's file part."""
+        then starts reading every spilled layer's file part.
+
+        The SpillIO host ring is page-locked only while needed (Task 11a): held
+        here, before the first write, by a forward that will spill or read; given
+        back by the first forward with nothing spilled or pending. A forward
+        boundary: the RAM layer cache gives the ring's bytes back here."""
         if self._reading or self._acquired is not None:
             self.end_forward()                    # a forward that was never ended
         n_new = int(n_new)
         over = self._projected_kv_bytes(n_new) - self._cap
+        if over > 0 or self._spilled or self._pending:
+            self._io.hold_host()
         while over > 0:
             i = next((L for L in self._spill_order
                       if L not in self._spilled and L not in self._pending), None)
@@ -278,6 +285,8 @@ class SpillKVCache(FP8DynamicCache):
             reads = [(i, self._submitted[i]) for i in sorted(self._spilled)]
             self._io.begin_reads(self._need_file(), reads)
             self._reading = frozenset(self._spilled)
+        elif not self._pending:
+            self._io.release_host()
         self._io.counters.spilled_layers = len(self._spilled)
 
     def end_forward(self) -> None:

@@ -10,8 +10,10 @@ import gc
 import inspect
 import os
 import queue
+import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import threading
@@ -708,6 +710,205 @@ def test_disk_used_bytes_sums_the_live_files(make_io):
     assert io.disk_budget_bytes == 1 << 30
 
 
+# --- the lazy host ring (Task 11a) -----------------------------------------------
+# The ring is mapped at load and page-locked only while a forward spills or reads:
+# its RAM comes out of the RAM layer cache (on_hold) BEFORE it is pinned, and goes
+# back (on_release) after it is unpinned and its pages dropped.
+
+_PAGE = os.sysconf("SC_PAGE_SIZE")
+
+
+def resident_bytes(addr, nbytes):
+    """Bytes of [addr, addr + nbytes) resident in RAM, page by page, from
+    /proc/self/pagemap's present bit (readable unprivileged). Exact for the range
+    itself, where smaps would report a VMA the kernel may have merged with a
+    neighbouring anonymous mapping."""
+    first, last = addr // _PAGE, (addr + nbytes - 1) // _PAGE
+    with open("/proc/self/pagemap", "rb") as fh:
+        fh.seek(first * 8)
+        raw = fh.read((last - first + 1) * 8)
+    return sum(1 for (e,) in struct.iter_unpack("<Q", raw) if e >> 63 & 1) * _PAGE
+
+
+def _arena_resident(io):
+    return resident_bytes(io._arena.tensor.data_ptr(), io.host_bytes)
+
+
+def _spy_callbacks(io, calls, hold_note=None, release_note=None):
+    def on_hold(n):
+        calls.append(("on_hold", n))
+        return hold_note
+
+    def on_release(n):
+        calls.append(("on_release", n))
+        return release_note
+    io.on_hold, io.on_release = on_hold, on_release
+
+
+_HELD_LINE = re.compile(r"\[Vaayu-Spill\] host ring held: (\d+\.\d\d) GB pinned in "
+                        r"(\d+\.\d) ms(.*)")
+_RELEASED_LINE = re.compile(r"\[Vaayu-Spill\] host ring released in (\d+\.\d) ms(.*)")
+
+
+def test_the_host_ring_is_mapped_at_load_and_costs_no_ram_until_held(make_io):
+    io, plan = make_io("llama-70b-like")
+    assert io.host_bytes == plan.host_ring_bytes()
+    assert not io.host_held
+    assert _arena_resident(io) == 0                    # mapped, never touched
+
+
+def test_hold_host_lends_the_ram_before_it_pins_and_is_idempotent(make_io, monkeypatch,
+                                                                 capsys):
+    io, _ = make_io()
+    calls = []
+    _spy_callbacks(io, calls, hold_note="RAM layer cache gave back 1 layer(s) (0.48 GB), "
+                                        "budget 16.40 -> 15.93 GB")
+    real_pin = io._arena.pin
+
+    def pin():
+        calls.append(("pin",))
+        real_pin()
+    monkeypatch.setattr(io._arena, "pin", pin)
+    io.hold_host()
+    assert calls == [("on_hold", io.host_bytes), ("pin",)]
+    assert io.host_held
+    io.hold_host()
+    assert calls == [("on_hold", io.host_bytes), ("pin",)]       # held once
+    (line,) = capsys.readouterr().out.splitlines()
+    m = _HELD_LINE.fullmatch(line)
+    assert m, line
+    assert m.group(1) == f"{io.host_bytes / 1e9:.2f}"
+    assert m.group(3) == ("; RAM layer cache gave back 1 layer(s) (0.48 GB), "
+                          "budget 16.40 -> 15.93 GB")
+
+
+def test_submit_write_and_begin_reads_hold_the_ring_on_use(make_io, capsys):
+    """Hold on use: no path can touch a ring that is not page-locked. A forward
+    with nothing to read holds nothing; a release drops the ring's bytes, and the
+    next forward reads its layer back from the file, not from the ring."""
+    geo = "llama-1b-like"
+    io, plan = make_io(geo)
+    calls = []
+    _spy_callbacks(io, calls)
+    f = io.new_file()
+    G = plan.granularity
+    ref = _ref_kv(geo, plan.region_positions, 3)
+    io.begin_reads(f, [])
+    io.end_forward()
+    assert not io.host_held and calls == []
+    _write_span(io, f, 3, ref, 0, 4 * G)
+    assert io.host_held and calls == [("on_hold", io.host_bytes)]
+    io.release_host()
+    assert not io.host_held and calls[-1] == ("on_release", io.host_bytes)
+    assert _arena_resident(io) == 0
+    _forward(io, f, [(3, 4 * G)], {3: ref})
+    assert io.host_held and calls[-1] == ("on_hold", io.host_bytes)
+    io.release_host()
+    io.release_host()                                     # idempotent
+    assert [c[0] for c in calls] == ["on_hold", "on_release", "on_hold", "on_release"]
+    out = capsys.readouterr().out.splitlines()
+    assert [bool(_HELD_LINE.fullmatch(ln)) for ln in out] == [True, False, True, False]
+    assert all(_RELEASED_LINE.fullmatch(ln) for ln in out[1::2])
+    assert _RELEASED_LINE.fullmatch(out[1]).group(2) == ""      # the default callbacks say nothing
+
+
+def test_release_host_waits_for_a_queued_write_then_gives_the_ram_back(make_io,
+                                                                      monkeypatch):
+    """The write area is dropped (MADV_DONTNEED zeroes it) only after every queued
+    write has reached the file: a release that did not wait writes zeros."""
+    geo = "llama-70b-like"
+    io, plan = make_io(geo)
+    order = []
+    _spy_callbacks(io, order)
+    real_unpin = io._arena.unpin
+
+    def unpin():
+        order.append(("unpin", len(io._wjobs), len(io._wlive)))
+        real_unpin()
+    monkeypatch.setattr(io._arena, "unpin", unpin)
+    f = io.new_file()
+    G = plan.granularity
+    ref = _ref_kv(geo, plan.region_positions, 2)
+    gate = threading.Event()
+    real = P_io.os.pwritev
+
+    def held(*a, **kw):
+        assert gate.wait(5.0)
+        return real(*a, **kw)
+    monkeypatch.setattr(P_io.os, "pwritev", held)
+    _write_span(io, f, 2, ref, 0, 3 * G)
+    timer = threading.Timer(0.3, gate.set)
+    timer.start()
+    t0 = time.perf_counter()
+    io.release_host()
+    waited = time.perf_counter() - t0
+    timer.join()
+    assert waited >= 0.2, "release_host did not wait for the held writer"
+    assert order == [("on_hold", io.host_bytes), ("unpin", 0, 0),
+                     ("on_release", io.host_bytes)]
+    monkeypatch.undo()
+    k, v = io.read_sync(f, 2, 0, 3 * G)
+    assert _same(k, ref[0][:, :, :3 * G]) and _same(v, ref[1][:, :, :3 * G])
+
+
+def test_release_host_ends_a_forward_still_in_progress(make_io, monkeypatch):
+    """Never unpinned under a reader: the forward is ended first, its readers out."""
+    geo = "llama-1b-like"
+    io, plan = make_io(geo)
+    f = io.new_file()
+    G = plan.granularity
+    layers = list(range(2 * P.READ_WINDOW))
+    refs = {L: _ref_kv(geo, plan.region_positions, L) for L in layers}
+    for L in layers:
+        _write_span(io, f, L, refs[L], 0, 2 * G)
+    io.drain_writes(f)
+    real_unpin = io._arena.unpin
+    seen = []
+
+    def unpin():
+        seen.append((io._live, io._inflight))
+        real_unpin()
+    monkeypatch.setattr(io._arena, "unpin", unpin)
+    _slow_reads = P_io.os.preadv
+    monkeypatch.setattr(P_io.os, "preadv",
+                        lambda *a, **kw: (time.sleep(0.02), _slow_reads(*a, **kw))[1])
+    io.begin_reads(f, [(L, 2 * G) for L in layers])
+    io.acquire(layers[0])
+    io.release_host()
+    assert seen == [(None, 0)]
+    assert not io.host_held
+
+
+def test_a_failing_pin_gives_the_ram_back_and_raises_naming_the_knob(make_io, monkeypatch):
+    """A pin failure surfaces at hold time, as the request's error: the RAM layer
+    cache gets its budget back, nothing is held, and a write that needed the ring
+    leaves no queued write behind (a stuck count would hang wait_writes)."""
+    geo = "llama-1b-like"
+    io, plan = make_io(geo)
+    calls = []
+    _spy_callbacks(io, calls)
+
+    def boom():
+        raise RuntimeError(f"KV spill: cudaHostRegister of {io.host_bytes} bytes failed "
+                           f"(cudaError.memoryAllocation)")
+    monkeypatch.setattr(io._arena, "pin", boom)
+    with pytest.raises(P_io.SpillIOError) as e:
+        io.hold_host()
+    assert "KV_SPILL" in str(e.value) and str(io.host_bytes) in str(e.value)
+    assert isinstance(e.value.__cause__, RuntimeError)
+    assert calls == [("on_hold", io.host_bytes), ("on_release", io.host_bytes)]
+    assert not io.host_held
+    f = io.new_file()
+    ref = _ref_kv(geo, plan.region_positions, 1)
+    with pytest.raises(P_io.SpillIOError):
+        _write_span(io, f, 1, ref, 0, plan.granularity)
+    assert not any(f._pending.values()) and not io._wlive
+    f.wait_writes()
+    monkeypatch.undo()
+    io.hold_host()                                       # a later hold tries again
+    assert io.host_held
+
+
 # --- CUDA ----------------------------------------------------------------------
 
 def _rss_kib(field):
@@ -778,17 +979,61 @@ def test_cuda_write_waits_for_the_kernel_that_produced_it(make_io):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
-def test_cuda_host_ring_is_page_locked_and_charged_exactly(make_io):
+def test_cuda_host_ring_is_page_locked_only_while_held_and_charged_exactly(make_io):
     """The caching host allocator charges a pinned request the next power of
-    two; the ring must cost what the planner charges, so it must not use it."""
+    two; the ring must cost what the planner charges, so it must not use it.
+    Task 11a: it costs that only while held -- nothing at load, nothing after
+    a release (unregistered, its pages dropped), and it holds again."""
     torch.zeros(1, device="cuda")
     rss0 = _rss_kib("RssAnon") + _rss_kib("RssShmem")
     io, plan = make_io("llama-70b-like", device="cuda", max_seq_len=4500, chunk=512)
-    grew = (_rss_kib("RssAnon") + _rss_kib("RssShmem") - rss0) * 1024
+
+    def grew():
+        return (_rss_kib("RssAnon") + _rss_kib("RssShmem") - rss0) * 1024
     pow2 = sum(1 << (b.numel() - 1).bit_length() for b in io._arena.buffers)
     assert io.host_bytes > 16 * MIB and pow2 > io.host_bytes + 32 * MIB   # discriminating
-    assert 0.9 * io.host_bytes <= grew <= io.host_bytes + 4 * MIB          # registered = resident
-    assert io._arena.tensor.is_pinned()
+    assert grew() <= 4 * MIB and _arena_resident(io) == 0                 # not at load
+    assert not io._arena.tensor.is_pinned() and not io.host_held
+    for _ in range(2):
+        io.hold_host()
+        assert 0.9 * io.host_bytes <= grew() <= io.host_bytes + 4 * MIB   # registered = resident
+        assert _arena_resident(io) == io.host_bytes
+        assert io._arena.tensor.is_pinned()
+        io.release_host()
+        assert grew() <= 4 * MIB and _arena_resident(io) == 0
+        assert not io._arena.tensor.is_pinned()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
+def test_cuda_a_real_pin_failure_raises_once_and_leaves_cuda_clean(make_io):
+    """A REAL cudaHostRegister failure at hold time (the range is registered
+    already, so the hold's register fails): SpillIOError naming the knob, the RAM
+    back, and the CUDA runtime's last error cleared. torch.cuda.cudart() returns
+    the error but leaves it set, and torch's next kernel-launch check raises it
+    from an unrelated op (measured 2026-12-24: a multiply raised 'part or all of
+    the requested memory range is already mapped')."""
+    io, _ = make_io("llama-1b-like", device="cuda")
+    calls = []
+    _spy_callbacks(io, calls)
+    cudart = torch.cuda.cudart()
+    ptr = io._arena.tensor.data_ptr()
+    assert cudart.cudaHostRegister(ptr, io.host_bytes, 0) == cudart.cudaError.success
+    try:
+        with pytest.raises(P_io.SpillIOError, match="KV_SPILL") as exc:
+            io.hold_host()
+        # The runtime's text, not torch's enum name: 712 is not in that enum
+        # ('cudaError.???' before).
+        assert "already mapped, code 712)" in str(exc.value), str(exc.value)
+        x = torch.ones(1000, device="cuda") * 3            # raised the stale error before
+        torch.cuda.synchronize()
+        assert float(x.sum()) == 3000.0
+    finally:
+        assert cudart.cudaHostUnregister(ptr) == cudart.cudaError.success
+    assert calls == [("on_hold", io.host_bytes), ("on_release", io.host_bytes)]
+    assert not io.host_held and _arena_resident(io) == 0
+    io.hold_host()
+    assert io.host_held and io._arena.tensor.is_pinned()
+    io.release_host()
 
 
 @pytest.mark.parametrize("device", [
@@ -829,8 +1074,7 @@ def test_a_half_built_spill_io_releases_what_it_built(tmp_path, monkeypatch, dev
                      disk_budget_bytes=1 << 30)
     assert exc.value is boom
     (arena,) = arenas
-    if device == "cuda":
-        assert arena._registered is False
+    assert arena._registered is False                 # since Task 11a never pinned at load
     assert arena._map.closed and arena.buffers == []
     assert bool(started) == (where == "second thread start")
     assert not any(t.is_alive() for t in started)

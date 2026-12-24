@@ -50,6 +50,7 @@ import functools
 import gc
 import os
 import sys
+import time
 
 import pytest
 import torch
@@ -354,6 +355,186 @@ def _generate(model, ids, lookup):
 
 
 # --- the tests ------------------------------------------------------------------
+
+# Task 11a: the host ring is page-locked only while a request spills, and its RAM
+# comes out of the RAM layer cache then. FIRST in the file on purpose: its load is
+# fresh, so "after load" really is (nothing has spilled yet), and the load's
+# `[Vaayu-Cache]` line is captured.
+
+_NOISE = 4 * 2 ** 20       # allocator noise in an RssAnon difference
+
+
+def _ring_state(model):
+    """(arena bytes resident, held, cache budget, cache usage, process RssAnon B)."""
+    from tests.test_kv_spill_io import _rss_kib, resident_bytes
+    io, rc = model._kv_spill_io, model.ram_cache
+    rc._clone_pool.submit(lambda: None).result()        # every clone queued so far landed
+    return (resident_bytes(io._arena.tensor.data_ptr(), io.host_bytes), io.host_held,
+            rc.budget_bytes, rc.current_usage, _rss_kib("RssAnon") * 1024)
+
+
+def _fmt(tag, st):
+    a, held, b, u, rss = st
+    return (f"[t11a] {tag}: arena resident {a} B, held={held}, RAM cache budget {b} B, "
+            f"current_usage {u} B, RssAnon {rss} B")
+
+
+def test_the_host_ring_is_held_only_while_a_request_spills(loads, capsys):
+    """After load the ring is mapped, not resident, and the RAM layer cache has its
+    whole budget. The cache is then made exactly full (budget = what it holds, as
+    Llama-3.3-70B's is at load), so the hold must evict. A forced request holds
+    the ring (resident = its bytes, budget lowered by them, usage within budget);
+    the next, unforced request releases it (nothing resident, budget back) and
+    the cache refills.
+
+    Process RssAnon over the hold may exceed its pre-hold value by at most one
+    cached layer plus whatever the ring needs beyond everything the cache holds.
+    The layer: the forward's seed prefetch is submitted before begin_forward, so
+    on a cache hit it holds the first cached layer's tensors while the hold runs;
+    that layer is evicted only when the whole cache goes. The excess: on
+    Llama-3.2-1B's default window the ring (1.08 GB) is larger than all its
+    cached layers (0.97 GB); where the cache holds at least the ring (Llama-3.3-70B:
+    0.47 GB against 34 layers) the excess is 0 and the bound is one layer. Plus
+    4 MiB of allocator noise, as test_kv_spill_io's ring test allows (measured
+    2026-12-24: 77,824 B over the two terms at the hold)."""
+    import re
+    model = loads.get("on")
+    load_out = capsys.readouterr().out
+    _spill_on(model)
+    io, rc = model._kv_spill_io, model.ram_cache
+    (budget_line,) = [ln for ln in load_out.splitlines()
+                      if ln.startswith("[Vaayu-Cache] RAM layer cache budget")]
+    (on_line,) = [ln for ln in load_out.splitlines() if ln.startswith("[Vaayu-Spill] ON")]
+    with capsys.disabled():
+        print(f"\n[t11a] load: {budget_line}\n[t11a] load: {on_line}")
+    ring = io.host_bytes
+    assert budget_line.endswith(f"; KV spill host ring {ring / 1e9:.2f} GB comes out of it "
+                                f"only while a request spills"), budget_line
+    assert "taken out" not in budget_line
+    st0 = _ring_state(model)
+    a0, held0, b0, u0, _ = st0
+    cached = {name: sum(t.nbytes for t in ts.values()) for name, ts in rc.cache.items()}
+    layer = max(cached.values())
+    with capsys.disabled():
+        print(_fmt("after load", st0) + f"; {len(cached)} cached layers, largest {layer} B, "
+              f"host ring {ring} B")
+    assert a0 == 0 and not held0, "the load pinned or touched the host ring"
+    assert cached and u0 == sum(cached.values()) <= b0
+    assert f"{b0 / 1e9:.1f} GB" in budget_line, "the cache's budget is not the load's figure"
+
+    ids = _prompt_ids(model)
+    # A fresh load's first request grows RssAnon once (one-time native allocations;
+    # measured 2026-12-24 on this load: +699 MB over it, with the same cache
+    # contents and the ring never held), which is not the hold's: warm up.
+    with _Arm(model, ()):
+        _generate(model, ids, lookup=False)
+    at_hold = []
+    real_hold = io.hold_host
+
+    def hold():
+        was = io.host_held
+        real_hold()
+        if not was and io.host_held:                  # the transition, measured in place
+            at_hold.append(_ring_state(model))
+    io.hold_host = hold
+    real_lend, lend_ms = io.on_hold, []
+
+    def lend(nbytes):                                 # the hold's cost beside the pin
+        t0 = time.perf_counter()
+        note = real_lend(nbytes)
+        lend_ms.append((time.perf_counter() - t0) * 1e3)
+        return note
+    io.on_hold = lend
+    rc.budget_bytes = u0                              # exactly full
+    try:
+        pre = _ring_state(model)
+        with _Arm(model, _forced(model)):
+            _generate(model, ids, lookup=False)
+        st1 = _ring_state(model)
+        held_out = capsys.readouterr().out
+        with _Arm(model, ()):
+            _generate(model, ids, lookup=False)
+        st2 = _ring_state(model)
+        with _Arm(model, ()):
+            _generate(model, ids, lookup=False)
+        st3 = _ring_state(model)
+        released_out = capsys.readouterr().out
+    finally:
+        del io.hold_host
+        io.on_hold = real_lend
+        io.release_host()
+        rc.budget_bytes = b0
+    bound = max(0, ring - u0) + layer + _NOISE
+    held = [ln for ln in held_out.splitlines() if "host ring held" in ln]
+    released = [ln for ln in released_out.splitlines() if "host ring released" in ln]
+    with capsys.disabled():
+        print(_fmt("pre-hold (cache made full)", pre))
+        for st in at_hold:
+            print(_fmt("right after the hold", st))
+        print(_fmt("after the forced request (held)", st1))
+        print(_fmt("after the next, unforced request (released)", st2))
+        print(_fmt("after one more unforced request", st3))
+        print("[t11a] log: " + " | ".join(held + released))
+        print(f"[t11a] RAM cache lend (shrink: clone drain, eviction, malloc_trim) "
+              f"{', '.join(f'{ms:.1f}' for ms in lend_ms)} ms")
+        print(f"[t11a] RssAnon over the hold: {at_hold[0][4] - pre[4]:+d} B at the hold, "
+              f"{st1[4] - pre[4]:+d} B after the request; bound {bound} B = ring beyond the "
+              f"cache {max(0, ring - u0)} B + one cached layer {layer} B + {_NOISE} B")
+    assert len(at_hold) == 1 and len(held) == 1 and len(released) == 1, (held, released)
+    m = re.fullmatch(r"\[Vaayu-Spill\] host ring held: (\d+\.\d\d) GB pinned in (\d+\.\d) ms; "
+                     r"RAM layer cache gave back (\d+) layer\(s\) \((\d+\.\d\d) GB\), budget "
+                     r"(-?\d+\.\d\d) -> (-?\d+\.\d\d) GB", held[0])
+    assert m and m.group(1) == f"{ring / 1e9:.2f}", held[0]
+    gave = int(m.group(3))
+    assert gave == min(len(cached), -(-ring // layer)), (gave, ring, layer)
+    assert re.fullmatch(rf"\[Vaayu-Spill\] host ring released in \d+\.\d ms; RAM layer cache "
+                        rf"budget back to {u0 / 1e9:.2f} GB", released[0]), released[0]
+    for st in (at_hold[0], st1):                      # held
+        a, h, b, u, rss = st
+        assert h and a == ring, "the held ring is not all resident"
+        assert b == u0 - ring and u <= max(0, b)
+        assert rss - pre[4] <= bound, f"RssAnon grew {rss - pre[4]} B over the hold"
+    a, h, b, u, _ = st2                               # released
+    assert not h and a == 0 and b == u0
+    assert u > st1[3], "the cache did not refill after the release"
+    assert st3[3] == u0, "the cache is not back to what it held before the hold"
+
+
+def test_a_real_pin_failure_fails_that_request_naming_the_knob_and_the_next_runs(loads):
+    """A REAL cudaHostRegister failure at hold time (the range is registered
+    already, so the hold's own register fails): the forced request raises
+    SpillIOError naming KV_SPILL through the engine's generate path, the RAM layer
+    cache gets its budget back, and the next requests -- unforced, then forced
+    (which holds now) -- run and give the same ids as before the failure."""
+    from vaayu.kv_spill.io import SpillIOError
+    model = loads.get("on")
+    _spill_on(model)
+    io, rc = model._kv_spill_io, model.ram_cache
+    ids = _prompt_ids(model)
+    with _Arm(model, ()):
+        ref = _generate(model, ids, lookup=False).cpu()     # also releases a held ring
+    assert not io.host_held
+    b0 = rc.budget_bytes
+    cudart = torch.cuda.cudart()
+    ptr = io._arena.tensor.data_ptr()
+    assert cudart.cudaHostRegister(ptr, io.host_bytes, 0) == cudart.cudaError.success
+    model._kv_spill_force = _forced(model)
+    try:
+        with pytest.raises(SpillIOError, match="KV_SPILL") as exc:
+            _generate(model, ids, lookup=False)
+    finally:
+        model._kv_spill_force = ()
+        assert cudart.cudaHostUnregister(ptr) == cudart.cudaError.success
+    print(f"\n[t11a] pin failure: {type(exc.value).__name__}: {exc.value}")
+    assert not io.host_held and rc.budget_bytes == b0
+    with _Arm(model, ()):
+        unforced = _generate(model, ids, lookup=False).cpu()
+    with _Arm(model, _forced(model)):
+        forced = _generate(model, ids, lookup=False).cpu()
+    assert io.host_held
+    _ids_equal(ref, unforced, "unforced request after a pin failure")
+    _ids_equal(ref, forced, "forced request after a pin failure")
+
 
 @pytest.mark.parametrize("lookup", [True, False])
 def test_forced_spill_greedy_ids_match_with_and_without_prompt_lookup(loads, lookup):
