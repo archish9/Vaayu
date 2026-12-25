@@ -675,6 +675,165 @@ def test_admission_evicts_pooled_spilled_entries_before_refusing(env, capsys):
     assert list(pool._pool) == ["full"] and b.spill_disk_bytes() == 0
 
 
+# --- final review m1: disk admission keeps the entry the request will be served ---
+
+OTHER_IDS = [10_000 + i for i in range(N + 1)]
+
+
+def _window_need(io):
+    """What disk admission charges a request of the whole window."""
+    return io.plan.disk_bytes_per_position(len(PINNED)) * io.plan.max_seq_len
+
+
+@pytest.mark.parametrize("geo", GEOS)
+def test_disk_admission_never_evicts_the_entry_the_request_checks_out(env, geo):
+    """The session's own entry was the LRU spilled entry, so a short disk evicted
+    it first and its next turn became a full prefill. Its file holds ONE layer
+    here, so the checkout does not cover the request alone and another entry
+    must go. Evicting the own entry could never help a checkout (it frees what
+    the request would write into again), so a request still short is refused
+    with it kept."""
+    io = env.io(geo)
+    pool = PrefixCacheStore(budget_bytes=1 << 40)
+    own = env.cache(io, force=(max(ORDER),), tag=1, geo=geo)
+    pool.store("own", IDS, own)                        # stored first: the LRU entry
+    other = env.cache(io, tag=2, geo=geo)
+    pool.store("other", OTHER_IDS, other)
+    mine, need, n = own.spill_disk_bytes(), _window_need(io), io.plan.max_seq_len
+    assert 0 < mine < need <= mine + other.spill_disk_bytes()      # premise
+    io.disk_budget_bytes = io.disk_used_bytes() + need - mine - 1  # one byte short
+    m = _spill_stand_in(io, pool)
+    query = ("own", IDS + [7])                         # this session's next turn
+    assert VaayuBaseModel._assert_context_fits_once(m, n, prefix_query=query) is None
+    assert list(pool._pool) == ["own"] and own.spill_disk_bytes() == mine
+    assert other.spill_disk_bytes() == 0
+    assert pool.peek_spill_reuse(*query) == ("own", mine)
+    io.disk_budget_bytes = need - 1                    # short with nothing else to evict
+    with pytest.raises(VramPlanError, match="spill disk budget"):
+        VaayuBaseModel._assert_context_fits_once(m, n, prefix_query=query)
+    assert list(pool._pool) == ["own"] and own.spill_disk_bytes() == mine
+
+
+@pytest.mark.parametrize("geo", GEOS)
+def test_disk_admission_does_not_charge_a_checkout_for_regions_its_file_holds(env, geo,
+                                                                               capsys):
+    """A checkout writes into the regions its file already allocated, so those are
+    not charged a second time (never below 0): with every non-pinned layer's
+    region in the file, a full-window turn needs no new disk. A request that does
+    not reuse the file is still charged in full."""
+    io = env.io(geo)
+    pool = PrefixCacheStore(budget_bytes=1 << 40)
+    own = env.cache(io, tag=1, geo=geo)                # every non-pinned layer spilled
+    pool.store("own", IDS, own)
+    mine, need, n = own.spill_disk_bytes(), _window_need(io), io.plan.max_seq_len
+    assert mine >= need                                 # premise: the subtraction clamps
+    io.disk_budget_bytes = io.disk_used_bytes()         # nothing free
+    m = _spill_stand_in(io, pool)
+    assert VaayuBaseModel._assert_context_fits_once(
+        m, n, prefix_query=("own", IDS + [7])) is None
+    assert "own" in pool._pool and own.spill_disk_bytes() == mine
+    assert "evicted" not in capsys.readouterr().out
+    # Another session's MISS writes a file of its own: charged in full, so own goes.
+    assert pool.peek_spill_reuse("new", OTHER_IDS) == (None, 0)
+    assert VaayuBaseModel._assert_context_fits_once(
+        m, n, prefix_query=("new", OTHER_IDS)) is None
+    assert "own" not in pool._pool and own.spill_disk_bytes() == 0
+
+
+@pytest.mark.parametrize("geo", GEOS)
+def test_disk_admission_evicts_a_borrow_source_last(env, geo):
+    """A borrow copies the matched prefix onto a NEW file, so its source's file is
+    not subtracted. The source is still what the request reads, so it goes last,
+    and it does go when nothing else frees enough: a request that fits once it is
+    gone is served as a MISS, never refused to keep the source."""
+    io = env.io(geo)
+    pool = PrefixCacheStore(budget_bytes=1 << 40)
+    src = env.cache(io, tag=1, geo=geo)
+    pool.store("src", IDS, src)                         # the LRU entry
+    other = env.cache(io, tag=2, geo=geo)
+    pool.store("other", OTHER_IDS, other)
+    need, n = _window_need(io), io.plan.max_seq_len
+    query = ("bor", IDS[:300] + [20_000 + i for i in range(40)])
+    m = _spill_stand_in(io, pool)
+    io.disk_budget_bytes = io.disk_used_bytes() + need - 1      # one entry's file is enough
+    assert VaayuBaseModel._assert_context_fits_once(m, n, prefix_query=query) is None
+    assert list(pool._pool) == ["src"] and other.spill_disk_bytes() == 0
+    assert pool.peek_spill_reuse(*query) == ("src", 0)          # a borrow reuses no file
+    io.disk_budget_bytes = need                     # short unless the source goes too
+    assert VaayuBaseModel._assert_context_fits_once(m, n, prefix_query=query) is None
+    assert list(pool._pool) == [] and src.spill_disk_bytes() == 0
+
+
+def test_both_entry_points_tell_admission_what_the_pool_will_be_asked(monkeypatch):
+    """speculative_generate (every dense server load) and generate both admit
+    BEFORE their lookup; they pass the (session, ids) the lookup will use."""
+    from transformers.generation.utils import GenerationMixin
+    seen = []
+
+    def fits(n_tokens, **kw):
+        seen.append(kw.get("prefix_query"))
+    model, _ = _spec_model(PrefixCacheStore(budget_bytes=1 << 40))
+    model._assert_context_fits = fits
+    VaayuBaseModel.speculative_generate(model, torch.tensor([[1, 2, 3, 4, 5]]),
+                                        max_new_tokens=2, session_id="s1")
+    m = VaayuBaseModel.__new__(VaayuBaseModel)
+    m.running_device = "cpu"
+    m._prefix_cache = PrefixCacheStore(budget_bytes=1 << 40)
+    m._kv_writer = None
+    m._admit_prefix_restore = lambda *a, **k: True
+    m._assert_context_fits = fits
+    m._create_kv_cache = lambda: _Released()
+    m._persist_and_store = lambda *a, **k: None
+    prompt = torch.tensor([[7, 8, 9]])
+    monkeypatch.setattr(GenerationMixin, "generate", lambda self, *a, **k: prompt)
+    m.generate(input_ids=prompt, session_id="s2", max_new_tokens=2)
+    m._prefix_cache = None                              # no pool: nothing to protect
+    m.generate(input_ids=prompt, max_new_tokens=2)
+    assert seen == [("s1", [1, 2, 3, 4, 5]), ("s2", [7, 8, 9]), None]
+
+
+# --- final review m2: a spill-DISK refusal is worded as disk, never as VRAM -------
+
+@pytest.fixture
+def measured_reclaim(monkeypatch):
+    """The wrapper's VRAM reclaim, measured and nothing retained (no GPU touched):
+    the state in which a VRAM refusal says 'does not fit the card'."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda *a, **k: 5 * 1024 ** 3)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+
+def test_a_spill_disk_refusal_reads_as_disk_not_vram(env, measured_reclaim, capsys):
+    io = env.io(budget=4096)
+    m = _spill_stand_in(io)
+    with pytest.raises(VramPlanError) as ei:
+        VaayuBaseModel._assert_context_fits(m, 4096)
+    msg, out = str(ei.value), capsys.readouterr().out
+    assert "[Vaayu-VRAM]" not in out and "card" not in msg, (out, msg)
+    assert "[Vaayu-Spill] admission refused 4096 tokens" in out and "spill disk" in out
+    assert "KV_SPILL_DIR" in msg and "KV_SPILL = False" in msg, msg
+    assert "re-checked once after gc.collect()" in msg and "freed 0 bytes" in msg, msg
+    assert type(ei.value).__name__ == "SpillDiskBudgetError"
+
+
+def test_the_disk_retry_admits_when_gc_frees_a_dead_caches_spill_file(env, monkeypatch,
+                                                                      measured_reclaim,
+                                                                      capsys):
+    """The retry is kept: under the server's frozen gc, a dead request's cache in a
+    reference cycle keeps its spill file until gc.collect() runs."""
+    import gc
+    io = env.io()
+    dead = env.cache(io, tag=1)
+    per = dead.spill_disk_bytes()
+    need = io.plan.disk_bytes_per_position(len(PINNED)) * 100
+    io.disk_budget_bytes = io.disk_used_bytes() + need - 1     # short until it goes
+    monkeypatch.setattr(gc, "collect", lambda *a, **k: (dead.release_spill(), 0)[1])
+    m = _spill_stand_in(io)
+    assert VaayuBaseModel._assert_context_fits(m, 100) is None
+    out = capsys.readouterr().out
+    assert f"freed {per:,} bytes of spill files" in out and "[Vaayu-VRAM]" not in out, out
+
+
 @pytest.fixture
 def gpu(monkeypatch):
     state = {"free": 0}

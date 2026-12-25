@@ -200,8 +200,27 @@ def test_rotational_resolution_uses_parent_disk(tmp_path, partition, rotational)
     assert G._is_rotational(8, 1, sysfs_root=str(fake)) is bool(rotational)
 
 
-def test_unknown_device_is_not_rotational(tmp_path):
-    assert G._is_rotational(0, 42, sysfs_root=str(tmp_path)) is False
+def test_an_unknown_device_has_no_rotational_answer(tmp_path):
+    assert G._is_rotational(0, 42, sysfs_root=str(tmp_path)) is None
+
+
+def test_an_unknown_rotational_flag_is_accepted_with_a_warning(tmp_path, capsys):
+    """Final review m7: btrfs's anonymous st_dev resolves to no sysfs queue, so an
+    HDD-backed btrfs home turned spill ON with nothing said. Still accepted (the
+    flag is unknown, not known bad), but the WARNING names the unknown and what a
+    rotational disk would cost (CLAUDE.md §5). A known SSD stays quiet."""
+    spill = tmp_path / "spill"
+    p = G.probe_spill_dir(str(spill), need_bytes=1, sysfs_root=str(tmp_path / "no-sys"))
+    assert p.ok, p.reason
+    out = capsys.readouterr().out
+    assert out.count("WARNING") == 1 and "[Vaayu-Spill]" in out, out
+    assert "rotational" in out and str(spill) in out and "slower" in out, out
+    assert "KV_SPILL_DIR" in out and "KV_SPILL = False" in out, out
+    dev = spill.stat().st_dev
+    fake = _fake_sysfs(tmp_path / "sys", major=os.major(dev), minor=os.minor(dev),
+                       partition=False, rotational=0)
+    assert G.probe_spill_dir(str(spill), need_bytes=1, sysfs_root=str(fake)).ok
+    assert capsys.readouterr().out == ""
 
 
 def test_rotational_disk_is_refused(tmp_path):

@@ -174,6 +174,63 @@ def test_kv_spill_status_is_set_when_off(monkeypatch):
         assert VaayuBaseModel.kv_spill_counters(m) is None
 
 
+def _top_of_init(monkeypatch, kv_spill, device="cpu"):
+    """A model through the top of the real __init__ (kv_spill_status set), stopped
+    at the checkpoint split, as test_kv_spill_status_is_set_when_off does."""
+    import vaayu.vaayu_base as vb
+
+    class Stop(Exception):
+        pass
+
+    def stop(*a, **kw):
+        raise Stop
+    monkeypatch.setattr(vb, "find_or_create_local_splitted_path", stop)
+    m = object.__new__(VaayuBaseModel)
+    with pytest.raises(Stop):
+        VaayuBaseModel.__init__(m, "/nonexistent", device=device, kv_spill=kv_spill)
+    return m
+
+
+@pytest.mark.parametrize("kv_spill,reason", [
+    (False, G.REASON_DISABLED), ("auto", G.REASON_NOT_CUDA), (True, G.REASON_NOT_CUDA)])
+def test_a_load_without_cuda_prints_the_one_off_line(monkeypatch, capsys, kv_spill, reason):
+    """Final review m6 / spec §6.1: every refusal prints `[Vaayu-Spill] OFF:`. The
+    gate runs only inside the CUDA plan block, so a CPU load printed nothing."""
+    m = _top_of_init(monkeypatch, kv_spill)
+    capsys.readouterr()
+    VaayuBaseModel._kv_spill_off_without_cuda(m, kv_spill)
+    assert capsys.readouterr().out == f"[Vaayu-Spill] OFF: {reason}\n"
+    assert m.kv_spill_status["reason"] == reason and m.kv_spill_status["on"] is False
+
+
+@pytest.mark.parametrize("bad", ["off", "AUTO", None, 0])
+def test_a_load_without_cuda_refuses_an_invalid_kv_spill_as_the_gate_does(monkeypatch,
+                                                                          capsys, bad):
+    from tests.test_kv_spill_gate import _ok_inputs
+    with pytest.raises(ValueError) as gate_err:          # what the CUDA path's gate raises
+        G.decide_kv_spill(_ok_inputs(kv_spill=bad))
+    m = _top_of_init(monkeypatch, bad)
+    capsys.readouterr()
+    with pytest.raises(ValueError) as cpu_err:
+        VaayuBaseModel._kv_spill_off_without_cuda(m, bad)
+    assert str(cpu_err.value) == str(gate_err.value)
+    assert "[Vaayu-Spill]" not in capsys.readouterr().out
+
+
+def test_the_cuda_plan_blocks_else_is_the_no_cuda_refusal():
+    """The wiring: the `if` that runs the gate (the CUDA plan block) has an `else`
+    that calls the no-CUDA refusal with the requested value, so every load that
+    skips the gate prints its OFF line."""
+    tree = ast.parse(textwrap.dedent(_init_src()))
+    (block,) = [n for n in ast.walk(tree) if isinstance(n, ast.If)
+                and ast.unparse(n.test) == "device.startswith('cuda') and torch.cuda.is_available()"
+                and any(isinstance(c, ast.Call) and getattr(c.func, "attr", None)
+                        == "_kv_spill_gate" for b in n.body for c in ast.walk(b))]
+    calls = [c for b in block.orelse for c in ast.walk(b) if isinstance(c, ast.Call)
+             and getattr(c.func, "attr", None) == "_kv_spill_off_without_cuda"]
+    assert [ast.unparse(c) for c in calls] == ["self._kv_spill_off_without_cuda(kv_spill)"]
+
+
 # --- the gate: lazy, in gate order (R16) ---------------------------------------
 
 @pytest.mark.parametrize("over,kw,reason", [

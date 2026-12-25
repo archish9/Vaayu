@@ -64,8 +64,10 @@ def _fstype(path: str) -> str | None:
     return fstype
 
 
-def _is_rotational(major: int, minor: int, *, sysfs_root: str) -> bool:
-    """True only if sysfs says the device rotates; unknown counts as False."""
+def _is_rotational(major: int, minor: int, *, sysfs_root: str) -> bool | None:
+    """Whether sysfs says the device rotates; None when it cannot tell (no
+    queue/rotational for the device -- the final review reports btrfs's
+    anonymous st_dev as one such case; not reproduced here)."""
     node = os.path.realpath(os.path.join(sysfs_root, "dev", "block",
                                          f"{major}:{minor}"))
     if os.path.exists(os.path.join(node, "partition")):
@@ -74,7 +76,7 @@ def _is_rotational(major: int, minor: int, *, sysfs_root: str) -> bool:
         with open(os.path.join(node, "queue", "rotational")) as f:
             return f.read().strip() == "1"
     except OSError:
-        return False
+        return None
 
 
 def _round_trip(directory: str) -> str:
@@ -119,7 +121,8 @@ def probe_spill_dir(path: str | None, need_bytes: int, *,
     fstype = _fstype(path)
     if fstype in _RAM_FILESYSTEMS:
         return refuse(f"{path} is on {fstype}, which is RAM, not disk")
-    if _is_rotational(os.major(dev), os.minor(dev), sysfs_root=sysfs_root):
+    rotational = _is_rotational(os.major(dev), os.minor(dev), sysfs_root=sysfs_root)
+    if rotational:
         return refuse(f"{path} is on a rotational disk")
     failure = _round_trip(path)
     if failure:
@@ -129,6 +132,13 @@ def probe_spill_dir(path: str | None, need_bytes: int, *,
     if free - margin < need_bytes:
         return refuse(f"not enough free space in {path}: need {need_bytes} bytes "
                       f"plus a {margin} byte margin, {free} free")
+    if rotational is None:
+        # Accepted, not hidden (CLAUDE.md §5): unknown is not known-bad.
+        print(f"[Vaayu-Spill] WARNING: could not tell whether {path} is on a rotational "
+              f"disk (sysfs has no queue/rotational for its device "
+              f"{os.major(dev)}:{os.minor(dev)}); accepting it. Spill "
+              f"on a rotational disk is much slower than on an SSD: if it is one, point "
+              f"KV_SPILL_DIR at an SSD or set KV_SPILL = False")
     return DirProbe(True, "", path, free, total)
 
 
@@ -189,10 +199,17 @@ def _refusal(inp: SpillGateInputs) -> str | None:
     return None
 
 
+def check_kv_spill_value(kv_spill) -> None:
+    """Raise ValueError unless `kv_spill` is False, True or "auto". The gate's
+    own check, also run where the gate does not (a load without CUDA, and the
+    server at MAX_BATCH_SIZE > 1), so a bad value fails the same way everywhere."""
+    if not (kv_spill is True or kv_spill is False or kv_spill == "auto"):
+        raise ValueError(f'kv_spill must be False, True or "auto", got {kv_spill!r}')
+
+
 def decide_kv_spill(inp: SpillGateInputs) -> SpillDecision:
     """`True` behaves like "auto": the checks still decide."""
-    if not (inp.kv_spill is True or inp.kv_spill is False or inp.kv_spill == "auto"):
-        raise ValueError(f'kv_spill must be False, True or "auto", got {inp.kv_spill!r}')
+    check_kv_spill_value(inp.kv_spill)
     refusal = _refusal(inp)
     if refusal is not None:
         return SpillDecision(False, refusal)

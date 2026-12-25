@@ -97,7 +97,7 @@ class _FakeMoEModel:
         # the process, so every later round drafts at full width.
         return None
 
-    def _assert_context_fits(self, n_tokens):
+    def _assert_context_fits(self, n_tokens, prefix_query=None):
         pass
 
     def _create_kv_cache(self):

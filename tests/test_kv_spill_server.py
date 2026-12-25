@@ -69,6 +69,24 @@ def test_batch_width_over_one_forces_spill_off(monkeypatch, capsys):
     assert _OFF_LINE in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("bad", ["off", "AUTO", None])
+def test_an_invalid_kv_spill_is_refused_at_width_over_one_as_at_width_one(monkeypatch,
+                                                                          capsys, bad):
+    """Final review m9: MAX_BATCH_SIZE > 1 handed the engine False, so the gate's
+    ValueError for a value it does not know never fired; the same config raised at
+    width 1. Now it raises the gate's own error, before the load and the OFF line."""
+    from vaayu.kv_spill import gate as G
+    from .test_kv_spill_gate import _ok_inputs
+    with pytest.raises(ValueError) as at_width_one:      # what the engine's gate raises
+        G.decide_kv_spill(_ok_inputs(kv_spill=bad))
+    with pytest.raises(ValueError) as at_width_two:
+        _capture_from_pretrained_kwargs(
+            monkeypatch, ServerConfig(model_path="x", max_batch_size=2, kv_spill=bad))
+    assert str(at_width_two.value) == str(at_width_one.value)
+    assert repr(bad) in str(at_width_two.value)
+    assert _OFF_LINE not in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("kv_spill,width", [("auto", 1), (True, 1), (False, 1), (False, 2)])
 def test_the_knobs_pass_through_and_the_off_line_stays_quiet(
         monkeypatch, capsys, kv_spill, width):

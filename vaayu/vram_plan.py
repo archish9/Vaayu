@@ -34,6 +34,14 @@ class VramPlanError(RuntimeError):
     """
 
 
+class SpillDiskBudgetError(VramPlanError):
+    """Admission refused a request for the KV spill DISK budget, not for VRAM
+    (`vaayu_base.assert_spill_disk_fits`). A VramPlanError, so every caller
+    that handles a refusal handles this one; `_assert_context_fits` still
+    re-checks once after gc.collect() (a dead request's cache can hold a spill
+    file) but words it as disk, naming KV_SPILL_DIR and KV_SPILL."""
+
+
 # Measured bytes per KV ELEMENT, by cache mode. NOT simply the dtype width:
 # fp8 mode stores the fp8 copy AND the dequantized mirror that attention reads,
 # measured at 3.016 against bf16's 2.000 (Plan E RESULTS, 2026-08-01).

@@ -316,6 +316,94 @@ def test_sigkilled_child_leaves_no_spill_bytes(tmp_path):          # Review Focu
     assert shutil.disk_usage(tmp_path).used - before < 8 * MIB
 
 
+@pytest.mark.parametrize("geo", ["llama-70b-like", "mixed-kv-like"])
+def test_a_spill_dir_removed_while_running_is_recreated(tmp_path, geo):
+    """Final review m5: a cache cleaner emptying ~/.cache under a running server
+    made every later spill file fail with a bare FileNotFoundError until restart.
+    The directory is re-created (private, as the gate makes it) and the open
+    retried once."""
+    hk, dk, hv, dv = GEOS[geo]
+    lay = _layout(hk, dk, cap=1024, hv=hv, dv=dv)
+    d = tmp_path / "vaayu" / "kv-spill"
+    d.mkdir(parents=True)
+    first = P_io.SpillFile(str(d), lay)
+    shutil.rmtree(tmp_path / "vaayu")
+    f = P_io.SpillFile(str(d), lay)
+    try:
+        assert d.is_dir() and d.stat().st_mode & 0o777 == 0o700
+        n = lay.granularity
+        k, v = _rand_runs(hk, n, dk, 3), _rand_runs(hv, n, dv, 4)
+        f.write_runs(0, 0, n, k, v)
+        k2, v2 = _empty_runs(hk, n, dk), _empty_runs(hv, n, dv)
+        f.read_runs(0, 0, n, k2, v2)
+        assert _same(k, k2) and _same(v, v2) and list(d.iterdir()) == []
+    finally:
+        f.close()
+        first.close()
+
+
+def test_a_spill_dir_that_cannot_be_recreated_names_the_knob(tmp_path):
+    lay = _layout(8, 64, cap=1024)
+    parent = tmp_path / "ro"
+    parent.mkdir()
+    d = parent / "kv-spill"
+    d.mkdir()
+    d.rmdir()
+    parent.chmod(0o500)                  # the directory is gone and cannot come back
+    try:
+        with pytest.raises(OSError) as e:
+            P_io.SpillFile(str(d), lay)
+    finally:
+        parent.chmod(0o700)
+    assert "KV_SPILL_DIR" in str(e.value) and str(d) in str(e.value), str(e.value)
+    assert e.value.errno == errno.EACCES
+
+
+class _FakeCudart:
+    """What _HostArena calls on torch.cuda.cudart(), with a chosen unregister result."""
+
+    class cudaError:
+        success = 0
+
+    def __init__(self, unregister=0):
+        self.unregister = unregister
+
+    def cudaHostRegister(self, ptr, nbytes, flags):
+        return 0
+
+    def cudaHostUnregister(self, ptr):
+        return self.unregister
+
+    def cudaGetErrorString(self, err):
+        return "invalid argument" if err == 1 else "no error"
+
+
+def test_a_failed_unregister_keeps_the_ring_registered_and_its_pages(monkeypatch, capsys):
+    """Final review m4: unpin() ignored cudaHostUnregister's return code, cleared
+    `_registered` and dropped the pages anyway -- pages the driver may still map,
+    and the next pin() would fail with 'already registered'. Now it warns with the
+    code, stays registered and keeps the pages; a later unpin that succeeds drops
+    them. No GPU: the CUDA runtime is a fake."""
+    fake, cleared = _FakeCudart(unregister=1), []
+    monkeypatch.setattr(torch.cuda, "cudart", lambda: fake)
+    monkeypatch.setattr(P_io, "_clear_cuda_last_error", lambda: cleared.append(1))
+    arena = P_io._HostArena([2 * P.IO_ALIGN, P.IO_ALIGN], cuda=True)
+    arena.tensor.fill_(7)                # resident pages with data in them
+    arena.pin()
+    capsys.readouterr()
+    arena.unpin()
+    out = capsys.readouterr().out
+    assert arena._registered, "a failed unregister cleared the registration"
+    assert int(arena.tensor.min()) == 7, "pages the driver may still map were dropped"
+    assert "WARNING" in out and "cudaHostUnregister" in out and "code 1" in out, out
+    assert "invalid argument" in out and str(arena.nbytes) in out and cleared == [1]
+    fake.unregister = 0
+    arena.unpin()
+    assert not arena._registered and int(arena.tensor.max()) == 0
+    assert "WARNING" not in capsys.readouterr().out
+    arena.release()
+
+
 # --- SpillIO -----------------------------------------------------------------
 
 @pytest.mark.parametrize("geo", GEOS)

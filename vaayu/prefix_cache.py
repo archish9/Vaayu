@@ -38,6 +38,16 @@ def _payload_spilled(payload) -> bool:
     return state is not None and bool(state.submitted)
 
 
+def _payload_spill_bytes(payload) -> int:
+    """Disk bytes a pooled payload's KV spill file holds: a SpillKVCache's own
+    file, or a CompressedKV's detached spill state's; 0 for anything else.
+    Duck-typed, like `_payload_spilled`."""
+    if hasattr(payload, "spill_disk_bytes"):
+        return int(payload.spill_disk_bytes())
+    f = getattr(getattr(payload, "spill_state", None), "file", None)
+    return int(f.allocated_bytes) if f is not None else 0
+
+
 def _release_payload(payload) -> None:
     """Close the KV spill file a payload leaving the pool owns: a SpillKVCache
     releases its file, a CompressedKV closes its spill state's; anything else
@@ -208,6 +218,31 @@ class PrefixCacheStore:
                         len([s for s in cache.seq_lens if s > 0]), True)
             return m, cache.get_seq_length(), self._kv_layer_count(cache), False
 
+    @staticmethod
+    def _borrows(key, session_id, m: int, entry) -> bool:
+        """Whether `lookup` serves `entry` (pooled under `key`, matched for `m`
+        tokens) as a BORROW -- a copy, the entry staying pooled -- rather than
+        checking it out. `lookup` explains the rule; `peek_spill_reuse` asks the
+        same question, so both read it from here."""
+        return key != session_id and m < len(entry.token_ids)
+
+    def peek_spill_reuse(self, session_id, input_ids: list):
+        """For KV-spill disk admission: `(key, reused_bytes)`. `key` is the pool
+        key `lookup` would serve for `input_ids` (None: nothing). `reused_bytes`
+        is the spill-file bytes the request takes over with it: the entry's own
+        file on a checkout, whose regions the request writes into again; 0 on a
+        borrow, which copies onto a NEW file, and for an entry with no spill file.
+        Non-destructive (no pop, no counters, nothing allocated), selected by
+        `_select_locked` like `peek_key`; takes `_lock` itself."""
+        with self._lock:
+            key, m, _ = self._select_locked(session_id, input_ids)
+            if key is None:
+                return None, 0
+            entry = self._pool[key]
+            if self._borrows(key, session_id, m, entry):
+                return key, 0
+            return key, _payload_spill_bytes(entry.cache)
+
     def lookup(self, session_id, input_ids: list, device=None):
         """Return (cache_or_None, match_len). A hit REMOVES the entry from the
         pool (checked out to the in-flight request); store() re-inserts it."""
@@ -239,8 +274,7 @@ class PrefixCacheStore:
             # the original owner as a complete prefix, so checking it out loses
             # nobody anything -- and that is the unnamed single-user path, where
             # each turn hashes to a fresh id and would otherwise copy forever.
-            borrowed = (key != session_id
-                        and m < len(entry.token_ids))
+            borrowed = self._borrows(key, session_id, m, entry)
             from .kv_compress import CompressedKV
             if isinstance(entry.cache, CompressedKV):
                 if device is None:
@@ -430,16 +464,17 @@ class PrefixCacheStore:
                 self.evictions += 1
         return freed
 
-    def release_spilled_entries(self, target_free: int, io) -> int:
+    def release_spilled_entries(self, target_free: int, io, protect=frozenset()) -> int:
         """Evict pooled entries that keep layers in a KV spill file, LRU first,
         until the spill disk budget has `target_free` bytes free
-        (`io.disk_budget_bytes - io.disk_used_bytes()`). Returns the spill-file
-        bytes freed. Entries with no spill file are left alone: they hold no
-        disk. Admission calls this before refusing a request for disk
-        (`VaayuBaseModel._assert_context_fits_once`); counted as evictions."""
+        (`io.disk_budget_bytes - io.disk_used_bytes()`), skipping the keys in
+        `protect`. Returns the spill-file bytes freed. Entries with no spill
+        file are left alone: they hold no disk. Admission calls this before
+        refusing a request for disk (`vaayu_base.assert_spill_disk_fits`, which
+        protects the entry the request will be served); counted as evictions."""
         freed = 0
         with self._lock:
-            for key in [k for k, e in self._pool.items() if e.spilled]:
+            for key in [k for k, e in self._pool.items() if e.spilled and k not in protect]:
                 if int(io.disk_budget_bytes) - int(io.disk_used_bytes()) >= int(target_free):
                     break
                 ev = self._pool.pop(key)

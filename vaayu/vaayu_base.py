@@ -1711,13 +1711,24 @@ def spill_admission_shape(model, shape):
                                        - int(io.landing_bytes)))
 
 
-def assert_spill_disk_fits(model, n_tokens: int) -> None:
+def assert_spill_disk_fits(model, n_tokens: int, prefix_query=None) -> None:
     """KV spill: refuse a request whose spill writes the disk budget cannot
     hold, after evicting pooled entries that hold spill files. A no-op with
     spill off. The worst case is every non-pinned layer spilled for the
     whole context: `disk_bytes_per_position(n_pinned)` bytes per position,
     up to max_seq_len positions. A function, like `planned_cap_ceiling`:
-    admission stand-ins call it."""
+    admission stand-ins call it.
+
+    `prefix_query` is the `(session_id, ids)` the request's prefix lookup will
+    use, read only when the disk is short (`PrefixCacheStore.peek_spill_reuse`,
+    a read-only peek: admission runs before the lookup). The entry it would
+    serve is evicted last: a checkout's entry never (evicting it frees only
+    regions the request would write into again), a borrow source only when
+    nothing else frees enough. A checkout is not charged for the regions its
+    file already holds. If that restore is then declined or adopts nothing,
+    the request prefills onto a new file beside the entry's: an over-commit of
+    at most that file, inside the load-time margin of max(10 % of the
+    filesystem, one all-layer full-window cache) (`_kv_spill_start_io`)."""
     plan = getattr(model, "_kv_spill_plan", None)
     io = getattr(model, "_kv_spill_io", None)
     if plan is None or io is None:
@@ -1728,22 +1739,34 @@ def assert_spill_disk_fits(model, n_tokens: int) -> None:
     if need <= free:
         return
     pc = getattr(model, "_prefix_cache", None)
+    served, reused = None, 0
     if pc is not None:
-        freed = pc.release_spilled_entries(need, io)
+        if prefix_query is not None:
+            served, reused = pc.peek_spill_reuse(*prefix_query)
+        need = max(0, need - int(reused))
+        if need <= free:
+            return
+        freed = pc.release_spilled_entries(
+            need, io, protect=frozenset() if served is None else frozenset({served}))
+        if served is not None and not reused and (
+                int(io.disk_budget_bytes) - int(io.disk_used_bytes()) < need):
+            freed += pc.release_spilled_entries(need, io)    # a borrow source, last
         if freed:
             print(f"[Vaayu-Spill] spill disk budget: evicted pooled entries' spill "
                   f"files ({freed:,} bytes) to admit {int(n_tokens)} tokens")
         free = int(io.disk_budget_bytes) - int(io.disk_used_bytes())
         if need <= free:
             return
-    from .vram_plan import VramPlanError
-    raise VramPlanError(
+    from .vram_plan import SpillDiskBudgetError
+    raise SpillDiskBudgetError(
         f"Context of {int(n_tokens)} tokens does not fit the KV_SPILL spill disk "
         f"budget: its spilled layers may write up to {need:,} bytes, and "
         f"{max(0, free):,} bytes of the {int(io.disk_budget_bytes):,}-byte budget "
         f"are free in {io.directory} (pooled entries' spill files already "
-        f"evicted). Free disk space there, point KV_SPILL_DIR at a larger drive, "
-        f"shorten the context, or set KV_SPILL = False.")
+        f"evicted{', except the one this request checks out' if reused else ''}). "
+        f"The budget was measured when the model loaded: free disk space "
+        f"there and restart, point KV_SPILL_DIR at a larger drive, shorten the "
+        f"context, or set KV_SPILL = False.")
 
 
 def prefix_pool_entry_bytes(model) -> int:
@@ -3332,6 +3355,10 @@ class VaayuBaseModel(GenerationMixin):
                     pool_bytes=_free_vram - _layer_slack)
             else:
                 self._kv_spill_off(_spill_decision.reason)
+        else:
+            # No CUDA plan, so the gate above never ran: validate KV_SPILL as it
+            # would, and print the one OFF line every refusal prints (spec §6.1).
+            self._kv_spill_off_without_cuda(kv_spill)
 
         if self.max_seq_len is None:
             # CPU / no-CUDA path (§5: dense and non-EXL3/CPU paths must keep
@@ -4740,7 +4767,8 @@ class VaayuBaseModel(GenerationMixin):
     def _assert_context_fits(self, n_tokens: int, N: int = 1,
                              expert_giveback_bytes: int = 0,
                              batched_prefill: bool = False,
-                             prompt_tokens: int | None = None) -> int | None:
+                             prompt_tokens: int | None = None,
+                             prefix_query=None) -> int | None:
         """Admission guard with ONE re-plan after a reclaim (D2 (c)).
 
         Runs `_assert_context_fits_once`. Only when that REFUSES (VramPlanError)
@@ -4755,19 +4783,31 @@ class VaayuBaseModel(GenerationMixin):
         many GiB the reclaim returned (0.00 = nothing was retained, the request
         genuinely does not fit; more = something was holding memory).
 
+        A KV spill DISK refusal (SpillDiskBudgetError) takes the same one retry --
+        a dead cache in a cycle also keeps its spill file -- but is worded as disk:
+        a `[Vaayu-Spill]` line and the spill-file bytes the collection freed, never
+        a VRAM verdict. `prefix_query` is passed through to the disk check
+        (`assert_spill_disk_fits`).
+
         Load-time probes may take the retry path: the width-2 batching probe is
         refused by design, so one gc.collect() + empty_cache() runs at load, before
         the gc freeze, and stays quiet about it (`_admission_probe`, set by `batch._width2_admits`). Harmless."""
-        from .vram_plan import VramPlanError
+        from .vram_plan import SpillDiskBudgetError, VramPlanError
         # Explicit, not `self._assert_context_fits_once`: tests pass non-instance
         # doubles, so a subclass override of the inner plan is deliberately not honoured.
         _args = dict(N=N, expert_giveback_bytes=expert_giveback_bytes,
-                     batched_prefill=batched_prefill, prompt_tokens=prompt_tokens)
+                     batched_prefill=batched_prefill, prompt_tokens=prompt_tokens,
+                     prefix_query=prefix_query)
         try:
             return VaayuBaseModel._assert_context_fits_once(self, n_tokens, **_args)
-        except VramPlanError:
+        except VramPlanError as _first:
             _before = _after = 0
             _measured = False
+            # Disk: what the collection frees of the spill files (only a disk
+            # refusal reads them; a disk refusal implies a spill I/O engine).
+            _spill_io = (getattr(self, "_kv_spill_io", None)
+                         if isinstance(_first, SpillDiskBudgetError) else None)
+            _disk_before = 0 if _spill_io is None else int(_spill_io.disk_used_bytes())
             import gc
             try:
                 if torch.cuda.is_available():
@@ -4785,13 +4825,28 @@ class VaayuBaseModel(GenerationMixin):
             _gib = max(0, (_before or 0) - _after) / 1024 ** 3 if _measured else 0.0
             _what = (f"reclaimed {_gib:.2f} GiB" if _measured
                      else "could not measure the reclaim")
+            _disk_what = ("gc.collect() freed "
+                          f"{max(0, _disk_before - int(_spill_io.disk_used_bytes())):,} "
+                          "bytes of spill files" if _spill_io is not None
+                          else "the spill files gc.collect() freed were not measured")
             # The width-2 batching probe is refused by design at every boot; its
             # retry is not news in the log users mail in (named, not hidden, below).
             if not getattr(self, "_admission_probe", False):
-                print(f"[Vaayu-VRAM] admission refused {int(n_tokens)} tokens; {_what} "
-                      f"with gc.collect() + empty_cache() and re-planning once.")
+                if _spill_io is not None:
+                    print(f"[Vaayu-Spill] admission refused {int(n_tokens)} tokens: the "
+                          f"KV_SPILL spill disk budget in KV_SPILL_DIR is short; "
+                          f"{_disk_what}; re-checking once.")
+                else:
+                    print(f"[Vaayu-VRAM] admission refused {int(n_tokens)} tokens; {_what} "
+                          f"with gc.collect() + empty_cache() and re-planning once.")
             try:
                 return VaayuBaseModel._assert_context_fits_once(self, n_tokens, **_args)
+            except SpillDiskBudgetError as again:
+                again.args = (str(again) + "\nAdmission was re-checked once after "
+                              f"gc.collect() (a dead request's KV cache can hold a "
+                              f"spill file; {_disk_what}); the spill-disk refusal "
+                              f"stands.",)
+                raise
             except VramPlanError as again:
                 if not _measured:
                     _verdict = ("The reclaim could not be measured (no CUDA, or "
@@ -4811,7 +4866,8 @@ class VaayuBaseModel(GenerationMixin):
     def _assert_context_fits_once(self, n_tokens: int, N: int = 1,
                              expert_giveback_bytes: int = 0,
                              batched_prefill: bool = False,
-                             prompt_tokens: int | None = None) -> int | None:
+                             prompt_tokens: int | None = None,
+                             prefix_query=None) -> int | None:
         """Refuse an oversized request HERE, where the prompt length is known.
 
         Without this, the wall surfaces as an OOM inside the layer loop ~30
@@ -4861,11 +4917,13 @@ class VaayuBaseModel(GenerationMixin):
         On a KV-spill load it also checks the spill DISK budget first (with or
         without CUDA): the request's worst case writes every non-pinned layer's
         KV for its whole context. Short, it evicts pooled entries that hold
-        spill files, LRU first, and refuses only if that is not enough. And it
-        charges the capped shape without the landing buffers SpillIO allocated
-        at load (`spill_admission_shape`).
+        spill files, LRU first -- the entry `prefix_query` (the request's
+        `(session_id, ids)`) will be served last or never, see
+        `assert_spill_disk_fits` -- and refuses (SpillDiskBudgetError) only if
+        that is not enough. And it charges the capped shape without the landing
+        buffers SpillIO allocated at load (`spill_admission_shape`).
         """
-        assert_spill_disk_fits(self, int(n_tokens))
+        assert_spill_disk_fits(self, int(n_tokens), prefix_query)
         plan = getattr(self, "_vram_plan", None)
         shape = getattr(self, "_vram_shape", None)
         if plan is None or shape is None:
@@ -5323,6 +5381,16 @@ class VaayuBaseModel(GenerationMixin):
     def _kv_spill_off(self, reason: str) -> None:
         self.kv_spill_status.update(on=False, reason=reason)
         print(f"[Vaayu-Spill] OFF: {reason}")
+
+    def _kv_spill_off_without_cuda(self, kv_spill) -> None:
+        """A load without CUDA (a CPU device, or CUDA unavailable): the gate needs
+        the CUDA plan and never runs. Check the value as the gate does (the same
+        ValueError), then print the OFF line with the reason the status already
+        carries (`KV_SPILL is False` / `not a CUDA load`, set at the top of
+        __init__)."""
+        from .kv_spill.gate import check_kv_spill_value
+        check_kv_spill_value(kv_spill)
+        self._kv_spill_off(self.kv_spill_status["reason"])
 
     def kv_spill_counters(self, *, new_request: bool = False) -> "dict | None":
         """The spill I/O counters (vaayu/kv_spill/io.py SpillCounters) as a dict, or
@@ -8210,8 +8278,13 @@ class VaayuBaseModel(GenerationMixin):
                 # generation_config happens deeper inside super().generate(),
                 # replicating it here was judged not worth the duplication for a
                 # gap no current call site hits.
-                self._assert_context_fits(input_ids.shape[-1] + kwargs.get("max_new_tokens", 0),
-                                          prompt_tokens=input_ids.shape[-1])
+                # prefix_query: KV spill's disk check keeps the pooled entry the
+                # lookup below will serve (assert_spill_disk_fits).
+                self._assert_context_fits(
+                    input_ids.shape[-1] + kwargs.get("max_new_tokens", 0),
+                    prompt_tokens=input_ids.shape[-1],
+                    prefix_query=(None if getattr(self, "_prefix_cache", None) is None
+                                  else (session_id, input_ids[0].tolist())))
 
             pc = getattr(self, "_prefix_cache", None)
             if pc is None:
@@ -8643,10 +8716,14 @@ class VaayuBaseModel(GenerationMixin):
                 # draft_tokens + 1 positions beyond past_len and trims only after,
                 # so peak KV is prompt_len + max_new_tokens + draft_tokens + 1,
                 # not the total this predicate checks (planned_cap_ceiling adds it).
-                self._assert_context_fits(input_ids.shape[-1] + max_new_tokens)
-
+                # prefix_query: KV spill's disk check keeps the pooled entry the
+                # lookup below will serve (assert_spill_disk_fits).
                 pc = getattr(self, "_prefix_cache", None)
                 kv, ids_list = None, input_ids[0].tolist()
+                self._assert_context_fits(
+                    input_ids.shape[-1] + max_new_tokens,
+                    prefix_query=None if pc is None else (session_id, ids_list))
+
                 if pc is None and getattr(self, "_kv_spill_plan", None) is not None:
                     # forward would make the same cache; made here so the
                     # finally below can close its spill file.

@@ -60,8 +60,7 @@ def _round_up(x: int, m: int) -> int:
     return -(-x // m) * m
 
 
-def open_anonymous(directory: str) -> int:
-    """An O_DIRECT read/write fd on a file with no name in `directory`."""
+def _open_anonymous_once(directory: str) -> int:
     try:
         return os.open(directory, os.O_TMPFILE | os.O_RDWR | os.O_DIRECT, 0o600)
     except (AttributeError, OSError):          # AttributeError: no O_TMPFILE here
@@ -71,6 +70,25 @@ def open_anonymous(directory: str) -> int:
         finally:
             os.close(fd)
             os.unlink(name)
+
+
+def open_anonymous(directory: str) -> int:
+    """An O_DIRECT read/write fd on a file with no name in `directory`. A
+    directory removed while the server runs (a cache cleaner emptying
+    ~/.cache) is re-created, private as the gate makes it, and the open retried
+    once; if that fails too, the error names KV_SPILL_DIR."""
+    try:
+        return _open_anonymous_once(directory)
+    except FileNotFoundError:
+        pass
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        return _open_anonymous_once(directory)
+    except OSError as e:
+        raise OSError(e.errno, f"KV spill: the spill directory {directory} is gone and "
+                               f"could not be re-created and opened ({e}); point "
+                               f"KV_SPILL_DIR at a writable directory on an SSD, or set "
+                               f"KV_SPILL = False") from e
 
 
 def aligned_host_buffer(nbytes: int, *, pin: bool) -> torch.Tensor:
@@ -139,9 +157,20 @@ class _HostArena:
         self._registered = True
 
     def unpin(self) -> None:
-        """Unlock, then drop every page (idempotent)."""
+        """Unlock, then drop every page (idempotent). If the unlock fails the
+        range stays registered and its pages stay: dropping pages the driver may
+        still map is never safe. A WARNING names the code; the next unpin tries
+        again."""
         if self._registered:
-            torch.cuda.cudart().cudaHostUnregister(self.tensor.data_ptr())
+            cudart = torch.cuda.cudart()
+            err = cudart.cudaHostUnregister(self.tensor.data_ptr())
+            if err != cudart.cudaError.success:
+                _clear_cuda_last_error()
+                print(f"[Vaayu-Spill] WARNING: cudaHostUnregister of the {self.nbytes}-byte "
+                      f"host ring failed ({cudart.cudaGetErrorString(err)}, code {int(err)}); "
+                      f"it stays page-locked and keeps its pages until a later release "
+                      f"succeeds (usually a broken CUDA context: restart the server)")
+                return
             self._registered = False
         self._map.madvise(mmap.MADV_DONTNEED)
 

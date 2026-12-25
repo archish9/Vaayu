@@ -142,7 +142,7 @@ def test_generate_tells_admission_how_long_the_prompt_is():
     with pytest.raises(Stop):
         VaayuBaseModel.generate(stub, input_ids=torch.zeros((1, 11), dtype=torch.long),
                                 max_new_tokens=7)
-    assert seen == [(18, {"prompt_tokens": 11})]
+    assert seen == [(18, {"prompt_tokens": 11, "prefix_query": None})]
 
 
 def test_batched_generate_takes_the_lend_back_before_its_own_admission():

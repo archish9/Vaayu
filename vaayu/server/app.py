@@ -903,6 +903,12 @@ def create_app(config: ServerConfig | None = None, engine=None) -> FastAPI:
                           "recovery is a re-download. Set DELETE_ORIGINAL = False "
                           "in vaayu/server/config.py to keep them.")
                 print(f"[Vaayu-Server] loading {config.model_path} ...")
+                if config.max_batch_size > 1:
+                    # The engine is handed False below, so its gate never sees the
+                    # value: refuse a bad one here, with the gate's own error, as
+                    # the same config is refused at MAX_BATCH_SIZE = 1.
+                    from ..kv_spill.gate import check_kv_spill_value
+                    check_kv_spill_value(config.kv_spill)
                 width_off = ("MAX_BATCH_SIZE > 1 (spill is N=1 only)"
                              if config.max_batch_size > 1 and config.kv_spill is not False
                              else None)

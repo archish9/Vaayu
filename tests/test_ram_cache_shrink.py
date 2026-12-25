@@ -153,6 +153,51 @@ def test_shrink_drains_a_pending_clone_before_it_evicts(geo, monkeypatch):
     assert not c._pending and c.current_usage <= c.budget_bytes
 
 
+class _PreemptingPool:
+    """Stands in for the clone pool. A put()'s clone submit made OUTSIDE the
+    cache's lock waits until a shrink has run: the worst interleaving the
+    scheduler can pick, the loader thread pre-empted between releasing the lock
+    and submitting. A submit made INSIDE the lock is passed straight through:
+    shrink cannot lower the budget until the lock is free, and by then the clone
+    is queued ahead of its drain."""
+
+    def __init__(self, cache):
+        self._real, self._cache = cache._clone_pool, cache
+        self.submitting, self.shrunk = threading.Event(), threading.Event()
+
+    def submit(self, fn, *a, **kw):
+        if getattr(fn, "__name__", "") == "_clone_and_store":
+            locked = self._cache.lock.locked()
+            self.submitting.set()
+            if not locked:
+                assert self.shrunk.wait(10.0), "the test never ran the shrink"
+        return self._real.submit(fn, *a, **kw)
+
+
+@pytest.mark.parametrize("geo", GEOS)
+def test_a_put_racing_shrink_lands_nothing_beside_the_ring(geo):
+    """Final review m3: put() reserved the budget under the lock but submitted its
+    clone after releasing it, so shrink's drain could miss that clone. With a
+    budget below ring + one layer the stored layers cannot make up for the
+    reserved bytes, and the late clone landed beside the page-locked ring."""
+    g = GEOS[geo]
+    c = LayerRAMCache(g["layer"] + g["ring"] - 1)        # below ring + one layer
+    pool = c._clone_pool = _PreemptingPool(c)
+    name = _cached_names(g)[0]
+    t = threading.Thread(target=c.put, args=(name, _tensors(g["layer"])))
+    t.start()
+    try:
+        assert pool.submitting.wait(10.0), "put() never submitted its clone"
+        c.shrink(g["ring"], _rank_of(g["n"]))
+    finally:
+        pool.shrunk.set()
+        t.join(10.0)
+    _settle(c)
+    assert c.budget_bytes == g["layer"] - 1
+    assert c.get(name) is None and c.current_usage == 0 and not c._pending, \
+        "a clone landed beside the ring after shrink returned"
+
+
 @pytest.mark.parametrize("geo", GEOS)
 def test_grow_lets_put_store_again(geo):
     g = GEOS[geo]

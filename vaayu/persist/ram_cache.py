@@ -116,7 +116,21 @@ class LayerRAMCache:
         minimum). The background clone finishes in ~20ms for a 510MB layer. Safe by 5x.
         For runs of consecutive cache hits, the window before buffer reuse is even
         larger (700ms+) because cache hits do not call _load_pinned or toggle _BUF_IDX.
+
+        The clone is submitted UNDER the lock: shrink() lowers the budget under it,
+        then drains the pool, so every clone reserved against the old budget is
+        queued ahead of that drain and lands before shrink evicts. Submitted after
+        the lock, a clone could miss the drain and land beside the KV spill host
+        ring (final review m3). submit() does not block; the clone takes the lock
+        only on the worker thread.
         """
+
+        def _clone_and_store(name: str = layer_name, src: dict = tensors) -> None:
+            cached = _clone_tensors(src)
+            with self.lock:
+                self._pending.discard(name)
+                self.cache[name] = cached
+
         with self.lock:
             if layer_name in self.cache or layer_name in self._pending:
                 return
@@ -125,14 +139,7 @@ class LayerRAMCache:
                 return
             self._pending.add(layer_name)
             self.current_usage += raw_size  # reserve budget before releasing lock
-
-        def _clone_and_store(name: str = layer_name, src: dict = tensors) -> None:
-            cached = _clone_tensors(src)
-            with self.lock:
-                self._pending.discard(name)
-                self.cache[name] = cached
-
-        self._clone_pool.submit(_clone_and_store)
+            self._clone_pool.submit(_clone_and_store)
 
     def put_sync(self, layer_name: str, tensors: dict) -> bool:
         """Synchronous put for use at init time (pre-population).
