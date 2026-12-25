@@ -47,9 +47,9 @@ prompt text appears in either line.
 
 ### KV spill lines
 
-The KV spill lines in `server.log` start with `[Vaayu-Spill]`. A load on a CUDA device
-prints one line saying whether spill runs (a CPU load prints none; `env.json`'s
-`kv_spill` still records why):
+The KV spill lines in `server.log` start with `[Vaayu-Spill]`. Every load prints one line
+saying whether spill runs (a CPU load, or one where CUDA is unavailable, prints `OFF: not a
+CUDA load` or `OFF: KV_SPILL is False`); `env.json`'s `kv_spill` records the same:
 
 - **`ON: dir=…, pinned=N/M transformer layers, max_seq_len=S, reserve=… (KV cap …,
   staging …), host ring …, disk budget …`**
@@ -63,7 +63,10 @@ prints one line saying whether spill runs (a CPU load prints none; `env.json`'s
 
 With `MAX_BATCH_SIZE > 1` there are two `OFF` lines: the server's, naming the batch
 width, then the engine's `KV_SPILL is False`, because the server hands it `False`. The
-first is the cause; `env.json`'s `kv_spill` records that one.
+first is the cause; `env.json`'s `kv_spill` records that one. The server names the batch
+width before it knows the model, so a MoE, CPU or weighted-drafter load names it too,
+though spill would be off there anyway. An invalid `KV_SPILL` value fails the load at
+every batch width, with the same `kv_spill must be False, True or "auto"` error.
 
 With spill `ON`, the load's `[Vaayu-Cache] RAM layer cache budget …` line ends with
 `; KV spill host ring X GB comes out of it only while a request spills`: the host ring
@@ -78,6 +81,8 @@ prints one line:
   `N` is 0 when the cache had room). `T` is the page-locking alone; `L` is the cache's
   part before it (waiting for queued layer copies, dropping layers, returning their
   memory to the OS). The request pays both. Requests that keep spilling keep the ring.
+  `B` is negative when the ring is larger than the RAM layer cache's whole budget: the
+  cache is then emptied and stores nothing until the ring is released.
 - **`host ring released in T ms; RAM layer cache budget back to B GB`**: the first
   forward with nothing spilled unlocked the ring and dropped its pages (`T`), after every
   queued spill write had finished; the RAM layer cache reads the dropped layers back from
@@ -87,9 +92,19 @@ If locking the ring fails, that request fails with `KV spill: page-locking the N
 ring failed (…)`, naming `KV_SPILL`; the RAM layer cache gets its budget back, and spill
 stays on for later requests.
 
+If the spill directory was removed while the server ran, the next spill file re-creates it.
+If it cannot be re-created, that request fails with `KV spill: the spill directory … is gone
+and could not be re-created and opened (…)`, naming `KV_SPILL_DIR` and `KV_SPILL`.
+
 `WARNING` lines:
 
 - `setting up the spill I/O in <dir> failed (…)`: the load falls back to spill off.
+- `could not tell whether <dir> is on a rotational disk (…); accepting it`: sysfs gives no
+  rotational flag for the spill directory's device. Spill runs; on a rotational disk it is
+  much slower, so point `KV_SPILL_DIR` at an SSD if it is one.
+- `cudaHostUnregister of the N-byte host ring failed (…, code C)`: releasing the ring
+  failed, so it stays page-locked and keeps its RAM until a later release succeeds. Usually
+  a broken CUDA context: restart the server.
 - `a decode flush of the N spilled layers (…) is larger than the …-position write
   area`: a decode token can wait for the disk writer.
 - `this request's resident KV needs … against a …-byte cap`: every unpinned layer is
@@ -98,7 +113,17 @@ stays on for later requests.
   dropped unread, so no output used the bad write. Check the spill disk.
 
 `spill disk budget: evicted pooled entries' spill files (… bytes) …` says cached
-prefixes were dropped to make disk room for a request.
+prefixes were dropped to make disk room for a request. The cached prefix that request will
+be served is dropped last (never, when it takes that prefix's spill file over), and a request
+that takes a file over is not charged again for the bytes the file already holds.
+
+`admission refused N tokens: the KV_SPILL spill disk budget in KV_SPILL_DIR is short; gc.collect()
+freed … bytes of spill files; re-checking once.` says a request did not fit the spill disk
+budget, measured when the model loaded, even after cached prefixes were dropped. Vaayu
+collects garbage once (a request that died can leave a spill file behind) and checks again.
+If it still does not fit, the request fails with an error naming `KV_SPILL_DIR` and
+`KV_SPILL = False`. This is a disk refusal, not a VRAM one: free space in `KV_SPILL_DIR` and
+restart, point it at a larger drive, or shorten the context.
 
 ### Per-request logs
 

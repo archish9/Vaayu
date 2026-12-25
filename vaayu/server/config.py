@@ -343,19 +343,27 @@ MAX_SEQ_LEN = None
 # MAX_BATCH_SIZE > 1 (spill is N=1 only). True is the same as "auto"; False
 # turns it off.
 #
-# Cost of getting it wrong. All speeds are ORACLE measurements of a test rig,
-# not of this feature (docs/2026-12-22-MFLASHKV-ORACLE-RESULTS.md), on
-# Llama-3.3-70B at MAX_SEQ_LEN=32768: without spill 4.217 s/token; the ceiling
-# with all KV reservation freed (the oracle's max-pins arm, zero read cost --
-# what spill can approach at short context) 2.994 (-29.0 %); strict
-# layer-gated spill of a full 32k context 3.859 (-8.5 %). With MAX_SEQ_LEN
-# unset, False keeps an 8,192-token window where spill re-derives a larger one;
-# that it does so at the same speed is NOT measured -- acceptance must show it.
+# Cost of getting it wrong, MEASURED through this server on Llama-3.3-70B EXL3
+# under a 28 GiB memory cap, spill ON against OFF on the same build, ABBA order
+# (docs/2026-12-23-KV-SPILL-ACCEPTANCE-RESULTS.md). Negative = ON is faster.
+# At MAX_SEQ_LEN=32768, decode time per token: a ~1k-token request -29.7 % /
+# -28.9 % (two runs), 16k -19.3 % / -18.9 %, 32k +1.9 % / -1.2 % -- no gain at
+# 32k: a boot's disk read rate settles at one of two levels, which swings 32k
+# by ~2.5 % either way (pooled +0.35 % cold, -0.03 % warm). Cold TTFT -12 % at
+# 1k, -8 % at 16k, ~0 at 32k. Next-turn TTFT on a prefix HIT -22 to -24 % at
+# 16k, -62 to -63 % at 32k (-25.8 % at 16k with PREFIX_COMPRESS=9). With
+# MAX_SEQ_LEN unset, spill pins the same 20 layers as False at the same speed
+# (~1k decode -0.05 %) and re-derives the window from 8,192 to 28,160 tokens:
+# a 27,968-token request was served where False refuses anything over 8,192.
+# Spill writes to the SSD: ~21 GiB/hour at the 32k setting (15.5 GiB/hour
+# with PREFIX_COMPRESS=9).
 KV_SPILL = "auto"
 
 # Where the spill file goes. None is ~/.cache/vaayu/kv-spill (under
 # $XDG_CACHE_HOME if set). Must be on an SSD, not tmpfs: the gate refuses a RAM
-# filesystem or a rotational disk and leaves spill off, saying why.
+# filesystem or a rotational disk and leaves spill off, saying why (a disk it
+# cannot classify is accepted with a WARNING). Removed while the server runs,
+# it is re-created at the next spill file.
 KV_SPILL_DIR = None
 
 # Tokens per prefill chunk. 512 is measured best; smaller costs TTFT

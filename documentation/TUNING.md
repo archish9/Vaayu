@@ -106,17 +106,31 @@ to the expert cache while shorter requests run. This is automatic.
 
 `KV_SPILL`, **default `"auto"`**. It helps a **dense model bigger than VRAM**, one whose layers
 stream from disk: the KV cache of the unpinned layers moves to the SSD, so more layers stay in
-VRAM, or the context grows. The speeds below are from a test rig that imitated the feature (an
-"oracle"), not from the shipped feature
-(`docs/2026-12-22-MFLASHKV-ORACLE-RESULTS.md`, Llama-3.3-70B at `MAX_SEQ_LEN = 32768`): 4.217
-seconds per token without spill; at best 2.994 (−29.0 %, all KV memory given to layers and no
-read cost); 3.859 (−8.5 %) while reading back a full 32k context. MoE models lost or gained
-nothing there, so spill is **always off for MoE**. `KV_SPILL_DIR` (default
+VRAM, or the context grows. Measured through the server on Llama-3.3-70B EXL3 under a 28 GiB
+memory cap, spill on against off on the same build
+(`docs/2026-12-23-KV-SPILL-ACCEPTANCE-RESULTS.md`; negative means spill is faster):
+
+| `MAX_SEQ_LEN = 32768` | ~1k tokens | 16k | 32k |
+|---|---|---|---|
+| decode time per token (two runs) | −29.7 % / −28.9 % | −19.3 % / −18.9 % | +1.9 % / −1.2 % |
+| cold time to first token | −12 % | −8 % | ~0 |
+| next turn's time to first token, prefix HIT | | −22 to −24 % | −62 to −63 % |
+
+At 32k there is **no decode gain**: a boot's disk read rate settles at one of two levels,
+which swings 32k by about 2.5 % either way (both runs pooled: +0.35 % cold, −0.03 % warm).
+With `PREFIX_COMPRESS = 9` the 16k prefix-HIT turn is −25.8 %. With `MAX_SEQ_LEN` unset, spill
+pins the same 20 layers as `False` at the same speed (~1k decode −0.05 %) and grows the window
+from 8,192 to 28,160 tokens: a 27,968-token request was served where spill off refuses anything
+over 8,192. Spill writes to the SSD, about 21 GiB per hour at the 32k setting (15.5 GiB per hour
+with `PREFIX_COMPRESS = 9`). A test rig that imitated spill measured MoE models losing or
+gaining nothing, so spill is **always off for MoE**. `KV_SPILL_DIR` (default
 `~/.cache/vaayu/kv-spill`) **must be on an SSD, not tmpfs**. To turn it off, set
 `KV_SPILL = False`. It is also forced off when `MAX_BATCH_SIZE > 1`, with a weighted
-`DRAFTER_MODEL_PATH`, with `ENABLE_KV_PERSIST`, and with `PREFILL_CHUNK_SIZE = 0`. The log has
-one `[Vaayu-Spill]` line saying `ON` or `OFF` and why, `env.json` records the same under
-`kv_spill`, and each `requests.jsonl` row carries the request's spill reads, writes and waits.
+`DRAFTER_MODEL_PATH`, with `ENABLE_KV_PERSIST`, and with `PREFILL_CHUNK_SIZE = 0`. Every load
+logs one `[Vaayu-Spill]` line saying `ON` or `OFF` and why (two with `MAX_BATCH_SIZE > 1`: the
+server's, naming the batch width, then the engine's `KV_SPILL is False`), `env.json` records the
+same under `kv_spill`, and each `requests.jsonl` row carries the request's spill reads, writes
+and waits.
 
 Spill keeps a buffer in RAM for its disk reads and writes (the `host ring` in the `ON`
 line). It is locked in RAM only while a request spills. For that time it borrows its size

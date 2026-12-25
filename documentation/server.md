@@ -138,6 +138,14 @@ or `measured`. If the packing ratio cannot be computed at all it falls back to 1
 uncompressed worst case, and `ratio_source` reads `analytic_unpacked`. The whole object
 is recomputed on every GET, so nothing in it is stale.
 
+**With KV spill on** (`KV_SPILL`) a pooled entry keeps most of its spilled layers' KV in the
+spill file on the SSD, so the pool figures price one entry by spill's upper bound on its host
+RAM, uncompressed even under `PREFIX_COMPRESS`: `packing_ratio` is 1.0 and `ratio_source`
+reads `analytic` (`analytic_unpacked` on a compressed pool). `tokens_per_session` is the whole
+window when that bound fits one session's share of the pool, and otherwise the share divided by
+all layers' bytes per token; `chains_at_full_length` is the budget divided by the bound at the
+full window.
+
 `fixed_bytes_per_entry` is what a pooled entry costs *on top of* its per-token KV. On a
 hybrid model (linear-attention layers) that is the conv/recurrent state the cache
 carries, which does not grow with context and which the per-token figure leaves out;
